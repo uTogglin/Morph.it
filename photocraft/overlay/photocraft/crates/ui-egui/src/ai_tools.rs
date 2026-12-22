@@ -298,7 +298,7 @@ pub fn dialog(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut opened = true;
     let out = BlockingOverlay::new(title.clone()).opened(Bind::bound(&mut opened)).card(true).cancel(tl!("Cancel").to_owned()).show(ui, |ui, _| {
         Text::new(title.clone()).role(TypeRole::BodyStrong).show(ui);
-        Text::new(if note.is_empty() { tl!("Working…").to_owned() } else { note }).shade(Shade::Muted).show(ui);
+        Text::new(if note.is_empty() { tl!("Working…").to_owned() } else { note.clone() }).shade(Shade::Muted).show(ui);
         let bar = fraction.map_or_else(Progress::indeterminate, Progress::new);
         bar.label(title.clone()).sizing(Sizing::FillWidth).show(ui);
         Text::new(tl!("Esc to cancel").to_owned()).shade(Shade::Faint).show(ui);
