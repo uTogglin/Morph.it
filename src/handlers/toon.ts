@@ -1,7 +1,6 @@
 import { FormatDefinition } from "../FormatHandler.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats, { Category } from "src/CommonFormats.ts";
-import { encode, decode } from "@toon-format/toon";
 
 const toonFormat = new FormatDefinition(
   "Token-Oriented Object Notation",
@@ -31,6 +30,7 @@ class toonHandler implements FormatHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+    const { encode, decode } = await import("@toon-format/toon");
     switch (inputFormat.mime) {
       case CommonFormats.JSON.mime:
         if (outputFormat.mime !== toonFormat.mime) {

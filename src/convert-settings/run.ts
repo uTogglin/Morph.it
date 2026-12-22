@@ -12,7 +12,6 @@ import {
   BROWSER_ONLY, VIDEO_CODECS, changesAudio, changesVideo, getSpec, isAnimationFromVideo, mediaKey, type ConvertSettings,
 } from "./model.ts";
 import { getFFmpegArgs } from "./ffmpeg-args.ts";
-import { makePictureTweak } from "./picture.ts";
 
 /** Runs a task of a handler, e.g. after other tasks of the same one */
 type Runner = (handler: FormatHandler, task: () => Promise<FileData[]>) => Promise<FileData[]>;
@@ -72,6 +71,8 @@ async function writePictures(
     return results;
   }
   const spec = getSpec(from, to, () => true);
+  // Not at the top of the file, because it brings the ImageMagick library along
+  const { makePictureTweak } = await import("./picture.ts");
   const tweak = () => makePictureTweak(spec?.colors ? s : { ...s, colors: undefined }, {
     isGif: output.internal === "GIF",
     isAnimated: real[0].internal === "GIF" || real[0].internal === "WEBP",

@@ -4,8 +4,11 @@ import { canvasToBytes } from "../utils/canvas-to-bytes.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 
 import * as pako from "pako";
-import * as NBT from "nbtify";
+import type * as NBTTypes from "nbtify";
 import JSZip from "jszip";
+
+// Loaded with the first file
+let NBT: typeof NBTTypes;
 
 const DEFAULT_WIDTH = 128
 const DEFAULT_HEIGHT = 128
@@ -132,6 +135,7 @@ class mcMapHandler implements FormatHandler {
         inputFormat: FileFormat,
         outputFormat: FileFormat
     ): Promise<FileData[]> {
+        NBT = await import("nbtify");
         const outputFiles: FileData[] = [];
 
         if (!this.#canvas || !this.#ctx) {
@@ -237,13 +241,13 @@ class mcMapHandler implements FormatHandler {
 
                 const result = pako.ungzip(file.bytes);
                 const nbt = await NBT.read(result);
-                if (NBT.isTag<NBT.CompoundTag>(nbt.data)) {
-                    const data: NBT.CompoundTag = nbt.data;
+                if (NBT.isTag<NBTTypes.CompoundTag>(nbt.data)) {
+                    const data: NBTTypes.CompoundTag = nbt.data;
                     const mapdata = data["data"];
-                    if (NBT.isTag<NBT.CompoundTag>(mapdata)) {
-                        const width = NBT.isTag<NBT.IntTag>(mapdata["width"]) ? mapdata["width"].valueOf() : DEFAULT_WIDTH;
-                        const height = NBT.isTag<NBT.IntTag>(mapdata["height"]) ? mapdata["height"].valueOf() : DEFAULT_HEIGHT;
-                        const colors = NBT.isTag<NBT.ByteArrayTag>(mapdata["colors"]) ? new Uint8Array(mapdata["colors"]) : new Uint8Array([]);
+                    if (NBT.isTag<NBTTypes.CompoundTag>(mapdata)) {
+                        const width = NBT.isTag<NBTTypes.IntTag>(mapdata["width"]) ? mapdata["width"].valueOf() : DEFAULT_WIDTH;
+                        const height = NBT.isTag<NBTTypes.IntTag>(mapdata["height"]) ? mapdata["height"].valueOf() : DEFAULT_HEIGHT;
+                        const colors = NBT.isTag<NBTTypes.ByteArrayTag>(mapdata["colors"]) ? new Uint8Array(mapdata["colors"]) : new Uint8Array([]);
                         const rgba = map2rgba(colors, width, height);
 
                         this.#canvas.width = 128
@@ -269,13 +273,13 @@ class mcMapHandler implements FormatHandler {
                 try {
                     const result = pako.ungzip(file.bytes);
                     const nbt = await NBT.read(result);
-                    if (NBT.isTag<NBT.CompoundTag>(nbt.data)) {
-                        const data: NBT.CompoundTag = nbt.data;
+                    if (NBT.isTag<NBTTypes.CompoundTag>(nbt.data)) {
+                        const data: NBTTypes.CompoundTag = nbt.data;
                         const mapdata = data["data"];
-                        if (NBT.isTag<NBT.CompoundTag>(mapdata)) {
-                            const width = NBT.isTag<NBT.IntTag>(mapdata["width"]) ? mapdata["width"].valueOf() : DEFAULT_WIDTH;
-                            const height = NBT.isTag<NBT.IntTag>(mapdata["height"]) ? mapdata["height"].valueOf() : DEFAULT_HEIGHT;
-                            const colors = NBT.isTag<NBT.ByteArrayTag>(mapdata["colors"]) ? new Uint8Array(mapdata["colors"]) : new Uint8Array([]);
+                        if (NBT.isTag<NBTTypes.CompoundTag>(mapdata)) {
+                            const width = NBT.isTag<NBTTypes.IntTag>(mapdata["width"]) ? mapdata["width"].valueOf() : DEFAULT_WIDTH;
+                            const height = NBT.isTag<NBTTypes.IntTag>(mapdata["height"]) ? mapdata["height"].valueOf() : DEFAULT_HEIGHT;
+                            const colors = NBT.isTag<NBTTypes.ByteArrayTag>(mapdata["colors"]) ? new Uint8Array(mapdata["colors"]) : new Uint8Array([]);
                             const bytes = map2rgb(colors, width, height);
                             outputFiles.push({
                                 name: getBaseName(file.name) + "." + outputFormat.extension,

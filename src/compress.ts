@@ -1,7 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
-import { compressVideoWebCodecs, compressVideoVP9, isWebCodecsAvailable } from "./webcodecs-compress.ts";
 import { cdnUrlPreload, cdnFetch } from "./cdn.ts";
 
 const escHtml = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
@@ -479,6 +478,15 @@ async function compressGif(file: FileData, targetBytes: number, quality: Compres
 
 // ── Video compression ──
 
+/** The browser's own codecs, or null if they can't be used. Loaded for the first video. */
+async function loadWebCodecs() {
+  if (typeof VideoEncoder === "undefined" || typeof VideoDecoder === "undefined") return null;
+  return import("./webcodecs-compress.ts").catch(e => {
+    console.warn("[webcodecs] could not load, using FFmpeg:", e);
+    return null;
+  });
+}
+
 async function compressVideo(
   file: FileData,
   targetBytes: number,
@@ -489,8 +497,9 @@ async function compressVideo(
   audioBitrate = 96000
 ): Promise<FileData> {
   // ── WebCodecs fast path (hardware-accelerated) ──
-  if (isWebCodecsAvailable()) {
-    const result = await compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode, audioBitrate);
+  const webCodecs = await loadWebCodecs();
+  if (webCodecs) {
+    const result = await webCodecs.compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode, audioBitrate);
     if (result !== null) return result;
     console.info(`WebCodecs unavailable for "${file.name}", falling back to ffmpeg.wasm`);
     await showCompressPopup(
@@ -616,11 +625,11 @@ async function compressVideo(
 
   if (bytes.length > targetBytes) {
     // ffmpeg couldn't hit target — try VP9 as last resort (changes format to WebM)
-    if (targetBytes > 0 && isWebCodecsAvailable()) {
+    if (targetBytes > 0 && webCodecs) {
       await showCompressPopup(
         buildProgressPopupHtml("Trying VP9 codec (last resort)...", file.name, "Original codec couldn't hit target. Trying VP9 — output will be WebM.")
       );
-      const vp9Result = await compressVideoVP9(file, targetBytes);
+      const vp9Result = await webCodecs.compressVideoVP9(file, targetBytes);
       if (vp9Result) return vp9Result;
     }
     console.warn(`Could not compress "${file.name}" to target size. Best: ${(bytes.length / 1024 / 1024).toFixed(1)} MB`);

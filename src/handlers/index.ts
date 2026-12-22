@@ -5,7 +5,6 @@ import meydaHandler from "./meyda.ts";
 import htmlEmbedHandler from "./htmlEmbed.ts";
 import FFmpegHandler from "./FFmpeg.ts";
 import pdftoimgHandler from "./pdftoimg.ts";
-import ImageMagickHandler from "./ImageMagick.ts";
 import curaniHandler from "./curani.ts";
 import bunburrowsHandler from "./bunburrows.ts";
 import rgbaHandler from "./rgba.ts";
@@ -92,6 +91,7 @@ import wasiRunnerHandler from "./wasiRunner.ts";
 import sevenZipHandler from "./sevenZip.ts";
 import chapterSplitHandler from "./chapterSplit.ts";
 import requestedHandlers from "./requested/index.ts";
+import { LazyHandler, shareInit } from "../utils/lazy-handler.ts";
 
 const handlers: FormatHandler[] = [];
 try { handlers.push(new svgTraceHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
@@ -100,7 +100,7 @@ try { handlers.push(new meydaHandler()) } catch (e) { console.warn("Failed to in
 try { handlers.push(new htmlEmbedHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
 try { handlers.push(new FFmpegHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
 try { handlers.push(new pdftoimgHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
-try { handlers.push(new ImageMagickHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
+try { handlers.push(new LazyHandler("ImageMagick", () => import("./ImageMagick.ts"))) } catch (e) { console.warn("Failed to init handler:", e); };
 try { handlers.push(new curaniHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
 try { handlers.push(new bunburrowsHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
 try { handlers.push(new rgbaHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
@@ -192,5 +192,7 @@ try { handlers.push(new opusMagnumITMHandler()) } catch (e) { console.warn("Fail
 try { handlers.push(new opusMagnumTTMHandler()) } catch (e) { console.warn("Failed to init handler:", e); };
 
 handlers.push(...requestedHandlers);
+
+handlers.forEach(shareInit);
 
 export default handlers;

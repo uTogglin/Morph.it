@@ -181,8 +181,11 @@ export interface FormatHandler {
   /**
    * Aborts an in-progress conversion, if the handler supports it.
    * Called when the user clicks Cancel during an active conversion.
+   * @param files Only with {@link parallel}: stop just the conversion of these, not all of them.
    */
-  cancel?: () => void;
+  cancel?: (files?: FileData[]) => void;
+  /** Whether {@link doConvert} may be called again while it still runs. */
+  parallel?: boolean;
   /**
    * Performs the actual file conversion.
    * @param inputFiles Array of {@link FileData} entries, one per input file.

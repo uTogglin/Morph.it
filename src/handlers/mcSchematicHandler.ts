@@ -1,6 +1,8 @@
 import type { FileData, FileFormat, FormatHandler } from "src/FormatHandler";
-import * as NBT from "nbtify";
-import { gunzipSync, gzipSync } from "fflate";
+import type * as NBTTypes from "nbtify";
+
+// Loaded with the first file
+let NBT: typeof NBTTypes;
 
 class mcSchematicHandler implements FormatHandler {
     public name: string = "mcSchematic";
@@ -63,6 +65,8 @@ class mcSchematicHandler implements FormatHandler {
         inputFormat: FileFormat,
         outputFormat: FileFormat
     ): Promise<FileData[]> {
+        const { gunzipSync, gzipSync } = await import("fflate");
+        NBT = await import("nbtify");
         const outputFiles: FileData[] = [];
 
         for (const file of inputFiles) {
@@ -119,7 +123,7 @@ class mcSchematicHandler implements FormatHandler {
      * Converts a Litematica NBT compound into a Sponge Schematic V2 NBT compound.
      * Note: Currently supports single-region Litematica files.
      */
-    private litematicToSchem(data: any): NBT.NBTData {
+    private litematicToSchem(data: any): NBTTypes.NBTData {
         const root = data as any;
         
         // 1. Validate
@@ -143,7 +147,7 @@ class mcSchematicHandler implements FormatHandler {
 
         // 3. Extract Palette
         const litePalette = region.BlockStatePalette;
-        const schemPalette: { [key: string]: NBT.Tag } = {};
+        const schemPalette: { [key: string]: NBTTypes.Tag } = {};
 
         for (let i = 0; i < litePalette.length; i++) {
             const entry = litePalette[i];
@@ -242,7 +246,7 @@ class mcSchematicHandler implements FormatHandler {
     /**
      * Converts a Sponge Schematic V2 NBT compound into a Litematica NBT compound.
      */
-    private schemToLitematic(data: any): NBT.NBTData {
+    private schemToLitematic(data: any): NBTTypes.NBTData {
         const root = data as any;
         
         // 1. Validate

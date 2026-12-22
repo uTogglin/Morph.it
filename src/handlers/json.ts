@@ -2,8 +2,15 @@ import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 import parseXML from "./envelope/parseXML.js";
-import * as yaml from "yaml";
-import { parse, unparse } from "papaparse";
+
+// Loaded for the first file that needs them
+let yaml: typeof import("yaml");
+let papa: typeof import("papaparse");
+
+async function loadParsers(mime: string) {
+  if(mime === "application/yaml") yaml = await import("yaml");
+  if(mime === "text/csv" || mime === "text/tab-separated-values") papa = (await import("papaparse")).default;
+}
 
 /// Converts things to JSON
 export class toJsonHandler implements FormatHandler {
@@ -28,6 +35,7 @@ export class toJsonHandler implements FormatHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+    await loadParsers(inputFormat.mime);
     return inputFiles.map(file => {
       const name = getBaseName(file.name)+".json";
       const text = new TextDecoder().decode(file.bytes);
@@ -35,7 +43,7 @@ export class toJsonHandler implements FormatHandler {
       switch(inputFormat.mime) {
         case "text/csv":
         case "text/tab-separated-values":
-          object = parse<Record<string, string>>(text, {
+          object = papa.parse<Record<string, string>>(text, {
             header: true,
             // Undefined lets the parser tell commas, semicolons and tabs apart
             delimiter: inputFormat.internal === "tsv" ? "\t" : undefined,
@@ -93,6 +101,7 @@ export class fromJsonHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+    await loadParsers(outputFormat.mime);
     return inputFiles.map(file => {
       const name = getBaseName(file.name)+"."+outputFormat.extension;
       let object = JSON.parse(new TextDecoder().decode(file.bytes));
@@ -114,7 +123,7 @@ export class fromJsonHandler {
           });
           const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
           if(columns.length) {
-            text = unparse(rows, {
+            text = papa.unparse(rows, {
               columns,
               delimiter: outputFormat.internal === "tsv" ? "\t" : ",",
               newline: "\n"

@@ -48,6 +48,14 @@ class canvasToBlobHandler implements FormatHandler {
       throw new Error("This would lose the animation.");
     }
 
+    // Browsers that can't write a format make a PNG instead, e.g. Chrome for AVIF
+    if (outputFormat.mime.startsWith("image/")) {
+      const sample = document.createElement("canvas");
+      sample.width = sample.height = 1;
+      const type = await new Promise<string | undefined>(resolve => sample.toBlob(blob => resolve(blob?.type), outputFormat.mime));
+      if (type !== outputFormat.mime) throw new Error(`This browser can't write ${outputFormat.format}.`);
+    }
+
     const outputFiles: FileData[] = [];
     for (const inputFile of inputFiles) {
 

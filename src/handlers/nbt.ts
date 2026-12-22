@@ -1,8 +1,6 @@
 import type { FileData, FileFormat, FormatHandler } from "src/FormatHandler";
 import { getBaseName } from "../utils/file-utils.ts";
-import * as NBT from "nbtify";
 import CommonFormats from "src/CommonFormats";
-import { gzipSync } from "fflate";
 
 class nbtHandler implements FormatHandler {
     public name: string = "nbt";
@@ -46,6 +44,7 @@ class nbtHandler implements FormatHandler {
         inputFormat: FileFormat,
         outputFormat: FileFormat
       ): Promise<FileData[]> {
+        const NBT = await import("nbtify");
         const outputFiles: FileData[] = [];
         const decoder = new TextDecoder()
         const encoder = new TextEncoder()
@@ -105,6 +104,7 @@ class nbtHandler implements FormatHandler {
 
         // nbt -> schem / schematic
         if (inputFormat.internal == "nbt" && (outputFormat.internal == "schem" || outputFormat.internal == "schematic")) {
+            const { gzipSync } = await import("fflate");
             for (const file of inputFiles) {
                 outputFiles.push({
                     name: getBaseName(file.name) + `.${outputFormat.extension}`,

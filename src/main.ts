@@ -18,7 +18,7 @@ import { generateSubtitles } from "./subtitle-generator.js";
 // The AI tools (speech, summarize, OCR, PDF editor, editor) and their heavy
 // deps (e.g. @huggingface/transformers) are dynamically imported on first use
 // via ensureToolInit() — see below — to keep them out of the initial bundle.
-import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, applyHfCachePolicy, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
+import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
 import { FinalError, categoriesOf } from "./utils/final-error.ts";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
@@ -27,6 +27,9 @@ import { createImageEditor } from "./photocraft-editor.ts";
 import { initConvertSettings } from "./convert-settings/panel.ts";
 import { applyAfterCutout, convertWithSettings, getSameFormatTool } from "./convert-settings/run.ts";
 import type { ConvertSettings } from "./convert-settings/model.ts";
+import { checkFFmpegCache, withFFmpegCacheKey } from "./handlers/ffmpeg-cache.ts";
+import { cancelWarmUp, planWarmUp } from "./warm-up.ts";
+import "./load-errors.ts";
 
 // ── In-app console log capture ─────────────────────────────────────────────
 interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
@@ -652,7 +655,6 @@ document.querySelector("#logo")?.addEventListener("click", showHomePage);
 
 // Apply caching preference early — before any AI model is loaded.
 requestPersistentStorage();
-applyHfCachePolicy();
 
 // On first visit, ask user if they want to cache models locally.
 showCachePrompt();
@@ -1350,7 +1352,7 @@ window.traversionGraph = new TraversionGraph();
 window.printSupportedFormatCache = () => {
   const entries = [];
   for (const entry of window.supportedFormatCache) {
-    entries.push(entry);
+    entries.push(withFFmpegCacheKey(entry));
   }
   return JSON.stringify(entries, null, 2);
 }
@@ -1397,6 +1399,17 @@ function renderCategoryFilters(container: HTMLDivElement, listEl: HTMLDivElement
   } else {
     container.appendChild(row);
   }
+}
+
+/** Start loading what the chosen conversion needs */
+function warmUpSelection() {
+  const [from, to] = [ui.inputList, ui.outputList].map(list => {
+    const button = list.querySelector(".selected");
+    return button ? allOptions[Number(button.getAttribute("format-index"))] : null;
+  });
+  if (selectedFiles.length && from && to && !getImpossibleReason(from.format, to.format)) {
+    planWarmUp(from, to, simpleMode, handlers, canTryWebCodecs);
+  } else cancelWarmUp();
 }
 
 async function buildOptionList () {
@@ -1497,6 +1510,7 @@ async function buildOptionList () {
           ui.convertButton.className = "disabled";
         }
         updateProcessButton();
+        warmUpSelection();
       };
 
       if (format.from && addToInputs) {
@@ -1541,7 +1555,10 @@ let _deadRoutes: DeadRoute[] | undefined;
       fetch("cache.json").then(r => r.ok ? r.json() : null).catch(() => null),
       fetch("dead-routes.json").then(r => r.ok ? r.json() : null).catch(() => null),
     ]);
-    if (cacheRes) window.supportedFormatCache = new Map(cacheRes);
+    if (cacheRes) {
+      window.supportedFormatCache = new Map(cacheRes);
+      checkFFmpegCache(cacheRes);
+    }
     else console.warn("Missing supported format precache.\n\nConsider saving the output of printSupportedFormatCache() to cache.json.");
     if (deadRes) _deadRoutes = deadRes as DeadRoute[];
   } catch {
@@ -1935,7 +1952,6 @@ if (ui.cacheModelsToggle) {
     const nowOn = !wasOn;
     ui.cacheModelsToggle.classList.toggle("active", nowOn);
     try { localStorage.setItem("convert-cache-models", nowOn ? "yes" : "no"); } catch {}
-    applyHfCachePolicy();
     if (nowOn) {
       requestPersistentStorage();
       refreshCacheStats();
@@ -2196,7 +2212,12 @@ interface BatchFileState {
   inputOption: { format: FileFormat; handler: FormatHandler };
   status: "queued" | "converting" | "done" | "failed" | "skipped";
   result: FileData[] | null;
-  cancelToken: { cancelled: boolean };
+  cancelToken: CancelToken;
+}
+interface CancelToken {
+  cancelled: boolean;
+  /** Stops the step that is running, if its tool can do that */
+  stop?: () => void;
 }
 
 // ── Parallel Conversion Utilities ─────────────────────────────────────────
@@ -2227,6 +2248,13 @@ async function runConcurrent(
  * handlers with shared WASM instances (e.g. FFmpeg) don't collide.
  */
 const _handlerChain = new Map<string, Promise<any>>();
+/** What a handler has to finish first. Nothing if it can do several files at once. */
+const getTurn = (handler: FormatHandler): Promise<any> =>
+  (handler.parallel ? undefined : _handlerChain.get(handler.name)) ?? Promise.resolve();
+/** Stops the conversions of these files, or of all, in handlers that do several at once. */
+function stopParallel(files?: FileData[]) {
+  for (const handler of handlers) if (handler.parallel) handler.cancel?.(files);
+}
 
 /** Whether {@link tryWebCodecs} covers this pair of formats. Loads the codecs only for media. */
 async function canTryWebCodecs(from: ConvertPathNode, to: ConvertPathNode): Promise<boolean> {
@@ -2239,6 +2267,14 @@ async function canTryWebCodecs(from: ConvertPathNode, to: ConvertPathNode): Prom
     console.warn("[webcodecs] could not load, using FFmpeg:", e);
     return false;
   }
+}
+
+/** FFmpeg's own entry of an output format */
+function getDirectStep(to: ConvertPathNode): ConvertPathNode | null {
+  const handler = handlers.find(h => h.name === "FFmpeg");
+  const format = window.supportedFormatCache.get("FFmpeg")
+    ?.find(f => f.to && f.mime === to.format.mime && f.format === to.format.format);
+  return handler ? { handler, format: format ?? to.format } : null;
 }
 
 /** Convert video/audio with the browser's own codecs. Returns null if FFmpeg has to do it. */
@@ -2265,12 +2301,19 @@ async function tryWebCodecs(
 async function convertFileDirectly(
   fileData: FileData,
   route: ConvertPathNode[],
-  cancelToken: { cancelled: boolean }
+  cancelToken: CancelToken
 ): Promise<FileData[] | null> {
   let files: FileData[] = [fileData];
   setSvgTraceTarget(route[route.length - 1].format);
   for (let i = 0; i < route.length - 1; i++) {
     if (cancelToken.cancelled || _batchCancelled) return null;
+    // Needs no other tool, so it neither starts one nor waits for one
+    if (route.length === 2) {
+      const isCancelled = () => cancelToken.cancelled || _batchCancelled;
+      const fast = await tryWebCodecs(files, route[0], route[1], isCancelled);
+      if (fast) return fast;
+      if (isCancelled()) return null;
+    }
     const handler = route[i + 1].handler;
     if (!handler.ready) {
       await handler.init();
@@ -2284,33 +2327,27 @@ async function convertFileDirectly(
     if (!inputFormat) return null;
 
     // Serialise calls to the same handler (e.g. FFmpeg shares a virtual FS)
-    const prev = _handlerChain.get(handler.name) ?? Promise.resolve();
-    const task = prev.catch(() => {}).then(async () => {
-      if (cancelToken.cancelled || _batchCancelled) return null as FileData[] | null;
-      if (route.length === 2) {
-        const isCancelled = () => cancelToken.cancelled || _batchCancelled;
-        const fast = await tryWebCodecs(files, route[0], route[1], isCancelled);
-        if (fast) return fast;
-        if (isCancelled()) return null;
-      }
-      if (_convertSettings && i === route.length - 2) {
-        return convertWithSettings(handlers, handler, files, inputFormat!, route[i + 1].format, _convertSettings, (other, run) => {
-          if (other === handler) return run();
-          // Another tool finishes the file, so wait for its turn as well
-          const turn = (_handlerChain.get(other.name) ?? Promise.resolve()).catch(() => {}).then(run);
-          _handlerChain.set(other.name, turn.catch(() => {}));
-          return turn;
-        });
-      }
-      return handler.doConvert(files, inputFormat!, route[i + 1].format);
-    });
-    _handlerChain.set(handler.name, task.catch(() => {}));
-
+    const isCancelled = () => cancelToken.cancelled || _batchCancelled;
+    cancelToken.stop = () => stopParallel(files);
+    const inTurn = <T>(own: FormatHandler, run: () => Promise<T>): Promise<T> => {
+      const turn = getTurn(own).catch(() => {}).then(() => {
+        if (isCancelled()) throw new Error("Cancelled");
+        return run();
+      });
+      _handlerChain.set(own.name, turn.catch(() => {}));
+      return turn;
+    };
     try {
-      const result = await task;
+      const result = _convertSettings && i === route.length - 2
+        // Each tool that takes part is waited for by itself
+        ? await convertWithSettings(handlers, handler, files, inputFormat, route[i + 1].format, _convertSettings, inTurn)
+        : await inTurn(handler, () => handler.doConvert(files, inputFormat, route[i + 1].format));
       if (!result?.length || result.some(c => !c.bytes.length)) return null;
       files = result;
     } catch (e) {
+      // Stopped by the user, so it didn't fail
+      if (_batchCancelled) cancelToken.cancelled = true;
+      if (cancelToken.cancelled) return null;
       console.error(`[parallel] ${handler.name} error for ${fileData.name}:`, e);
       if (e instanceof FinalError && e.endsSearchFor(route.at(-1)!.format)) _failureReasons.add(e.message);
       return null;
@@ -2377,6 +2414,7 @@ function showBatchProgressPopup(states: BatchFileState[]) {
         state.status = "skipped";
         showBatchProgressPopup(states);
       }
+      state.cancelToken.stop?.();
       // For "converting" status: the cancelToken will cause convertFileDirectly
       // to bail out between handler steps; status updated when it returns.
     });
@@ -2400,6 +2438,7 @@ window._cancelActiveConversion = () => {
   window.traversionGraph.abortSearch();
   const handler = window._activeConversionHandler as any;
   if (handler?.cancel) handler.cancel();
+  stopParallel();
 };
 
 async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
@@ -2544,13 +2583,14 @@ window.tryConvertByTraversing = async function (
     if (el) el.textContent = `Converting with your browser's codecs\u2026 ${Math.min(Math.round(progress * 100), 99)}%`;
   });
   if (_conversionCancelled) return null;
-  if (fastFiles) return { files: fastFiles, path: [from, to] };
+  // The chosen format can be another tool's entry, but FFmpeg takes over if this fails for the next file
+  const direct = getDirectStep(to);
+  if (fastFiles) return { files: fastFiles, path: [from, direct ?? to] };
   // Otherwise FFmpeg converts between these formats in one step. The graph can miss that route,
   // or pick one that encodes twice.
-  const ffmpeg = handlers.find(h => h.name === "FFmpeg");
-  if (ffmpeg && await canTryWebCodecs(from, to)) {
-    const direct = await attemptConvertPath(files, [from, { handler: ffmpeg, format: to.format }]);
-    if (direct || _conversionCancelled || _finalFailure) return direct;
+  if (direct && await canTryWebCodecs(from, to)) {
+    const converted = await attemptConvertPath(files, [from, direct]);
+    if (converted || _conversionCancelled || _finalFailure) return converted;
   }
 
   // With settings, a file can also be rewritten in its own format
@@ -4759,6 +4799,8 @@ const convertSettings = initConvertSettings({
 
 ui.convertButton.onclick = async function () {
 
+  cancelWarmUp();
+
   const inputFiles = selectedFiles;
 
   if (inputFiles.length === 0) {
@@ -5064,7 +5106,7 @@ ui.convertButton.onclick = async function () {
       if (inputFileData.length > 0) {
         // Build batch states for per-file cancel UI
         const queueBatchStates: BatchFileState[] = inputFileData.map((fd, i) => ({
-          file: new File([fd.bytes as BlobPart], fd.name),
+          file: new File([], fd.name), // only the name is used
           inputOption: fileOptions[i],
           status: "queued" as const,
           result: null,
@@ -5118,7 +5160,7 @@ ui.convertButton.onclick = async function () {
             try {
               const result = await convertFileDirectly(fd, cachedRoutes.get(inputKey(state.inputOption))!, state.cancelToken);
               if (result) {
-                queueSuccessFiles.push(...result);
+                state.result = result;
                 state.status = "done";
               } else {
                 state.status = state.cancelToken.cancelled ? "skipped" : "failed";
@@ -5134,6 +5176,8 @@ ui.convertButton.onclick = async function () {
           });
 
           await runConcurrent(tasks, concurrency);
+          // In the order of the files, whichever was done first
+          for (const state of remaining) if (state.result) queueSuccessFiles.push(...state.result);
         }
 
         // Mark any still-queued as skipped
@@ -5245,7 +5289,7 @@ ui.convertButton.onclick = async function () {
 
       // Build batch states for multi-file per-file cancel UI
       const singleBatchStates: BatchFileState[] = inputFileData.map((fd, i) => ({
-        file: new File([fd.bytes as BlobPart], fd.name),
+        file: new File([], fd.name), // only the name is used
         inputOption: fileOptions[i],
         status: "queued" as const,
         result: null,
@@ -5324,7 +5368,7 @@ ui.convertButton.onclick = async function () {
             try {
               const result = await convertFileDirectly(fd, cachedRoutes.get(inputKey(state.inputOption))!, state.cancelToken);
               if (result) {
-                singleResults.push(...result);
+                state.result = result;
                 state.status = "done";
               } else {
                 state.status = state.cancelToken.cancelled ? "skipped" : "failed";
@@ -5340,6 +5384,8 @@ ui.convertButton.onclick = async function () {
           });
 
           await runConcurrent(tasks, concurrency);
+          // In the order of the files, whichever was done first
+          for (const state of remaining) if (state.result) singleResults.push(...state.result);
         }
 
         // Mark any still-queued as skipped

@@ -10,16 +10,6 @@ if (typeof window !== "undefined") {
   (window as any).Buffer = Buffer;
 }
 
-import {
-  parseFlp,
-  readProjectMeta,
-  readProjectTimeInfo,
-  listSamples,
-  listPlugins,
-  getFlVersion,
-  getPPQ
-} from "ts-flp";
-
 class flptojsonHandler implements FormatHandler {
 
   public name: string = "flptojson";
@@ -54,6 +44,16 @@ class flptojsonHandler implements FormatHandler {
     if (outputFormat.format !== "json") {
       throw new Error("Invalid output format. Only JSON is supported.");
     }
+
+    const {
+      parseFlp,
+      readProjectMeta,
+      readProjectTimeInfo,
+      listSamples,
+      listPlugins,
+      getFlVersion,
+      getPPQ
+    } = await import("ts-flp");
 
     const outputFiles: FileData[] = [];
 

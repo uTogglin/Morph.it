@@ -2,7 +2,6 @@ import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { canvasToBytes } from "../utils/canvas-to-bytes.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 
-import Meyda from "meyda";
 import CommonFormats from "src/CommonFormats.ts";
 import { buildWav } from "../utils/build-wav.ts";
 
@@ -174,6 +173,7 @@ class meydaHandler implements FormatHandler {
         const inputBytes = new Uint8Array(inputFile.bytes);
         const audioData = await this.#audioContext.decodeAudioData(inputBytes.buffer);
 
+        const { default: Meyda } = await import("meyda");
         Meyda.bufferSize = bufferSize;
         Meyda.sampleRate = audioData.sampleRate;
         const samples = audioData.getChannelData(0);

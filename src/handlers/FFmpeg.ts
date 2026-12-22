@@ -10,6 +10,8 @@ import normalizeMimeType from "../normalizeMimeType.ts";
 import CommonFormats from "src/CommonFormats.ts";
 import { extraFFmpegArgs, extraFFmpegFormats } from "./ffmpegFormats.ts";
 import { cdnUrlPreload, cdnUrlSync } from "../cdn.ts";
+import { getCachedFFmpegFormats, markFFmpegCacheCurrent } from "./ffmpeg-cache.ts";
+import { getCopyArgs, isCleanCopy, mayCopyTracks, needsOrderCheck } from "./ffmpeg-copy.ts";
 
 class FFmpegHandler implements FormatHandler {
 
@@ -107,13 +109,29 @@ class FFmpegHandler implements FormatHandler {
     }
   }
 
-  async init () {
+  #starting?: Promise<void>;
+  /** Files of a batch can ask for this at the same time, so they share one start */
+  init (): Promise<void> {
+    return this.#starting ??= this.#start().finally(() => this.#starting = undefined);
+  }
+
+  async #start () {
 
     // Resolve the FFmpeg core URL once, so every later reloadFFmpeg() can read
     // it synchronously via cdnUrlSync() instead of re-probing the CDN.
     await cdnUrlPreload("ffmpegCore");
 
     this.#ffmpeg = new FFmpeg();
+
+    // Each conversion loads FFmpeg afresh, so there is no need to do that here
+    const cachedFormats = getCachedFFmpegFormats();
+    if (cachedFormats) {
+      this.supportedFormats = cachedFormats;
+      this.ready = true;
+      return;
+    }
+
+    this.supportedFormats = [];
     await this.loadFFmpeg();
 
     const getMuxerDetails = async (muxer: string) => {
@@ -307,6 +325,7 @@ class FFmpegHandler implements FormatHandler {
 
     this.#ffmpeg.terminate();
 
+    markFFmpegCacheCurrent();
     this.ready = true;
   }
 
@@ -365,8 +384,29 @@ class FFmpegHandler implements FormatHandler {
     }
     await this.#ffmpeg.writeFile("list.txt", new TextEncoder().encode(listString));
 
-    const command = ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt"];
-    try { if (localStorage.getItem("convert-privacy") === "true") command.push("-map_metadata", "-1"); } catch {}
+    // Without chosen options, tracks that fit the new format are copied. An empty list means that failed.
+    let copyArgs: string[] | null = null;
+    if (!args && inputFiles.length === 1 && mayCopyTracks(inputFormat, outputFormat)) {
+      const entryName = `file_0.${inputFormat.extension}`;
+      const info = await this.getStdout(async () => {
+        await this.#ffmpeg!.exec(["-hide_banner", "-i", entryName]);
+      });
+      const reordered = needsOrderCheck(info) && await this.getStdout(async () => {
+        await this.#ffmpeg!.ffprobe(["-v", "error", "-select_streams", "v", "-show_entries", "stream=has_b_frames", "-of", "default=nw=1", entryName]);
+      });
+      copyArgs = getCopyArgs(info, inputFiles[0].bytes, outputFormat, reordered !== false && reordered.trim() === "has_b_frames=0");
+    }
+
+    const command = copyArgs
+      ? ["-hide_banner", "-i", `file_0.${inputFormat.extension}`]
+      : ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt"];
+    try {
+      if (localStorage.getItem("convert-privacy") === "true") {
+        command.push("-map_metadata", "-1");
+        // Unlike a list, a file brings its chapters along
+        if (copyArgs) command.push("-map_chapters", "-1");
+      }
+    } catch {}
     if (outputFormat.internal === "png" || outputFormat.internal === "jpeg") {
       command.push("-f", "image2", "-update", "1", "-frames:v", "1");
       command.push(...outputFormat.internal === "png" ? ["-c:v", "png"] : ["-c:v", "mjpeg", "-q:v", "2"]);
@@ -421,15 +461,27 @@ class FFmpegHandler implements FormatHandler {
       if (outputFormat.internal === "webm") filters += ",format=yuv420p";
       command.push("-vf", `format=rgba,split[a][b];[a]drawbox=color=white:replace=1:t=fill[w];[w][b]overlay=format=auto${filters}`);
     }
+    if (copyArgs) command.push(...copyArgs);
     command.push("output");
 
     const stdout = await this.getStdout(async () => {
-      await this.#ffmpeg!.exec(command);
+      await this.#ffmpeg!.exec(command).catch(e => {
+        // A crash while copying leaves encoding to try. It ends the log without a final time.
+        if (!copyArgs || String(e?.message ?? e).includes("terminate")) throw e;
+      });
     });
 
     for (let i = 0; i < fileIndex; i ++) {
       const entryName = `file_${i}.${inputFormat.extension}`;
       await this.#ffmpeg.deleteFile(entryName);
+    }
+
+    if (copyArgs) {
+      if (!isCleanCopy(stdout)) {
+        console.info(`[ffmpeg] "${inputFiles[0].name}" can't be copied to ${outputFormat.format}, encoding it instead.`);
+        return this.doConvert(inputFiles, inputFormat, outputFormat, []);
+      }
+      console.info(`[ffmpeg] ${inputFiles[0].name} → ${outputFormat.format}: ${copyArgs.join(" ")}`);
     }
 
     if (stdout.includes("Conversion failed!\n")) {

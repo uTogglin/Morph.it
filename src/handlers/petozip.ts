@@ -3,7 +3,6 @@
 
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
-import * as Pe from "pe-library"; 
 import JSZip from "jszip";
 
 import { Buffer } from "buffer";
@@ -46,6 +45,7 @@ class peToZipHandler implements FormatHandler {
       throw new Error("Invalid output format. Only ZIP is supported.");
     }
 
+    const Pe = await import("pe-library");
     const outputFiles: FileData[] = [];
 
     for (const inputFile of inputFiles) {

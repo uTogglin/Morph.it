@@ -1,9 +1,11 @@
-import { Font, Glyph, Path, parse } from "opentype.js";
-import { SVGPathData } from "svg-pathdata";
-import { compress, decompress} from 'woff2-encoder';
+import type { Font, Glyph, Path } from "opentype.js";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName, exactBuffer } from "../utils/file-utils.ts";
 import CommonFormats from 'src/CommonFormats.ts';
+
+// Loaded with the first file
+let opentype: typeof import("opentype.js");
+let SVGPathData: typeof import("svg-pathdata").SVGPathData;
 
 function escapeHtml(str: string) {
   const map = new Map<string, string>();
@@ -35,7 +37,7 @@ function fontName(font: Font, key: "fontFamily" | "fullName"): string {
 
 function parseFont(bytes: Uint8Array): Font {
   try {
-    return parse(exactBuffer(bytes));
+    return opentype.parse(exactBuffer(bytes));
   } catch (e) {
     // It can't read every colour table (Segoe UI Emoji, for one). Only the shapes matter here, so hide those.
     const copy = bytes.slice();
@@ -48,7 +50,7 @@ function parseFont(bytes: Uint8Array): Font {
       hidden = true;
     }
     if (!hidden) throw e;
-    return parse(copy.buffer);
+    return opentype.parse(copy.buffer);
   }
 }
 
@@ -124,7 +126,7 @@ function sfntToSvg(inputFile: FileData, encoder: TextEncoder) {
 }
 
 function svgPathToOpenTypePath(d: string): Path {
-  const path = new Path();
+  const path = new opentype.Path();
 
   const commands = new SVGPathData(d).toAbs().commands;
 
@@ -174,11 +176,11 @@ function svgToOtf(inputFile: FileData, decoder: TextDecoder) {
   const glyphs: Glyph[] = [];
 
   glyphs.push(
-    new Glyph({
+    new opentype.Glyph({
       name: ".notdef",
       unicode: undefined,
       advanceWidth: unitsPerEm / 2,
-      path: new Path()
+      path: new opentype.Path()
     })
   );
 
@@ -200,7 +202,7 @@ function svgToOtf(inputFile: FileData, decoder: TextDecoder) {
     const glyphName = node.getAttribute("glyph-name");
 
     glyphs.push(
-      new Glyph({
+      new opentype.Glyph({
         name: glyphName || `uni${unicode.toString(16).toUpperCase()}`,
         unicode,
         advanceWidth,
@@ -209,7 +211,7 @@ function svgToOtf(inputFile: FileData, decoder: TextDecoder) {
     );
   }
 
-  const font = new Font({
+  const font = new opentype.Font({
     familyName: fontFace.getAttribute("font-family") || "ConvertedFont",
     styleName: fontFace.getAttribute("style-name") || "Regular",
     unitsPerEm,
@@ -253,6 +255,7 @@ async function sfntToWoff2(inputFile: FileData): Promise<FileData> {
     ? fontToOtfBytes(parseFont(inputFile.bytes))
     : inputFile.bytes;
 
+  const { compress } = await import("woff2-encoder");
   const bytes = await compress(sfnt);
 
   const name = getBaseName(inputFile.name) + ".woff2";
@@ -262,7 +265,7 @@ async function sfntToWoff2(inputFile: FileData): Promise<FileData> {
 
 async function normalizeToSfnt(inputFile: FileData, inputFormat: FileFormat, decoder: TextDecoder): Promise<Uint8Array> {
   if (inputFormat.internal === "woff2")
-    return await decompress(inputFile.bytes);
+    return await (await import("woff2-encoder")).decompress(inputFile.bytes);
   else if (inputFormat.internal === "svg")
     return svgToOtf(inputFile, decoder).bytes;
 
@@ -292,6 +295,8 @@ class fontHandler implements FormatHandler {
     outputFormat: FileFormat
   ): Promise<FileData[]> {
     if (outputFormat.internal !== "svg" && outputFormat.internal !== "otf" && outputFormat.internal !== "woff2") throw new Error("Invalid output format.");
+
+    [opentype, { SVGPathData }] = await Promise.all([import("opentype.js"), import("svg-pathdata")]);
 
     const outputFiles: FileData[] = [];
     const encoder = new TextEncoder();

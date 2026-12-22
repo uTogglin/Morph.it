@@ -1,7 +1,6 @@
 import { FormatDefinition } from "../FormatHandler.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats, { Category } from "src/CommonFormats.ts";
-import { BSON } from "bson";
 
 const bsonFormat = new FormatDefinition(
   "Binary JSON",
@@ -34,6 +33,7 @@ class bsonHandler implements FormatHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+    const { BSON } = await import("bson");
     switch (inputFormat.mime) {
       case CommonFormats.JSON.mime:
         if (outputFormat.mime !== bsonFormat.mime) {

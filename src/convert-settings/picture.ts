@@ -3,7 +3,7 @@ import {
   ColorSpace, DitherMethod, Gravity, MagickGeometry, QuantizeSettings,
   type IMagickImage, type IMagickImageCollection,
 } from "@imagemagick/magick-wasm";
-import type { PictureTweak } from "../handlers/ImageMagick.ts";
+import type { PictureTweak } from "../handlers/magickConvert.ts";
 import { changesSize, getTargetSize, type ConvertSettings } from "./model.ts";
 
 function resize(image: IMagickImage, s: ConvertSettings) {
@@ -26,11 +26,14 @@ function removeMetadata(image: IMagickImage) {
   if (profile) image.setProfile(profile);
 }
 
-export function makePictureTweak(
-  s: ConvertSettings, options: { isGif: boolean, isAnimated: boolean, removeMetadata: boolean, quality?: number }
-): PictureTweak {
+interface TweakOptions { isGif: boolean, isAnimated: boolean, removeMetadata: boolean, quality?: number }
+/** The arguments of {@link makePictureTweak}, which can be sent to a worker */
+export interface PicturePlan { settings: ConvertSettings, options: TweakOptions }
+
+export function makePictureTweak(s: ConvertSettings, options: TweakOptions): PictureTweak {
   let resizedFrames = false;
   return {
+    plan: { settings: s, options },
     read (frames: IMagickImageCollection) {
       if (changesSize(s) && frames.length > 1 && options.isAnimated) {
         // Frames may only hold what changed, at an offset. Complete them before scaling.

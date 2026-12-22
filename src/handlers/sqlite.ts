@@ -1,7 +1,5 @@
 import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
-import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
-import { parse } from "papaparse";
 
 class sqlite3Handler implements FormatHandler {
 
@@ -11,6 +9,7 @@ class sqlite3Handler implements FormatHandler {
   private sqlite3: any;
 
   async init () {
+    const { default: sqlite3InitModule } = await import("@sqlite.org/sqlite-wasm");
     this.sqlite3 = await sqlite3InitModule();
     this.supportedFormats = [
       {
@@ -112,6 +111,7 @@ class sqlite3Handler implements FormatHandler {
 
 
     if (inputFormat.internal === "csv" && outputFormat.internal === "sqlite3") {
+        const { parse } = (await import("papaparse")).default;
         const db = new sqlite3.oo1.DB();
         if (!db.pointer) {
             throw new Error("Database pointer is undefined")

@@ -24,6 +24,10 @@ function getCachePref(): "yes" | "no" | null {
   return null;
 }
 
+/**
+ * AI models only run in workers, which can't read this. Each gets the choice with its
+ * load request, and hands it to @huggingface/transformers (see loadTransformers).
+ */
 export { getCachePref };
 
 /**
@@ -119,19 +123,6 @@ export async function clearAllSiteData(): Promise<void> {
 }
 
 /**
- * Tell @huggingface/transformers whether to use its browser cache.
- * Called early — before any pipeline is created.
- */
-export async function applyHfCachePolicy(): Promise<void> {
-  const enabled = getCachePref() === "yes";
-  try {
-    const { env } = await import("@huggingface/transformers");
-    env.useBrowserCache = enabled;
-    console.log(`[Cache] HuggingFace browser cache ${enabled ? "enabled" : "disabled"}`);
-  } catch {}
-}
-
-/**
  * Show the first-visit caching prompt as its own overlay (independent of the
  * shared #popup element so it won't be clobbered by the format-loading flow).
  */
@@ -192,7 +183,6 @@ export function showCachePrompt(): void {
     if (toggle) toggle.classList.add("active");
     dismiss();
     requestPersistentStorage();
-    applyHfCachePolicy();
   });
 
   box.querySelector("#cache-prompt-no")!.addEventListener("click", () => {
@@ -200,6 +190,5 @@ export function showCachePrompt(): void {
     const toggle = document.querySelector("#cache-models-toggle");
     if (toggle) toggle.classList.remove("active");
     dismiss();
-    applyHfCachePolicy();
   });
 }

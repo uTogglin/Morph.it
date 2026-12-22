@@ -1,8 +1,10 @@
-import * as vexml from '@stringsync/vexml';
-import VexFlow from 'vexflow';
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats from 'src/CommonFormats.ts';
 import { buildMidi, addNote } from './midi/midifilelib.js';
+
+// 1.5 MB with its fonts, so loaded in init()
+let vexml: typeof import('@stringsync/vexml');
+let VexFlow: typeof import('vexflow').default;
 
 class VexFlowHandler implements FormatHandler {
 
@@ -12,6 +14,7 @@ class VexFlowHandler implements FormatHandler {
   private static fontsLoaded = false;
 
   async init() {
+    [vexml, { default: VexFlow }] = await Promise.all([import('@stringsync/vexml'), import('vexflow')]);
     this.supportedFormats = [
       CommonFormats.MUSICXML.builder("musicxml").allowFrom(),
       CommonFormats.MXL.builder("mxl").allowFrom(),
