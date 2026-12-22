@@ -68,7 +68,7 @@ export default function pages() {
     return withIcons(html, shared);
   }
 
-  return {
+  return [{
     name: "pages",
     configResolved(config) { root = config.root; },
     configureServer(server) {
@@ -77,5 +77,9 @@ export default function pages() {
       });
     },
     transformIndexHtml: { order: "pre", handler: fill },
-  };
+  }, {
+    // Cloudflare's Rocket Loader holds scripts back until the page is drawn, which flashes the wrong colours
+    name: "scripts-at-once",
+    transformIndexHtml: { order: "post", handler: html => html.replace(/<script(?=[ >])/g, '<script data-cfasync="false"') },
+  }];
 }
