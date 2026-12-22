@@ -6,9 +6,12 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { loadPdfjs, openPdf } from "./utils/pdfjs.ts";
 import { inspectPdf, lockedMessage, PdfFileError } from "./pdf-pages.ts";
 import {
-  apply, invert, loadMarks, marksToJson, paintMarks, SCENE, sceneMatrix, type Matrix, type TextEdit,
+  apply, BASELINE, cssWeight, invert, loadMarks, marksToJson, paintMarks, restyleEdits, SCENE, sceneMatrix, weightOf,
+  type Matrix, type PdfFontUse, type TextEdit,
 } from "./pdf-editor-marks.ts";
 import { initPagePanel, pageSize, plural, showStamp, stampedPages, type Page, type Place, type Source, type Stamp } from "./pdf-editor-pages.ts";
+import { initFontPanel, initFontPicker, lackingLetters, PdfFaces, standIn, type PdfFace } from "./pdf-editor-fonts.ts";
+import { findFont, loadLibrary, nearestStyle, showFont, styleName, WEIGHTS, type FontChoice } from "./pdf-fonts.ts";
 
 type PdeTool = "select" | "text" | "draw" | "highlight" | "redact" | "image";
 type HlMode = "pen" | "box";
@@ -64,15 +67,16 @@ export function initPdfEditorTool() {
   const brushLabel = document.getElementById("pde-brush-label") as HTMLSpanElement;
   const fontInput = document.getElementById("pde-font-size") as HTMLInputElement;
   const fontSearchInput = document.getElementById("pde-font-search") as HTMLInputElement;
-  const fontListEl = document.getElementById("pde-font-list") as HTMLDivElement;
+  const fontNote = document.getElementById("pde-font-note") as HTMLParagraphElement;
+  const weightSelect = document.getElementById("pde-font-weight") as HTMLSelectElement;
+  const lineSpacingInput = document.getElementById("pde-line-spacing") as HTMLInputElement;
+  const letterSpacingInput = document.getElementById("pde-letter-spacing") as HTMLInputElement;
   const boldBtn = document.getElementById("pde-bold") as HTMLButtonElement;
   const italicBtn = document.getElementById("pde-italic") as HTMLButtonElement;
   const underlineBtn = document.getElementById("pde-underline") as HTMLButtonElement;
   const strikeBtn = document.getElementById("pde-strikethrough") as HTMLButtonElement;
   const bulletBtn = document.getElementById("pde-bullet") as HTMLButtonElement;
   const matchTextBtn = document.getElementById("pde-match-text") as HTMLButtonElement;
-  const changeDocFontBtn = document.getElementById("pde-change-doc-font") as HTMLButtonElement;
-  const docFontStatus = document.getElementById("pde-doc-font-status") as HTMLSpanElement;
   const alignBtns = document.querySelectorAll<HTMLButtonElement>("[data-pde-align]");
   const hlModePenBtn = document.getElementById("pde-hl-mode-pen") as HTMLButtonElement;
   const hlModeBoxBtn = document.getElementById("pde-hl-mode-box") as HTMLButtonElement;
@@ -90,8 +94,6 @@ export function initPdfEditorTool() {
     /** Page id → what was added to it (see pdf-editor-marks.ts) */
     marks: Map<number, string>;
     stamp: Stamp | null;
-    /** Family chosen with "Change Document Font" */
-    font?: string;
   }
   const EMPTY: DocState = { pages: [], marks: new Map(), stamp: null };
   let state = EMPTY;
@@ -121,8 +123,6 @@ export function initPdfEditorTool() {
   let scene: Matrix = [1, 0, 0, 1, 0, 0];
   /** Its marks as last saved in `state` */
   let savedMarks = "";
-  /** Document-wide font its text was set in */
-  let pageFont: string | undefined;
   let holdHistory = false;
   let imageUrls: string[] = [];
 
@@ -153,183 +153,134 @@ export function initPdfEditorTool() {
   let redactDragStart: { x: number; y: number } | null = null;
   let redactDragRect: any = null;
 
-  // ── Font picker state ──
-  interface FontEntry { id: string; family: string; category: string; }
-  let fontsourceList: FontEntry[] | null = null;
-  let fontsourceFetching = false;
-  let currentFontFamily = "Arial";
-  const loadedFonts = new Set<string>();
+  /* ── Fonts of added and edited text ── */
+  /** `own` is a font of the PDF, used as long as it has all letters; the rest describes what stands in for it. */
+  interface TextFont { family: string; weight: number; italic: boolean; own?: PdfFontUse; }
+  /** For new text, and what the controls show. */
+  let current: TextFont = { family: "Arial", weight: 400, italic: false };
+  const faces = new PdfFaces();
 
-  let docFontPickerMode = false;
+  const isText = (obj: any) => obj?.type === "i-text" || obj?.type === "textbox" || obj?.type === "text";
+  const activeText = () => { const obj = fabricCanvas?.getActiveObject(); return isText(obj) ? obj : null; };
+  const useFace = (face: PdfFace): TextFont => {
+    const look = { family: standIn(face), weight: face.style.weight, italic: face.style.italic };
+    return face.css ? { ...look, own: { css: face.css, ...look } } : look;
+  };
+  function fontOf(obj: any): TextFont {
+    const own: PdfFontUse | undefined = obj._pdeFont;
+    if (own && obj.fontFamily === own.css) return { family: own.family, weight: own.weight, italic: own.italic, own };
+    return { family: obj.fontFamily || "Arial", weight: weightOf(obj), italic: obj.fontStyle === "italic" };
+  }
+  const labelOf = ({ family, own }: TextFont) => (own && faces.byCss.get(own.css)?.label) || family;
 
-  const SYSTEM_FONTS: FontEntry[] = [
-    { id: "_arial", family: "Arial", category: "sans-serif" },
-    { id: "_book-antiqua", family: "Book Antiqua", category: "serif" },
-    { id: "_calibri", family: "Calibri", category: "sans-serif" },
-    { id: "_cambria", family: "Cambria", category: "serif" },
-    { id: "_comic-sans-ms", family: "Comic Sans MS", category: "sans-serif" },
-    { id: "_consolas", family: "Consolas", category: "monospace" },
-    { id: "_courier-new", family: "Courier New", category: "monospace" },
-    { id: "_garamond", family: "Garamond", category: "serif" },
-    { id: "_georgia", family: "Georgia", category: "serif" },
-    { id: "_helvetica", family: "Helvetica", category: "sans-serif" },
-    { id: "_impact", family: "Impact", category: "sans-serif" },
-    { id: "_palatino-linotype", family: "Palatino Linotype", category: "serif" },
-    { id: "_segoe-ui", family: "Segoe UI", category: "sans-serif" },
-    { id: "_tahoma", family: "Tahoma", category: "sans-serif" },
-    { id: "_times-new-roman", family: "Times New Roman", category: "serif" },
-    { id: "_trebuchet-ms", family: "Trebuchet MS", category: "sans-serif" },
-    { id: "_verdana", family: "Verdana", category: "sans-serif" },
-  ];
-
-  async function fetchFontsourceList(): Promise<FontEntry[]> {
-    if (fontsourceList) return fontsourceList;
-    if (fontsourceFetching) {
-      // Wait for in-flight fetch
-      return new Promise(resolve => {
-        const check = setInterval(() => {
-          if (fontsourceList) { clearInterval(check); resolve(fontsourceList); }
-        }, 100);
-      });
-    }
-    fontsourceFetching = true;
-    try {
-      const resp = await fetch("https://api.fontsource.org/v1/fonts?subsets=latin");
-      const data: any[] = await resp.json();
-      fontsourceList = data.map(f => ({ id: f.id, family: f.family, category: f.category || "sans-serif" }));
-    } catch (err) {
-      console.warn("[PDF Editor] Failed to fetch Fontsource fonts:", err);
-      fontsourceList = [];
-    }
-    fontsourceFetching = false;
-    return fontsourceList;
+  /** Give text a font. One of the PDF gives way to its stand-in when it lacks a letter. */
+  function setTextFont(obj: any, font: TextFont, hint = "") {
+    const own = font.own && PdfFaces.has(faces.byCss.get(font.own.css), obj.text) ? font.own : undefined;
+    if (font.own) obj._pdeFont = font.own; else delete obj._pdeFont;
+    obj.set(own ? { fontFamily: own.css, fontWeight: "normal", fontStyle: "normal" }
+      : { fontFamily: font.family, fontWeight: cssWeight(font.weight), fontStyle: font.italic ? "italic" : "normal" });
+    obj.setCoords();
+    fabricCanvas.requestRenderAll();
+    void showText(obj, hint);
   }
 
-  async function loadFontsourceFont(fontId: string, family: string): Promise<boolean> {
-    if (loadedFonts.has(family)) return true;
-    if (fontId.startsWith("_")) return true; // system font
+  /** Load what a piece of text needs, lay it out again, and say what its font can't do. */
+  async function showText(obj: any, hint = "") {
+    const { family, weight, italic, own } = fontOf(obj), text: string = obj.text;
+    const isCurrent = () => obj.fontFamily === (own?.css ?? family) && obj.text === text;
+    if (own) { note(hint); return; }
+    if (obj._pdeFont) {
+      const face = faces.byCss.get(obj._pdeFont.css), lacks = [...new Set(text.replace(/\s/g, ""))].filter(c => !PdfFaces.has(face, c));
+      hint = `The font in this PDF has no ${lacks.slice(0, 8).join(" ") || "such letters"}, so this text is in ${family} instead.`;
+    }
     try {
-      const weights = [400, 700];
-      const styles: Array<"normal" | "italic"> = ["normal", "italic"];
-      const promises: Promise<void>[] = [];
-      for (const w of weights) {
-        for (const s of styles) {
-          const url = `https://cdn.jsdelivr.net/fontsource/fonts/${fontId}@latest/latin-${w}-${s}.woff2`;
-          const face = new FontFace(family, `url(${url})`, { weight: String(w), style: s });
-          promises.push(face.load().then(() => { document.fonts.add(face); }));
-        }
+      let font = findFont(family);
+      if (!font || (font.system && !obj._pdeFont)) { await loadLibrary().catch(() => {}); font = findFont(family); }
+      if (font && !font.system) {
+        const style = nearestStyle(font, weight, italic);
+        await showFont(font, style.weight, style.italic, text);
+        const lacks = await lackingLetters(font, style.weight, style.italic, text);
+        if (lacks.length) hint = `${family} has no ${lacks.slice(0, 8).join(" ")}, so another font is used for ${lacks.length === 1 ? "it" : "them"}.`;
+        relayout(obj, family);
       }
-      await Promise.allSettled(promises);
-      loadedFonts.add(family);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function getAllFonts(): FontEntry[] {
-    const webFonts = fontsourceList || [];
-    // Merge: system fonts first, then web fonts (skip duplicates by family name)
-    const seen = new Set<string>();
-    const result: FontEntry[] = [];
-    for (const f of SYSTEM_FONTS) { seen.add(f.family.toLowerCase()); result.push(f); }
-    for (const f of webFonts) { if (!seen.has(f.family.toLowerCase())) { seen.add(f.family.toLowerCase()); result.push(f); } }
-    return result;
-  }
-
-  function renderFontList(filter: string) {
-    const fonts = getAllFonts();
-    const lower = filter.toLowerCase();
-    const filtered = lower ? fonts.filter(f => f.family.toLowerCase().includes(lower)) : fonts;
-    const capped = filtered.slice(0, 100);
-
-    fontListEl.innerHTML = "";
-    for (const f of capped) {
-      const div = document.createElement("div");
-      div.className = "pde-font-item" + (f.family === currentFontFamily ? " active" : "");
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = f.family;
-      const catSpan = document.createElement("span");
-      catSpan.className = "pde-font-category";
-      catSpan.textContent = f.category;
-      div.appendChild(nameSpan);
-      div.appendChild(catSpan);
-      div.addEventListener("mousedown", (e) => {
-        e.preventDefault(); // prevent blur before click completes
-        selectFont(f);
-      });
-      fontListEl.appendChild(div);
-    }
-    if (capped.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "pde-font-item";
-      empty.textContent = "No fonts found";
-      empty.style.color = "var(--text-muted)";
-      fontListEl.appendChild(empty);
-    }
-  }
-
-  async function selectFont(font: FontEntry) {
-    currentFontFamily = font.family;
-    fontSearchInput.value = font.family;
-    fontListEl.classList.remove("open");
-
-    // Load web font if needed
-    if (!font.id.startsWith("_")) {
-      await loadFontsourceFont(font.id, font.family);
-    }
-
-    // Document-wide font override mode
-    if (docFontPickerMode) {
-      docFontPickerMode = false;
-      changeDocFontBtn.classList.remove("active");
-      await applyDocumentFontOverride(font);
+    } catch (err: any) {
+      if (isCurrent()) note(`${family} couldn't be loaded. ${err.message}`, () => void showText(obj, hint));
       return;
     }
-
-    // Apply to active text object
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      obj.set("fontFamily", font.family);
-      fabricCanvas.renderAll();
-      commitMarks();
-    }
+    if (isCurrent()) note(hint);
   }
 
-  // Font picker event handlers
-  fontSearchInput.addEventListener("focus", async () => {
-    fontSearchInput.select();
-    await fetchFontsourceList();
-    renderFontList(fontSearchInput.value === currentFontFamily ? "" : fontSearchInput.value);
-    fontListEl.classList.add("open");
-  });
-
-  fontSearchInput.addEventListener("input", () => {
-    renderFontList(fontSearchInput.value);
-    fontListEl.classList.add("open");
-  });
-
-  document.addEventListener("mousedown", (e) => {
-    const picker = document.getElementById("pde-font-picker");
-    if (picker && !picker.contains(e.target as Node)) {
-      fontListEl.classList.remove("open");
-      // Restore display to current font if user didn't pick
-      fontSearchInput.value = currentFontFamily;
-      // Cancel doc font picker mode if active
-      if (docFontPickerMode) {
-        docFontPickerMode = false;
-        changeDocFontBtn.classList.remove("active");
-      }
-    }
-  });
-
-  /** Try to load a font family from Fontsource (best-effort). Returns the family name. */
-  async function tryLoadFont(family: string): Promise<void> {
-    if (loadedFonts.has(family)) return;
-    const list = fontsourceList || await fetchFontsourceList();
-    const entry = list.find(f => f.family.toLowerCase() === family.toLowerCase());
-    if (entry) await loadFontsourceFont(entry.id, entry.family);
+  /** Measure text again once its font has arrived. That is no change of its own to undo. */
+  function relayout(obj: any, family: string) {
+    if (obj.fontFamily !== family || !fabricCanvas?.getObjects().includes(obj)) return;
+    const clean = loadedId && serializeFabricState() === savedMarks, width = obj.width;
+    (fabricModule.cache ?? fabricModule.default?.cache)?.clearFontCache(family);
+    obj.initDimensions();
+    obj.setCoords();
+    if (clean && obj.width !== width) { savedMarks = serializeFabricState(); keepMarks(loadedId, savedMarks); }
+    fabricCanvas.requestRenderAll();
   }
+
+  function note(message: string, retry?: () => void) {
+    fontNote.textContent = message;
+    fontNote.hidden = !message;
+    if (!retry) return;
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "pde-link-btn";
+    again.textContent = "Try again";
+    again.addEventListener("click", retry);
+    fontNote.append(" ", again);
+  }
+
+  /** Use a font for the selected text, or for the next one. */
+  function chooseFont(font: TextFont, hint = "") {
+    current = font;
+    const obj = activeText();
+    if (obj) { setTextFont(obj, font, hint); current = fontOf(obj); } else note(hint);
+    showCurrentFont();
+    if (obj) commitMarks();
+  }
+
+  function chooseStyle(weight: number, italic: boolean) {
+    const face = current.own && faces.byCss.get(current.own.css);
+    const sibling = face && faces.sibling(face, weight, italic, activeText()?.text ?? "");
+    if (sibling) { chooseFont(useFace(sibling)); return; }
+    const font = findFont(current.family), style = font ? nearestStyle(font, weight, italic) : { weight, italic };
+    const lacks = style.italic !== italic || (style.weight >= 600) !== (weight >= 600);
+    chooseFont({ family: current.family, ...style }, lacks ? `${current.family} has no ${styleName({ weight, italic }).toLowerCase()} style.` : "");
+  }
+
+  function showCurrentFont() {
+    const { weight, italic, family } = current, font = findFont(family);
+    fontPicker.refresh();
+    boldBtn.classList.toggle("active", weight >= 600);
+    italicBtn.classList.toggle("active", italic);
+    boldBtn.setAttribute("aria-pressed", String(weight >= 600));
+    italicBtn.setAttribute("aria-pressed", String(italic));
+    const weights = [...new Set([...(font?.weights ?? [400, 700]), weight])].sort((a, b) => a - b);
+    weightSelect.replaceChildren(...weights.map(w => new Option(WEIGHTS[w] ?? String(w), String(w), false, w === weight)));
+    weightSelect.disabled = weights.length < 2;
+  }
+
+  /** The fonts of the PDF seen so far, those of this page first. */
+  function facesNow(): FontChoice[] {
+    const here = [...(pageTextContent.get(currentId)?._faces as Map<string, PdfFace> | undefined)?.values() ?? []].filter(f => f.css);
+    return [...here, ...faces.byCss.values()].filter((f, i, all) => all.findIndex(o => o.label === f.label) === i)
+      .map(f => ({ id: `pdf:${f.css}`, family: f.label, category: f.kind, weights: [f.style.weight], italic: f.style.italic, subsets: [] }));
+  }
+
+  const fontPicker = initFontPicker({
+    input: fontSearchInput, place: document.getElementById("pde-font-picker")!,
+    current: () => labelOf(current),
+    text: () => activeText()?.text ?? "",
+    inPdf: facesNow,
+    pick: font => {
+      const face = font.id.startsWith("pdf:") && faces.byCss.get(font.id.slice(4));
+      chooseFont(face ? useFace(face) : { family: font.family, ...nearestStyle(font, current.weight, current.italic) });
+    },
+  });
+  showCurrentFont();
 
   function getDefaults() {
     const brush = (() => { try { return parseInt(localStorage.getItem("convert-pde-brush") ?? "3"); } catch { return 3; } })();
@@ -343,7 +294,7 @@ export function initPdfEditorTool() {
   const MAX_OPEN_DOCS = 3;
 
   function openSource(source: number): Promise<PDFDocumentProxy> {
-    const doc = openDocs.get(source) ?? openPdf(sources[source].bytes);
+    const doc = openDocs.get(source) ?? openPdf(sources[source].bytes, true);
     openDocs.delete(source);
     openDocs.set(source, doc);
     trimDocs(source);
@@ -377,7 +328,7 @@ export function initPdfEditorTool() {
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
         let doc: PDFDocumentProxy;
-        try { doc = await openPdf(bytes); } catch (err: any) {
+        try { doc = await openPdf(bytes, true); } catch (err: any) {
           throw err?.name === "PasswordException" ? new PdfFileError(lockedMessage(file.name)) : err;
         }
         try {
@@ -538,9 +489,13 @@ export function initPdfEditorTool() {
     zoom = 1;
     fitWidth = false;
     pageTextContent.clear();
-    docFontPickerMode = false;
-    changeDocFontBtn.classList.remove("active");
-    docFontStatus.style.display = "none";
+    faces.clear();
+    fontPanel.reset();
+    fontPreview = null;
+    shownPreview = false;
+    current = { family: "Arial", weight: 400, italic: false };
+    showCurrentFont();
+    note("");
     fabricCanvas?.clear();
     fabricCanvas?.setDimensions({ width: 1, height: 1 });
     bgCanvas.width = bgCanvas.height = 0;
@@ -594,7 +549,7 @@ export function initPdfEditorTool() {
       dropArea.focus();
     },
     say, fail,
-    look: page => `${page.rotate}|${lookIds.get(state.marks.get(page.id) ?? "") ?? numberLook(state.marks.get(page.id)!)}`,
+    look: page => `${page.source}|${page.rotate}|${lookIds.get(state.marks.get(page.id) ?? "") ?? numberLook(state.marks.get(page.id)!)}`,
     draw: drawThumb,
   });
 
@@ -618,7 +573,7 @@ export function initPdfEditorTool() {
     canvas.height = Math.max(1, Math.round(base.height * scale));
     const ctx = canvas.getContext("2d")!;
     ctx.imageSmoothingQuality = "high";
-    if (page.id === loadedId) ctx.drawImage(bgCanvas, 0, 0, canvas.width, canvas.height);
+    if (page.id === loadedId && !shownPreview) ctx.drawImage(bgCanvas, 0, 0, canvas.width, canvas.height);
     else {
       await view.render({ canvas, canvasContext: ctx, viewport: view.getViewport({ scale, rotation }) }).promise;
       if (view !== currentView) view.cleanup();
@@ -638,6 +593,7 @@ export function initPdfEditorTool() {
     if (!still) currentId = pages[Math.min(at, pages.length - 1)].id;
     say(message);
     panel.refresh();
+    fontPanel.pagesChanged();
     if (!still || still.rotate !== turned) void renderPage();
     else updatePageInfo();
   }
@@ -665,7 +621,7 @@ export function initPdfEditorTool() {
   function updatePropsPanel() {
     if (!fabricCanvas) return;
     const obj = fabricCanvas.getActiveObject();
-    const isTextObj = obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text");
+    const isTextObj = isText(obj);
     const isHighlightTool = activePdeTool === "highlight";
 
     // Show/hide property sections
@@ -682,11 +638,11 @@ export function initPdfEditorTool() {
 
     // Populate text properties from selected object
     if (isTextObj) {
-      currentFontFamily = obj.fontFamily || "Arial";
-      fontSearchInput.value = currentFontFamily;
+      current = fontOf(obj);
+      showCurrentFont();
       fontInput.value = String(Math.round(obj.fontSize || 16));
-      boldBtn.classList.toggle("active", obj.fontWeight === "bold");
-      italicBtn.classList.toggle("active", obj.fontStyle === "italic");
+      lineSpacingInput.value = String(Math.round((obj.lineHeight ?? 1.16) * 100) / 100);
+      letterSpacingInput.value = String(Math.round((obj.charSpacing ?? 0) / 10));
       underlineBtn.classList.toggle("active", !!obj.underline);
       strikeBtn.classList.toggle("active", !!obj.linethrough);
       bulletBtn.classList.toggle("active", bulletedObjects.has(obj));
@@ -739,7 +695,23 @@ export function initPdfEditorTool() {
     // Selection state for delete button + properties panel
     fabricCanvas.on("selection:created", () => { deleteBtn.disabled = false; updatePropsPanel(); });
     fabricCanvas.on("selection:updated", () => { deleteBtn.disabled = false; updatePropsPanel(); });
-    fabricCanvas.on("selection:cleared", () => { deleteBtn.disabled = true; updatePropsPanel(); });
+    fabricCanvas.on("selection:cleared", () => {
+      deleteBtn.disabled = true;
+      lineSpacingInput.value = "1.16";
+      letterSpacingInput.value = "0";
+      updatePropsPanel();
+    });
+
+    // Letters the font lacks, or hasn't loaded yet
+    fabricCanvas.on("text:changed", ({ target: obj }: any) => {
+      if (!obj) return;
+      const own: PdfFontUse | undefined = obj._pdeFont;
+      if (own && (obj.fontFamily === own.css) !== PdfFaces.has(faces.byCss.get(own.css), obj.text)) {
+        setTextFont(obj, { ...own, own });
+        current = fontOf(obj);
+        showCurrentFont();
+      } else if (!own || obj.fontFamily !== own.css) void showText(obj);
+    });
 
     // Auto-bullet on text changes
     fabricCanvas.on("text:changed", (opt: any) => {
@@ -778,7 +750,7 @@ export function initPdfEditorTool() {
           fabricCanvas.add(cover, text);
           holdHistory = false;
           commitMarks();
-          void useWebFont(text, text.fontFamily);
+          void showText(text);
           fabricCanvas.setActiveObject(text);
           text.enterEditing();
           text.selectAll();
@@ -792,9 +764,11 @@ export function initPdfEditorTool() {
           top: pointer.y,
           fontSize: parseInt(fontInput.value) || defaults.font,
           fill: colorInput.value,
-          fontFamily: currentFontFamily,
+          lineHeight: Number(lineSpacingInput.value) || 1.16,
+          charSpacing: (Number(letterSpacingInput.value) || 0) * 10,
           editable: true,
         });
+        setTextFont(text, current);
 
         if (bulletModeActive) bulletedObjects.add(text);
 
@@ -903,91 +877,6 @@ export function initPdfEditorTool() {
     applyTool();
   }
 
-  /* ── Font detection helpers ── */
-
-  // Strip subset prefix (e.g. "BCDFEE+Calibri" → "Calibri")
-  function stripSubset(name: string): string {
-    return name.replace(/^[A-Z]{6}\+/, "");
-  }
-
-  // Detect bold/italic from font name (e.g. "TimesNewRomanPS-BoldItalicMT")
-  function detectFontStyle(fontName: string): { bold: boolean; italic: boolean } {
-    const lower = stripSubset(fontName).toLowerCase();
-    return {
-      bold: /bold|demi|heavy|black/i.test(lower),
-      italic: /italic|oblique|slant/i.test(lower),
-    };
-  }
-
-  function mapFontFamily(pdfFamily: string): string {
-    const lower = stripSubset(pdfFamily).toLowerCase().replace(/[-_,\s]+/g, "");
-    // Specific font families — ordered by commonality in PDFs
-    if (lower.includes("arial")) return "Arial";
-    if (lower.includes("helvetica")) return "Helvetica";
-    if (lower.includes("timesnewroman") || lower.includes("timesnew")) return "Times New Roman";
-    if (lower.includes("times")) return "Times New Roman";
-    if (lower.includes("calibri")) return "Calibri";
-    if (lower.includes("cambria")) return "Cambria";
-    if (lower.includes("palatino") || lower.includes("palatin")) return "Palatino Linotype";
-    if (lower.includes("garamond")) return "Garamond";
-    if (lower.includes("bookantiqua")) return "Book Antiqua";
-    if (lower.includes("georgia")) return "Georgia";
-    if (lower.includes("verdana")) return "Verdana";
-    if (lower.includes("tahoma")) return "Tahoma";
-    if (lower.includes("trebuchet")) return "Trebuchet MS";
-    if (lower.includes("couriernew") || lower.includes("courier")) return "Courier New";
-    if (lower.includes("lucidaconsole")) return "Lucida Console";
-    if (lower.includes("lucidasans")) return "Lucida Sans Unicode";
-    if (lower.includes("consolas")) return "Consolas";
-    if (lower.includes("segoeui") || lower.includes("segoe")) return "Segoe UI";
-    if (lower.includes("comicsans")) return "Comic Sans MS";
-    if (lower.includes("impact")) return "Impact";
-    if (lower.includes("centuryschl") || lower.includes("century")) return "Georgia";
-    if (lower.includes("bookman")) return "Bookman Old Style";
-    if (lower.includes("nimbus") && lower.includes("rom")) return "Times New Roman";
-    if (lower.includes("nimbus") && lower.includes("san")) return "Arial";
-    if (lower.includes("nimbus") && lower.includes("mon")) return "Courier New";
-    if (lower.includes("liberationserif") || lower.includes("freeserif")) return "Times New Roman";
-    if (lower.includes("liberationsans") || lower.includes("freesans")) return "Arial";
-    if (lower.includes("liberationmono") || lower.includes("freemono")) return "Courier New";
-    if (lower.includes("dejavuserif")) return "Georgia";
-    if (lower.includes("dejavusans") && lower.includes("mono")) return "Courier New";
-    if (lower.includes("dejavusans")) return "Verdana";
-    if (lower.includes("roboto") && lower.includes("mono")) return "Roboto Mono";
-    if (lower.includes("roboto")) return "Roboto";
-    if (lower.includes("opensans") || (lower.includes("open") && lower.includes("sans"))) return "Open Sans";
-    if (lower.includes("lato")) return "Lato";
-    if (lower.includes("inter")) return "Inter";
-    if (lower.includes("nunito")) return "Nunito";
-    if (lower.includes("ptsans")) return "PT Sans";
-    if (lower.includes("ptserif")) return "PT Serif";
-    if (lower.includes("sourcesans")) return "Source Sans 3";
-    if (lower.includes("sourceserif")) return "Source Serif 4";
-    if (lower.includes("sourcecode")) return "Source Code Pro";
-    if (lower.includes("notosans")) return "Noto Sans";
-    if (lower.includes("notoserif")) return "Noto Serif";
-    if (lower.includes("merriweather")) return "Merriweather";
-    if (lower.includes("playfair")) return "Playfair Display";
-    if (lower.includes("baskerville")) return "Libre Baskerville";
-    if (lower.includes("firacode") || lower.includes("firamono")) return "Source Code Pro";
-    // Generic families
-    if (lower === "serif" || (lower.includes("serif") && !lower.includes("sans"))) return "Times New Roman";
-    if (lower === "sansserif" || lower.includes("sans")) return "Arial";
-    if (lower === "monospace" || lower.includes("mono")) return "Courier New";
-    return "Arial";
-  }
-
-  /** Load a font from Fontsource if it is there, then lay the text out again. */
-  async function useWebFont(obj: any, family: string) {
-    if (loadedFonts.has(family)) return;
-    await tryLoadFont(family);
-    if (!loadedFonts.has(family) || obj.fontFamily !== family) return;
-    (fabricModule.cache ?? fabricModule.default?.cache)?.clearFontCache(family);
-    obj.initDimensions();
-    obj.setCoords();
-    fabricCanvas?.requestRenderAll();
-  }
-
   /* ── Existing text ── */
   /** A piece of the page's own text, placed in the scene. */
   interface PageText {
@@ -999,7 +888,7 @@ export function initPdfEditorTool() {
     width: number;
     /** Font size in points */
     size: number;
-    font: { family: string; bold: boolean; italic: boolean };
+    font: () => TextFont;
   }
 
   function* pageTexts(textContent: any): Generator<PageText> {
@@ -1016,20 +905,18 @@ export function initPdfEditorTool() {
       yield {
         item, x: x * SCENE, y: y * SCENE, along, up: [along[1], -along[0]],
         angle: Math.atan2(along[1], along[0]) * 180 / Math.PI,
-        width: (item.width ?? 0) * SCENE, size, font: itemFont(item, textContent),
+        width: (item.width ?? 0) * SCENE, size, font: () => itemFont(item, textContent),
       };
     }
   }
 
-  function itemFont(item: any, textContent: any) {
+  function itemFont(item: any, textContent: any): TextFont {
     // OCR-detected item — use visually matched font + OCR style flags
-    if (item._ocrBold !== undefined) return { family: item._ocrFontFamily || "Arial", bold: !!item._ocrBold, italic: !!item._ocrItalic };
-    const style = textContent.styles?.[item.fontName];
-    const name = style?.name || item.fontName || "";
-    let family = mapFontFamily(name);
-    // The name says nothing: go by serif, sans-serif or monospace
-    if (family === "Arial" && style?.fontFamily) family = mapFontFamily(style.fontFamily);
-    return { family, ...detectFontStyle(name) };
+    if (item._ocrBold !== undefined) return { family: item._ocrFontFamily || "Arial", weight: item._ocrBold ? 700 : 400, italic: !!item._ocrItalic };
+    const face: PdfFace | undefined = textContent._faces?.get(item.fontName);
+    if (!face) return { family: "Arial", weight: 400, italic: false };
+    const font = useFace(face);
+    return PdfFaces.has(face, item.str) ? font : { ...font, own: undefined };
   }
 
   /** The page's pixels that text and background colors are read from. */
@@ -1084,8 +971,7 @@ export function initPdfEditorTool() {
       if (d < distance) { distance = d; best = text; }
     }
     if (!best) return null;
-    const { family, bold, italic } = best.font;
-    return { fontFamily: family, fontSize: Math.max(8, best.size * SCENE), color: sampleTextColor(best), bold, italic };
+    return { font: best.font(), fontSize: Math.max(8, best.size * SCENE), color: sampleTextColor(best) };
   }
 
   function findTextItemAtPoint(px: number, py: number): PageText | null {
@@ -1102,8 +988,8 @@ export function initPdfEditorTool() {
   const hasEdit = (text: PageText) => !!editFor(text, fabricCanvas.getObjects());
 
   /** A cover in the background color, and an editable copy of the text to go on top. */
-  function createTextEdit(text: PageText, toScene = scene, page = currentId): [any, any] {
-    const { item, x, y, along, up, angle, size, font } = text;
+  function createTextEdit(text: PageText): [any, any] {
+    const { item, x, y, along, up, angle, size } = text, font = text.font(), { own } = font;
     const { IText, Rect } = fabricModule.IText ? fabricModule : fabricModule.default;
     const glyphH = size * SCENE;
     const ocr = item._ocrLineTop !== undefined;
@@ -1112,7 +998,7 @@ export function initPdfEditorTool() {
     let height = glyphH * 1.3;
     if (ocr) {
       // Use the line's ink to fully hide the original; it was measured in canvas pixels
-      const scale = pageTextContent.get(page)._zoom;
+      const scale = pageTextContent.get(currentId)._zoom;
       top = item._ocrLineTop / scale - 1;
       height = (item._ocrLineBot - item._ocrLineTop) / scale + 1;
     }
@@ -1127,53 +1013,28 @@ export function initPdfEditorTool() {
       originX: "left", originY: "top",
     });
     if (!ocr) {
-      // Fabric draws the baseline 0.879 of the font size below the top of the text
-      left = x + up[0] * glyphH * 0.87914;
-      top = y + up[1] * glyphH * 0.87914;
+      left = x + up[0] * glyphH * BASELINE;
+      top = y + up[1] * glyphH * BASELINE;
     }
+    const look = own ? { family: own.css, weight: 400, bold: false, italic: false }
+      : { family: font.family, weight: font.weight, bold: font.weight >= 600, italic: font.italic };
     const copy = new IText(item.str, {
-      left, top, angle, fontSize: glyphH, fill: color, fontFamily: font.family,
-      fontWeight: font.bold ? "bold" : "normal", fontStyle: font.italic ? "italic" : "normal", editable: true,
+      left, top, angle, fontSize: glyphH, fill: color, fontFamily: look.family,
+      fontWeight: cssWeight(look.weight), fontStyle: look.italic ? "italic" : "normal", editable: true,
       originX: "left", originY: "top",
     });
+    // Justified lines keep their length: a little space between the letters evens it out
+    const pairs = item.str.length - 1, spacing = own && pairs > 5 ? Math.round((text.width - copy.width) / pairs / glyphH * 1000) : 0;
+    if (Math.abs(spacing) <= 30 && spacing) { copy.set("charSpacing", spacing); Object.assign(look, { spacing }); }
     const t = item.transform, length = Math.hypot(t[0], t[1]);
     const edit: TextEdit = {
       str: item.str, x: t[4], y: t[5], direction: [t[0] / length, t[1] / length], width: item.width ?? 0, ocr,
-      look: { ...font, size, color, at: apply(invert(toScene), left, top) },
+      look: { ...look, size, color, at: apply(invert(scene), left, top) },
     };
     Object.assign(cover, { _pdeTextEditId: id, _pdeCoverRect: true, _pdeEdit: edit });
     copy._pdeTextEditId = id;
+    if (own) copy._pdeFont = own;
     return [cover, copy];
-  }
-
-  /* ── Document-wide font ── */
-
-  /** Set all of a page's own text in one font: updates its edits, and returns the ones to add. */
-  function setPageFont(objects: any[], textContent: any, family: string, toScene: Matrix, page: number): any[] {
-    const added: any[] = [];
-    for (const text of pageTexts(textContent)) {
-      const known = editFor(text, objects);
-      if (known) objects.find(o => o._pdeTextEditId === known._pdeTextEditId && !o._pdeCoverRect)?.set("fontFamily", family);
-      else {
-        const [cover, copy] = createTextEdit(text, toScene, page);
-        copy.set("fontFamily", family);
-        added.push(cover, copy);
-      }
-    }
-    return added;
-  }
-
-  /** Use the document font on the page on the canvas. */
-  function applyPageFont() {
-    if (!state.font || pageFont === state.font || !loadedId) return;
-    holdHistory = true;
-    const added = setPageFont(fabricCanvas.getObjects(), pageTextContent.get(loadedId), state.font, scene, loadedId);
-    if (added.length) fabricCanvas.add(...added);
-    holdHistory = false;
-    pageFont = state.font;
-    // Part of choosing the font, so not an undo step of its own
-    keepMarks(loadedId, savedMarks = serializeFabricState());
-    fabricCanvas.requestRenderAll();
   }
 
   function keepMarks(id: number, json: string) {
@@ -1182,43 +1043,93 @@ export function initPdfEditorTool() {
     state = { ...state, marks };
   }
 
-  /** Use the document font on pages that haven't been shown since it was chosen. */
-  async function applyFontEverywhere() {
-    if (!state.font) return;
-    for (const [i, page] of state.pages.entries()) {
-      const marks = state.marks.get(page.id);
-      if (marks && JSON.parse(marks).font === state.font) continue;
-      say(`Changing the font on page ${i + 1}…`);
+  /* ── Replacing the document's fonts ── */
+  /** Shows the page on the canvas with the fonts being tried out. */
+  let fontPreview: ((page: Page) => Promise<any | null>) | null = null;
+  /** Whether the canvas shows such a preview now. */
+  let shownPreview = false;
+  /** Pages stay as they are while their fonts are being replaced. */
+  let replacingFonts = false;
+
+  const fontPanel = initFontPanel({
+    panel: document.getElementById("pde-fonts-panel")!,
+    opener: document.getElementById("pde-fonts-open")!,
+    sources: () => sources,
+    pages: () => state.pages,
+    currentId: () => currentId,
+    openSource,
+    preview: draw => {
+      fontPreview = draw;
+      if (state.pages.length && (draw || shownPreview)) void renderPage();
+    },
+    replace: replaceSources,
+    busy: on => {
+      if (on && (saving || opening)) return false;
+      if (on) commitMarks();
+      saving = replacingFonts = on;
+      for (const part of editorSection.querySelectorAll<HTMLElement>(".pde-toolbar, .pde-sidebar-left, .pde-main, .pde-mark")) part.inert = on;
+      if (!on) trimDocs();
+      return true;
+    },
+  });
+
+  /** Swap whole documents under the pages, as one undo step. Edited text on them follows. */
+  async function replaceSources(changed: Map<number, Source | number>, message: string) {
+    if (!changed.size) { say(message); return; }
+    const added = new Map<Source, number>();
+    const pages = state.pages.map(page => {
+      const next = changed.get(page.source);
+      if (next === undefined) return page;
+      if (typeof next === "number") return { ...page, source: next };
+      if (!added.has(next)) { added.set(next, sources.length); sources = [...sources, next]; }
+      return { ...page, source: added.get(next)! };
+    });
+    const marks = new Map(state.marks), needed: TextFont[] = [];
+    for (const [i, page] of pages.entries()) {
+      const json = marks.get(page.id);
+      if (page === state.pages[i] || !json?.includes('"_pdeEdit"')) continue;
       const view = await (await openSource(page.source)).getPage(page.index + 1);
-      const toScene = sceneMatrix(view, page.rotate);
-      const canvas = document.createElement("canvas");
-      const viewport = view.getViewport({ scale: SCENE, rotation: (view.rotate + page.rotate) % 360 });
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
-      const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-      await view.render({ canvas, canvasContext: ctx, viewport }).promise;
-      const textContent = await readText(view, page);
-      const objects = await loadMarks(fabricModule, marks, view, page.rotate);
-      offscreen = { image: ctx.getImageData(0, 0, canvas.width, canvas.height), zoom: 1 };
-      try { objects.push(...setPageFont(objects, textContent, state.font, toScene, page.id)); } finally { offscreen = null; }
-      canvas.width = canvas.height = 0;
-      if (view !== currentView) view.cleanup();
-      keepMarks(page.id, marksToJson(objects, objects.map(o => o.toObject()), page.rotate, state.font));
+      await view.getOperatorList(); // brings its fonts
+      const text = await readText(view, page, false);
+      marks.set(page.id, restyleEdits(json, (edit, shown) => textUnder(edit, shown, text, needed)));
     }
-  }
-
-  async function applyDocumentFontOverride(font: FontEntry) {
-    commitMarks();
+    await Promise.all(needed.map(({ family, weight, italic }) => {
+      const font = findFont(family);
+      return font && showFont(font, weight, italic).catch(() => { /* said when the text is selected */ });
+    }));
     remember();
-    state = { ...state, font: font.family };
-    applyPageFont();
+    state = { ...state, pages, marks };
+    dropUnusedSources();
+    say(message);
     panel.refresh();
-    updateFontStatus();
+    fontPreview = null;
+    await renderPage();
   }
 
-  function updateFontStatus() {
-    docFontStatus.textContent = state.font ? `Document font: ${state.font}` : "";
-    docFontStatus.style.display = state.font ? "" : "none";
+  /** The text that is now where an edit was made. */
+  function textUnder(edit: TextEdit, shown: string, text: any, needed: TextFont[]) {
+    let best: any = null, distance = edit.look.size * 0.6;
+    for (const item of text?.items ?? []) {
+      const d = item.str?.trim() ? Math.hypot(item.transform[4] - edit.x, item.transform[5] - edit.y) : Infinity;
+      if (d < distance) { distance = d; best = item; }
+    }
+    if (!best) return null;
+    const [a, b, c, d, x, y] = best.transform, { own, ...font } = itemFont(best, text), css = own && PdfFaces.has(faces.byCss.get(own.css), shown) ? own.css : "";
+    if (!css) needed.push(font);
+    return {
+      ...font, x, y, width: best.str === edit.str ? best.width : edit.width, size: Math.hypot(c, d) || Math.hypot(a, b),
+      css,
+    };
+  }
+
+  /** Documents with replaced fonts that no undo step leads to are let go. */
+  function dropUnusedSources() {
+    const used = new Set([state, ...undoStack, ...redoStack].flatMap(s => s.pages.map(p => p.source)));
+    sources = sources.map((s, i) => {
+      if (!s.fonts || used.has(i) || !s.bytes.length) return s;
+      closeSource(i);
+      return { ...s, bytes: new Uint8Array() };
+    });
   }
 
   /* ── Width-calibrated font detection via pixel comparison ── */
@@ -1617,18 +1528,21 @@ export function initPdfEditorTool() {
 
     // Render PDF page to background canvas
     const ctx = bgCanvas.getContext("2d")!;
-    renderTask = view.render({ canvas: bgCanvas, canvasContext: ctx, viewport: vp });
+    const preview = fontPreview && await fontPreview(page);
+    if (mine !== turn) return;
+    shownPreview = !!preview;
+    renderTask = (preview || view).render({ canvas: bgCanvas, canvasContext: ctx, viewport: vp });
     await renderTask.promise;
     renderTask = null;
     if (mine !== turn) return;
 
     await showMarks(mine);
     if (mine !== turn) return;
-    if (pageTextContent.get(page.id)?._rotate !== page.rotate) pageTextContent.delete(page.id);
+    const known = pageTextContent.get(page.id);
+    if (known && (known._rotate !== page.rotate || known._source !== page.source)) pageTextContent.delete(page.id);
     await readText(view, page);
     if (mine !== turn) return;
     if (activePdeTool === "text") await recognizeText(page);
-    if (mine === turn) applyPageFont();
   }
 
   /** Put the current page's marks on the canvas. */
@@ -1639,7 +1553,6 @@ export function initPdfEditorTool() {
     fabricCanvas.clear();
     if (objects.length) fabricCanvas.add(...objects);
     fabricCanvas.renderAll();
-    pageFont = json ? JSON.parse(json).font : undefined;
     loadedId = page.id;
     savedMarks = serializeFabricState();
   }
@@ -1654,19 +1567,18 @@ export function initPdfEditorTool() {
   }
 
   /** The page's own text, if it has any. */
-  async function readText(view: any, page: Page) {
-    let text = pageTextContent.get(page.id);
+  async function readText(view: any, page: Page, keep = true) {
+    let text = keep && pageTextContent.get(page.id);
     if (text) return text;
     try {
       text = await view.getTextContent();
     } catch { return undefined; /* non-critical */ }
     if (!text.items?.some((it: any) => it.str?.trim())) return undefined;
-    for (const [id, style] of Object.entries<any>(text.styles ?? {})) {
-      if (view.commonObjs.has(id)) style.name = view.commonObjs.get(id)?.name;
-    }
+    text._faces = await faces.of(view, text);
     text._vpTransform = view.getViewport({ scale: 1, rotation: (view.rotate + page.rotate) % 360 }).transform;
     text._rotate = page.rotate;
-    pageTextContent.set(page.id, text);
+    text._source = page.source;
+    if (keep) pageTextContent.set(page.id, text);
     return text;
   }
 
@@ -1680,7 +1592,7 @@ export function initPdfEditorTool() {
     recognized.add(key);
     await runOcrForPage(page.id, bgCanvas, pixels, sources[page.source].pages.length);
     const text = pageTextContent.get(page.id);
-    if (text) Object.assign(text, { _zoom: pixels, _rotate: page.rotate });
+    if (text) Object.assign(text, { _zoom: pixels, _rotate: page.rotate, _source: page.source });
   }
 
   /** The text tool needs to know where the page's text is. */
@@ -1695,7 +1607,7 @@ export function initPdfEditorTool() {
   /* ── Undo/Redo ── */
   function serializeFabricState(): string {
     const objects = fabricCanvas.getObjects();
-    return marksToJson(objects, objects.length ? fabricCanvas.toObject().objects : [], pageById(loadedId)?.rotate ?? 0, pageFont);
+    return marksToJson(objects, objects.length ? fabricCanvas.toObject().objects : [], pageById(loadedId)?.rotate ?? 0);
   }
 
   /** Remember the state as it is, before something changes. */
@@ -1725,7 +1637,7 @@ export function initPdfEditorTool() {
   /** Go one step back or forward, and to the page where it happened. */
   async function restore(from: typeof undoStack, to: typeof undoStack) {
     const next = from.pop();
-    if (!next) return;
+    if (!next || replacingFonts) { if (next) from.push(next); return; }
     const { at, ...restored } = next;
     to.push({ ...state, at });
     const before = pageById(currentId);
@@ -1735,11 +1647,11 @@ export function initPdfEditorTool() {
     if (pageById(at)) currentId = at;
     else if (!pageById(currentId)) currentId = state.pages[0].id;
     updateUndoRedoButtons();
-    updateFontStatus();
     panel.refresh();
     panel.showCurrent();
     const page = pageById(currentId)!;
-    if (before?.id === page.id && before.rotate === page.rotate && !renderTask) {
+    fontPanel.pagesChanged();
+    if (before?.id === page.id && before.source === page.source && before.rotate === page.rotate && !renderTask) {
       const mine = ++turn;
       renderQueue = renderQueue.then(() => mine === turn ? showMarks(mine) : undefined).catch(err => console.error("[PDF Editor] Undo failed:", err));
       updatePageInfo();
@@ -1767,7 +1679,7 @@ export function initPdfEditorTool() {
 
   // Keyboard delete
   window.addEventListener("keydown", (e) => {
-    if (!fabricCanvas || opening || pdfEditorPage.classList.contains("hidden")) return;
+    if (!fabricCanvas || opening || replacingFonts || pdfEditorPage.classList.contains("hidden")) return;
     // Typing in a field; Fabric's own hidden one is not in the editor's markup
     if ((e.target as HTMLElement).closest?.("#pdf-editor-page input:not([type=range]):not([type=color]):not([type=checkbox])")) return;
     if (e.key === "Delete" || e.key === "Backspace") {
@@ -1853,7 +1765,10 @@ export function initPdfEditorTool() {
       if (tool === "image") {
         imgInput.click();
       }
-      if (tool === "text") void findText();
+      if (tool === "text") {
+        void findText();
+        void loadLibrary().catch(() => { /* said where a font is needed */ });
+      }
     });
   }
 
@@ -1899,8 +1814,6 @@ export function initPdfEditorTool() {
     }
   });
 
-  // Font family change is handled by the font picker selectFont() function
-
   // Font size
   fontInput.addEventListener("input", () => {
     const obj = fabricCanvas?.getActiveObject();
@@ -1910,26 +1823,20 @@ export function initPdfEditorTool() {
     }
   });
 
-  // Bold
-  boldBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      const isBold = obj.fontWeight === "bold";
-      obj.set("fontWeight", isBold ? "normal" : "bold");
-      boldBtn.classList.toggle("active", !isBold);
-      fabricCanvas.renderAll();
-    }
-  });
+  boldBtn.addEventListener("click", () => chooseStyle(current.weight >= 600 ? 400 : 700, current.italic));
+  italicBtn.addEventListener("click", () => chooseStyle(current.weight, !current.italic));
+  weightSelect.addEventListener("change", () => chooseStyle(Number(weightSelect.value), current.italic));
 
-  // Italic
-  italicBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      const isItalic = obj.fontStyle === "italic";
-      obj.set("fontStyle", isItalic ? "normal" : "italic");
-      italicBtn.classList.toggle("active", !isItalic);
-      fabricCanvas.renderAll();
-    }
+  // Spacing
+  for (const [input, set] of [
+    [lineSpacingInput, (value: number) => ({ lineHeight: Math.min(4, Math.max(0.5, value || 1.16)) })],
+    [letterSpacingInput, (value: number) => ({ charSpacing: Math.min(100, Math.max(-20, value || 0)) * 10 })],
+  ] as const) input.addEventListener("input", () => {
+    const obj = activeText();
+    if (!obj) return;
+    obj.set(set(Number(input.value)));
+    obj.setCoords();
+    fabricCanvas.requestRenderAll();
   });
 
   // Underline
@@ -2001,42 +1908,14 @@ export function initPdfEditorTool() {
     const detected = detectNearestFont(obj.left ?? 0, obj.top ?? 0);
     if (!detected) return;
 
-    obj.set("fontFamily", detected.fontFamily);
-    obj.set("fontSize", detected.fontSize);
-    obj.set("fill", detected.color);
-    obj.set("fontWeight", detected.bold ? "bold" : "normal");
-    obj.set("fontStyle", detected.italic ? "italic" : "normal");
-
-    // Load the detected font from Fontsource if available
-    void useWebFont(obj, detected.fontFamily);
-
-    // Update UI controls
-    currentFontFamily = detected.fontFamily;
-    fontSearchInput.value = detected.fontFamily;
+    obj.set({ fontSize: detected.fontSize, fill: detected.color });
     fontInput.value = String(Math.round(detected.fontSize));
     colorInput.value = detected.color;
     colorHex.textContent = detected.color;
-    boldBtn.classList.toggle("active", detected.bold);
-    italicBtn.classList.toggle("active", detected.italic);
+    chooseFont(detected.font);
 
     fabricCanvas.renderAll();
     commitMarks();
-  });
-
-  // Change Document Font — enters picker mode
-  changeDocFontBtn.addEventListener("click", async () => {
-    docFontPickerMode = !docFontPickerMode;
-    changeDocFontBtn.classList.toggle("active", docFontPickerMode);
-    if (docFontPickerMode) {
-      // Open font picker
-      await fetchFontsourceList();
-      fontSearchInput.value = "";
-      renderFontList("");
-      fontListEl.classList.add("open");
-      fontSearchInput.focus();
-    } else {
-      fontListEl.classList.remove("open");
-    }
   });
 
   // Redact color
@@ -2176,7 +2055,7 @@ export function initPdfEditorTool() {
     try { privacy = localStorage.getItem("convert-privacy") === "true"; } catch { /* storage blocked */ }
     const [{ source }] = which, original = sources[source];
     const untouched = which.length === original.pages.length && which.every((p, i) => p.source === source && p.index === i && !p.rotate && !state.marks.has(p.id));
-    if (untouched && !state.stamp && !state.font && !privacy) {
+    if (untouched && !state.stamp && !original.fonts && !privacy) {
       // Nothing changed — just download the original
       download(new Blob([original.bytes as BlobPart], { type: "application/pdf" }), fileName);
       return;
@@ -2196,11 +2075,10 @@ export function initPdfEditorTool() {
         const order = new Map(state.pages.map((p, i) => [p.id, i]));
         watermark = { ...state.stamp, marked: new Set([...which.keys()].filter(i => marked.has(order.get(which[i].id)!))) };
       }
-      await applyFontEverywhere();
       const { savePdf } = await import("./pdf-editor-save.ts");
       const bytes = await savePdf({
         sources, pages: which.map(p => ({ ...p, marks: state.marks.get(p.id) })), watermark, privacy,
-        fabric: fabricModule, webFonts: loadedFonts, openSource, onProgress: say,
+        fabric: fabricModule, pdfFonts: new Map([...faces.byCss].map(([css, face]) => [css, face.name])), openSource, onProgress: say,
         confirmSigned: () => confirm("This PDF has a digital signature. Changing the file makes the signature invalid, so it will be removed. Save anyway?"),
       });
       if (!bytes) { say("Not saved: the signed file is unchanged."); return; }

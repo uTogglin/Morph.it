@@ -100,7 +100,7 @@ export const signatureFields = (doc: PDFDocument) => doc.context.enumerateIndire
 
 export const quarterTurns = (angle: number) => ((Math.round(angle / 90) % 4) + 4) % 4;
 
-function visibleBox(page: PDFPage) {
+export function visibleBox(page: PDFPage) {
   const media = page.getMediaBox();
   let crop = media;
   try { crop = page.getCropBox(); } catch { /* unusable CropBox: viewers ignore it too */ }

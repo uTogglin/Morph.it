@@ -1,12 +1,12 @@
 /**
- * Fonts for text the PDF editor adds. TrueType files are cut down to the glyphs
- * in use and embedded, so text stays sharp, selectable and small. Text that has
- * to be saved as a picture gets an invisible font on top, so it can still be
- * selected and searched.
+ * Fonts for text the PDF editor adds. TrueType and OpenType files are cut down to
+ * the glyphs in use and embedded, so text stays sharp, selectable and small. Text
+ * that has to be saved as a picture gets an invisible font on top, so it can still
+ * be selected and searched.
  */
-import { PDFDict, PDFDocument, PDFName, PDFRef, PDFString, type PDFContext } from "pdf-lib";
+import { PDFDict, PDFName, PDFRef, PDFString, type PDFContext } from "pdf-lib";
 
-/* ── Reading a TrueType file ── */
+/* ── Reading a font file ── */
 
 export class TrueTypeFont {
   readonly unitsPerEm: number;
@@ -15,21 +15,112 @@ export class TrueTypeFont {
   private view: DataView;
   private tables = new Map<string, { at: number; size: number }>();
   private metrics: number;
-  private count: number;
+  readonly count: number;
+  /** PostScript outlines, as in most OTF files. */
+  readonly cff: boolean;
+  /** The ranges of a variable font. */
+  readonly axes: { tag: string; min: number; normal: number; max: number }[] = [];
+  readonly weight: number = 0;
+  readonly italic: boolean = false;
+  readonly fixed: boolean = false;
+  /** The font's maker forbids putting it into documents. */
+  readonly locked: boolean = false;
 
-  /** Throws when the file isn't a plain TrueType font. */
-  constructor(private bytes: Uint8Array) {
+  /** Throws when the file isn't a font that can be embedded. `readOnly` takes any that has letters. */
+  constructor(private bytes: Uint8Array, readOnly = false) {
     const v = this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (let i = 0; i < v.getUint16(4); i++) {
       const at = 12 + i * 16;
       this.tables.set(String.fromCharCode(...bytes.subarray(at, at + 4)), { at: v.getUint32(at + 8), size: v.getUint32(at + 12) });
     }
-    if (this.tables.has("fvar")) throw new Error("variable font");
+    if (this.tables.has("fvar")) {
+      if (!readOnly) throw new Error("variable font");
+      this.readAxes();
+    }
     this.unitsPerEm = v.getUint16(this.at("head") + 18);
     this.metrics = v.getUint16(this.at("hhea") + 34);
     this.count = v.getUint16(this.at("maxp") + 4);
-    this.at("glyf");
+    this.cff = this.tables.has("CFF ");
+    if (!this.cff) this.at("glyf"); else if (!readOnly) this.charStrings();
     this.readCmap();
+    if (this.tables.has("OS/2")) {
+      const os2 = this.at("OS/2");
+      this.weight = v.getUint16(os2 + 4);
+      this.locked = (v.getUint16(os2 + 8) & 0xf) === 2;
+      this.italic = (v.getUint16(os2 + 62) & 1) !== 0;
+    }
+    if (this.tables.has("post")) this.fixed = v.getUint32(this.at("post") + 12) !== 0;
+  }
+
+  private readAxes() {
+    const v = this.view, at = this.at("fvar"), size = v.getUint16(at + 10);
+    for (let i = 0, p = at + v.getUint16(at + 4); i < v.getUint16(at + 8); i++, p += size) {
+      const [min, normal, max] = [4, 8, 12].map(o => v.getInt32(p + o) / 65536);
+      this.axes.push({ tag: String.fromCharCode(...this.bytes.subarray(p, p + 4)), min, normal, max });
+    }
+  }
+
+  /** A copy of the whole file. */
+  file() { return this.bytes.slice(); }
+
+  table(name: string): Uint8Array | undefined {
+    const t = this.tables.get(name);
+    return t && this.bytes.slice(t.at, t.at + t.size);
+  }
+
+  /** The family name in the file. */
+  names(): { family: string } {
+    if (!this.tables.has("name")) return { family: "" };
+    const v = this.view, at = this.at("name"), strings = at + v.getUint16(at + 4);
+    let family = "", best = 0;
+    for (let i = 0; i < v.getUint16(at + 2); i++) {
+      const [platform, , language, id, size, from] = [0, 2, 4, 6, 8, 10].map(o => v.getUint16(at + 6 + i * 12 + o));
+      const score = (id === 16 ? 4 : id === 1 ? 2 : 0) + (language === 0x409 ? 1 : 0);
+      if (platform !== 3 || score < 2 || score <= best) continue;
+      best = score;
+      family = "";
+      for (let c = 0; c + 1 < size; c += 2) family += String.fromCharCode(v.getUint16(strings + from + c));
+    }
+    return { family: family.trim() };
+  }
+
+  /** The glyph programs of a PostScript font, as [start, end] in the CFF table. */
+  private charStrings(): (glyph: number) => [number, number] {
+    const base = this.at("CFF "), b = this.bytes;
+    const number = (at: number, size: number) => { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + b[base + at + i]; return n; };
+    const index = (at: number) => {
+      const count = number(at, 2), size = number(at + 2, 1), data = at + 3 + (count + 1) * size - 1;
+      const offset = (i: number) => data + number(at + 3 + i * size, size);
+      return { count, offset, end: count ? offset(count) : at + 2 };
+    };
+    const names = index(number(2, 1)), top = index(names.end);
+    let glyphs = 0;
+    for (let at = top.offset(0), last = 0; at < top.offset(1);) {
+      const op = number(at, 1);
+      if (op === 12) { if (number(at + 1, 1) === 30) throw new Error("CID-keyed font"); at += 2; }
+      else if (op <= 21) { if (op === 17) glyphs = last; at++; }
+      else if (op === 28) { last = number(at + 1, 2); at += 3; }
+      else if (op === 29) { last = number(at + 1, 4); at += 5; }
+      else if (op === 30) { at++; while ((number(at, 1) & 15) !== 15 && number(at, 1) >> 4 !== 15) at++; at++; }
+      else if (op <= 246) { last = op - 139; at++; }
+      else { last = op <= 250 ? (op - 247) * 256 + number(at + 1, 1) + 108 : -(op - 251) * 256 - number(at + 1, 1) - 108; at += 2; }
+    }
+    if (!glyphs) throw new Error("no glyphs");
+    const list = index(glyphs);
+    if (list.count !== this.count) throw new Error("glyph counts differ");
+    return glyph => [list.offset(glyph), list.offset(glyph + 1)];
+  }
+
+  /** The PostScript outlines with all other glyphs blanked, which compress to almost nothing. */
+  private subsetCff(keep: Set<number>): Uint8Array {
+    // An accented letter can be put together from plain ones without saying so in a way that is easy to find
+    const used = [...this.glyphs].filter(([, glyph]) => keep.has(glyph));
+    if (used.some(([code]) => code > 0x7f)) {
+      for (const [code, glyph] of this.glyphs) if (code < 0x7f || (code >= 0xa8 && code <= 0xb8) || (code >= 0x2c6 && code <= 0x2dd)) keep.add(glyph);
+    }
+    const range = this.charStrings(), out = this.table("CFF ")!;
+    for (let g = 0; g < this.count; g++) if (!keep.has(g)) out.fill(14, ...range(g)); // 14 ends a glyph
+    return out;
   }
 
   private at(table: string) {
@@ -86,9 +177,10 @@ export class TrueTypeFont {
     return this.bytes.subarray(glyf + offset(glyph), glyf + offset(glyph + 1));
   }
 
-  /** The font file with only these glyphs. Glyph numbers don't change. */
+  /** The font file with only these glyphs. Glyph numbers don't change. For PostScript outlines, only their table. */
   subset(wanted: Iterable<number>): Uint8Array {
     const keep = new Set([0, ...wanted]);
+    if (this.cff) return this.subsetCff(keep);
     for (const glyph of keep) { // composite glyphs bring in their parts; the set grows as we go
       const data = this.outline(glyph);
       if (data.length < 10) continue;
@@ -114,10 +206,7 @@ export class TrueTypeFont {
       size += padded.length;
     }
     loca.setUint32(this.count * 4, size);
-    const copy = (name: string) => {
-      const t = this.tables.get(name);
-      return t && this.bytes.slice(t.at, t.at + t.size);
-    };
+    const copy = (name: string) => this.table(name);
     const head = copy("head")!;
     new DataView(head.buffer).setInt16(50, 1);
     const hmtx = copy("hmtx")!; // unused widths become zeros, which compress to nothing
@@ -137,12 +226,12 @@ function concat(parts: Uint8Array[]) {
   return out;
 }
 
-function writeTables(tables: [string, Uint8Array][]) {
+export function writeTables(tables: [string, Uint8Array][], flavor = 0x00010000) {
   const header = 12 + tables.length * 16;
   const out = new Uint8Array(tables.reduce((n, [, data]) => n + ((data.length + 3) & ~3), header));
   const v = new DataView(out.buffer);
   const power = Math.floor(Math.log2(tables.length));
-  v.setUint32(0, 0x00010000);
+  v.setUint32(0, flavor);
   v.setUint16(4, tables.length);
   v.setUint16(6, 16 << power);
   v.setUint16(8, power);
@@ -160,6 +249,27 @@ function writeTables(tables: [string, Uint8Array][]) {
     at += (data.length + 3) & ~3;
   });
   return out;
+}
+
+/** A font with nothing but a space of this width, in thousandths of the font size. PDFs often leave theirs out. */
+export function spaceFont(width: number): Uint8Array {
+  const table = (size: number, values: Record<number, number>) => {
+    const v = new DataView(new ArrayBuffer(size));
+    for (const [at, value] of Object.entries(values)) v.setUint16(Number(at), value);
+    return new Uint8Array(v.buffer);
+  };
+  return writeTables([
+    ["OS/2", table(78, { 0: 3, 2: width, 4: 400, 6: 5, 62: 0x40, 64: 32, 66: 32, 68: 800, 70: 0xff38, 74: 800, 76: 200 })],
+    ["cmap", table(44, { 2: 1, 4: 3, 6: 1, 10: 12, 12: 4, 14: 32, 18: 4, 20: 4, 22: 1, 26: 32, 28: 0xffff, 32: 32, 34: 0xffff, 36: 0xffe1, 38: 1 })],
+    ["glyf", table(4, {})],
+    ["head", table(54, { 0: 1, 12: 0x5f0f, 14: 0x3cf5, 18: 1000, 42: 1000, 40: width, 46: 8, 48: 2 })],
+    ["hhea", table(36, { 0: 1, 4: 800, 6: 0xff38, 10: width, 18: 1, 34: 2 })],
+    ["hmtx", table(8, { 0: 500, 4: width })],
+    ["loca", table(6, {})],
+    ["maxp", table(32, { 0: 1, 4: 2, 14: 2 })],
+    ["name", table(6, { 4: 6 })],
+    ["post", table(32, { 0: 3 })],
+  ]);
 }
 
 /* ── Writing fonts into a PDF ── */
@@ -194,8 +304,7 @@ export class EmbeddedFont {
   }
 
   /** The glyph for a character, as a PDF hex string without brackets. */
-  encode(char: string) {
-    const glyph = this.font.glyphs.get(char.codePointAt(0)!)!;
+  encode(char: string, glyph = this.font.glyphs.get(char.codePointAt(0)!)!) {
     if (!this.used.has(glyph)) this.used.set(glyph, char);
     return hex(glyph);
   }
@@ -211,10 +320,11 @@ export class EmbeddedFont {
     const descriptor = context.register(context.obj({
       Type: "FontDescriptor", FontName: name, Flags: 4, FontBBox: bbox, ItalicAngle: /Italic/.test(this.name) ? -12 : 0,
       Ascent: ascent, Descent: descent, CapHeight: Math.round(ascent * 0.75), StemV: /Bold/.test(this.name) ? 140 : 80,
-      FontFile2: stream(context, file, { Length1: file.length }),
+      ...(font.cff ? { FontFile3: stream(context, file, { Subtype: "CIDFontType0C" }) } : { FontFile2: stream(context, file, { Length1: file.length }) }),
     }));
     const descendant = context.register(context.obj({
-      Type: "Font", Subtype: "CIDFontType2", BaseFont: name, CIDToGIDMap: "Identity", FontDescriptor: descriptor, DW: 1000,
+      Type: "Font", Subtype: font.cff ? "CIDFontType0" : "CIDFontType2", BaseFont: name, FontDescriptor: descriptor, DW: 1000,
+      ...(font.cff ? {} : { CIDToGIDMap: "Identity" }),
       CIDSystemInfo: { Registry: PDFString.of("Adobe"), Ordering: PDFString.of("Identity"), Supplement: 0 },
       W: glyphs.flatMap(g => [g, [Math.round(font.width(g) * 100) / 100]]),
     }));
@@ -262,63 +372,4 @@ export class InvisibleFonts {
       }));
     }
   }
-}
-
-/* ── Finding font files ── */
-
-/** Open fonts with the same letter widths as the system font they stand in for. */
-const STAND_INS: Record<string, string> = {
-  "arial": "arimo", "helvetica": "arimo", "times new roman": "tinos", "courier new": "cousine",
-  "calibri": "carlito", "cambria": "caladea", "georgia": "gelasio",
-};
-
-const LIBERATION: Record<string, () => URL> = {
-  "400-normal": () => new URL("pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf", import.meta.url),
-  "700-normal": () => new URL("pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf", import.meta.url),
-  "400-italic": () => new URL("pdfjs-dist/standard_fonts/LiberationSans-Italic.ttf", import.meta.url),
-  "700-italic": () => new URL("pdfjs-dist/standard_fonts/LiberationSans-BoldItalic.ttf", import.meta.url),
-};
-
-const files = new Map<string, Promise<TrueTypeFont | null>>();
-
-function fetchFont(url: string) {
-  let font = files.get(url);
-  if (!font) {
-    font = fetch(url, { signal: AbortSignal.timeout(8000) })
-      .then(async r => r.ok ? new TrueTypeFont(new Uint8Array(await r.arrayBuffer())) : null)
-      .catch(() => { files.delete(url); return null; });
-    files.set(url, font);
-  }
-  return font;
-}
-
-/** Which Fontsource files can hold a character, most likely first. */
-function subsetsFor(char: string) {
-  if (/\p{Script=Greek}/u.test(char)) return ["greek", "greek-ext"];
-  if (/\p{Script=Cyrillic}/u.test(char)) return ["cyrillic", "cyrillic-ext"];
-  return ["latin", "latin-ext", "vietnamese"];
-}
-
-/**
- * Font files that together cover the characters, as a lookup by character, or null
- * when some character has none. `webFonts` names the families loaded from Fontsource.
- */
-export async function findFonts(family: string, bold: boolean, italic: boolean, chars: Iterable<string>, webFonts: Set<string>) {
-  const style = `${bold ? 700 : 400}-${italic ? "italic" : "normal"}`;
-  const standIn = STAND_INS[family.toLowerCase()];
-  const id = standIn ?? (webFonts.has(family) ? family.toLowerCase().replace(/\s+/g, "-") : undefined);
-  if (!id) return null;
-  const found = new Map<string, { font: TrueTypeFont; key: string }>();
-  const name = `${id}-${style.replace("700", "Bold").replace("400-", "").replace("normal", "Regular").replace("italic", "Italic")}`;
-  for (const char of chars) {
-    const code = char.codePointAt(0)!;
-    const options = subsetsFor(char).map(s => `https://cdn.jsdelivr.net/fontsource/fonts/${id}@latest/${s}-${style}.ttf`);
-    if (id === "arimo") options.unshift(LIBERATION[style]().href); // part of the app, so it works offline
-    for (const url of options) {
-      const font = await fetchFont(url);
-      if (font?.glyphs.has(code)) { found.set(char, { font, key: `${name}|${url}` }); break; }
-    }
-    if (!found.has(char)) return null;
-  }
-  return found;
 }

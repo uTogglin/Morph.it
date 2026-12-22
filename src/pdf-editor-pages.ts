@@ -6,6 +6,7 @@
 import {
   cleanWatermarkText, measureWatermark, parsePageRange, watermarkFontSize, type PageInfo, type Watermark,
 } from "./pdf-pages.ts";
+import type { FontChoice } from "./pdf-fonts.ts";
 import "./pdf-editor-pages.css";
 
 export interface Source {
@@ -17,6 +18,8 @@ export interface Source {
   blank?: boolean;
   /** Why this file can be viewed but not saved. */
   problem?: string;
+  /** Made from another source by replacing its fonts: page index → font family there → new font. */
+  fonts?: { origin: number; plan: Map<number, Map<string, FontChoice>> };
 }
 export interface Page { id: number; source: number; index: number; rotate: number; }
 /** `pages` is a range such as "1-3, 7", or empty for every page. */

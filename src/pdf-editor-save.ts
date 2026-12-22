@@ -8,19 +8,21 @@
  */
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
-  decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream,
-  PDFString, type PDFObject, type PDFPage,
+  PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, type PDFObject, type PDFPage,
 } from "pdf-lib";
 import {
   addWatermark, buildPdf, cleanWatermarkText, loadSource, PdfFileError, quarterTurns, signatureFields,
   type BuildSource, type Watermark,
 } from "./pdf-pages.ts";
-import { EmbeddedFont, findFonts, InvisibleFonts } from "./pdf-embed-font.ts";
+import { EmbeddedFont, InvisibleFonts } from "./pdf-embed-font.ts";
+import { isSimple, lettersFor, plainName } from "./pdf-fonts.ts";
+import { PdfFonts } from "./pdf-font-read.ts";
 import { namesInStream, removeTextFromStream, saveDepth } from "./pdf-content-stream.ts";
 import {
-  apply, hasRedaction, invert, loadMarks, multiply, paintMarks, SCENE, sceneMatrix, textEdits,
+  hasRedaction, invert, loadMarks, paintMarks, SCENE, sceneMatrix, textEdits,
   type MarkedEdit, type Matrix, type TextEdit,
 } from "./pdf-editor-marks.ts";
+import { contentRefs, dropUnused, latin1, pageText, streamText, toBytes } from "./pdf-streams.ts";
 import { openPdf } from "./utils/pdfjs.ts";
 
 const N = (name: string) => PDFName.of(name);
@@ -33,8 +35,8 @@ export interface SaveJob {
   watermark?: Watermark & { marked: Set<number> };
   privacy: boolean;
   fabric: any;
-  /** Families loaded from Fontsource. */
-  webFonts: Set<string>;
+  /** Families on screen that are fonts of the PDF itself, with their names in it (see plainName). */
+  pdfFonts?: Map<string, string>;
   openSource: (source: number) => Promise<PDFDocumentProxy>;
   onProgress?: (message: string) => void;
   /** Asked before a digital signature is broken. */
@@ -114,55 +116,7 @@ export async function savePdf(job: SaveJob): Promise<Uint8Array | null> {
 
 const squash = (text: string) => text.replace(/\s+/g, "");
 
-/* ── Reading page content ── */
-
-const latin1 = (bytes: Uint8Array) => {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  return out;
-};
-const toBytes = (text: string) => Uint8Array.from(text, c => c.charCodeAt(0));
-
-function streamText(stream: PDFStream): string {
-  return latin1(stream instanceof PDFRawStream ? decodePDFRawStream(stream).decode() : stream.getContents());
-}
-
-function contentRefs(page: PDFPage): PDFObject[] {
-  const value = page.node.get(N("Contents"));
-  const target = page.doc.context.lookup(value);
-  return target instanceof PDFArray ? target.asArray() : target ? [value!] : [];
-}
-
-/** A page's drawing instructions as one text, or null when they can't be decoded. */
-function pageText(page: PDFPage): string | null {
-  try {
-    return contentRefs(page).map(ref => {
-      const stream = page.doc.context.lookup(ref);
-      return stream instanceof PDFStream ? streamText(stream) : "";
-    }).join("\n");
-  } catch {
-    return null;
-  }
-}
-
 /* ── Leaving things out ── */
-
-/** Delete every object that nothing in the document refers to any more. */
-function dropUnused(doc: PDFDocument) {
-  const { context } = doc;
-  const { Root, Info, ID } = context.trailerInfo;
-  const seen = new Set<PDFRef>();
-  const queue: (PDFObject | undefined)[] = [Root, Info, ID];
-  while (queue.length) {
-    const obj = queue.pop();
-    if (obj instanceof PDFRef) {
-      if (!seen.has(obj)) { seen.add(obj); queue.push(context.lookup(obj)); }
-    } else if (obj instanceof PDFArray) for (const item of obj.asArray()) queue.push(item);
-    else if (obj instanceof PDFDict) for (const item of obj.values()) queue.push(item);
-    else if (obj instanceof PDFStream) queue.push(obj.dict);
-  }
-  for (const [ref] of context.enumerateIndirectObjects()) if (!seen.has(ref)) context.delete(ref);
-}
 
 function dropMetadata(doc: PDFDocument) {
   const { context } = doc;
@@ -400,9 +354,6 @@ class Layer {
   used = { Font: new Set<PDFRef>(), XObject: new Set<PDFRef>(), ExtGState: new Set<PDFRef>() };
 }
 
-/** Text a PDF can show letter by letter; joined, combined and right-to-left scripts need shaping. */
-const isSimple = (text: string) =>
-  /^[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Common}\s]*$/u.test(text) && !/[\p{M}\p{Cf}]/u.test(text);
 const RTL = /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u;
 
 const graphemes = (text: string) => typeof Intl.Segmenter === "function"
@@ -416,6 +367,8 @@ class MarkWriter {
   private invisible: InvisibleFonts;
   private images = new Map<string, Promise<PDFRef>>();
   private states = new Map<string, PDFRef>();
+  private pdfFonts?: PdfFonts;
+  private page?: PDFPage;
   private measure = document.createElement("canvas").getContext("2d")!;
 
   constructor(private doc: PDFDocument, private job: SaveJob) {
@@ -452,6 +405,7 @@ class MarkWriter {
 
   async draw(page: PDFPage, scene: Matrix, objects: any[]) {
     const layer = new Layer();
+    this.page = page;
     for (const obj of objects) await this.object(layer, obj);
     this.append(page, scene, layer);
   }
@@ -614,43 +568,79 @@ class MarkWriter {
     return (text: string) => this.measure.measureText(text).width * 5;
   }
 
+  /** What each character is written with: the PDF's own font, or a font file that gets embedded. */
+  private async letters(obj: any, chars: Set<string>): Promise<Map<string, WrittenLetter> | null> {
+    const out = new Map<string, WrittenLetter>();
+    const own = this.job.pdfFonts?.get(obj.fontFamily);
+    if (own) {
+      const found = this.ownFont(own, chars);
+      if (!found) return null;
+      for (const char of chars) {
+        const code = found.font.code(char);
+        if (code === undefined) { out.set(char, { key: own, width: 0, write: () => ({ ref: found.ref, hex: "" }) }); continue; } // a space it lacks becomes a gap
+        out.set(char, { key: own, width: found.font.glyph(code).width * 1000, write: () => ({ ref: found.ref, hex: found.font.hex(code) }) });
+      }
+      return out;
+    }
+    const letters = await lettersFor(obj.fontFamily, weightOf(obj), obj.fontStyle === "italic", chars);
+    for (const [char, { font, glyph, key }] of letters ?? []) out.set(char, {
+      key, width: font.width(glyph), write: () => {
+        let embedded = this.fonts.get(key);
+        if (!embedded) this.fonts.set(key, embedded = new EmbeddedFont(this.doc.context, font, key.split("|")[0]));
+        return { ref: embedded.ref, hex: embedded.encode(char, glyph) };
+      },
+    });
+    return letters && out;
+  }
+
+  /** A font that is in the document already and has all the characters, from this page if possible. */
+  private ownFont(name: string, chars: Set<string>) {
+    this.pdfFonts ??= new PdfFonts(this.doc.context);
+    for (const page of [this.page!, ...this.doc.getPages()]) {
+      for (const [ref, font] of this.pdfFonts.in(page.node.getInheritableAttribute(N("Resources")))) {
+        if (plainName(font.name) !== name || !font.bytes || ![...chars].every(c => c === " " || font.code(c) !== undefined)) continue;
+        return { ref: ref instanceof PDFRef ? ref : this.doc.context.register(ref), font };
+      }
+    }
+    return null;
+  }
+
   private async text(layer: Layer, obj: any): Promise<string | null> {
     const styled = Object.values(obj.styles ?? {}).some((line: any) => Object.keys(line).length);
-    if (!isSimple(obj.text) || styled || obj.path || obj.charSpacing || obj.stroke || obj.textBackgroundColor || obj.direction === "rtl") return null;
+    if (!isSimple(obj.text) || styled || obj.path || obj.stroke || obj.textBackgroundColor || obj.direction === "rtl") return null;
     const { runs, bars } = layout(obj);
-    const chars = new Set(runs.flatMap(r => Array.from(r.text)));
-    const fonts = await findFonts(obj.fontFamily, isBold(obj), obj.fontStyle === "italic", chars, this.job.webFonts);
-    if (!fonts) return null;
+    const letters = await this.letters(obj, new Set(runs.flatMap(r => Array.from(r.text))));
+    if (!letters) return null;
     // Letters of another width mean the screen shows a different font.
     const width = this.measurer(obj);
-    for (const char of chars) {
-      const { font } = fonts.get(char)!;
-      if (Math.abs(width(char) - font.width(font.glyphs.get(char.codePointAt(0)!)!)) > 12) return null;
-    }
+    for (const [char, letter] of letters) if (Math.abs(width(char) - letter.width) > 12 && char !== " ") return null;
     const { ink, alpha } = this.color(obj.fill);
     const size = obj.fontSize;
     const out = [`${this.state(layer, alpha * obj.opacity)}${matrix(obj.calcTransformMatrix())}`, `${ink} rg`];
     for (const [x, y, w, h] of bars) out.push(`${[x, y, w, h].map(num).join(" ")} re f`);
+    // Fabric draws letter by letter when they are spaced; lines are put back together here.
+    const lines: { top: number; letters: { char: string; at: number }[] }[] = [];
     for (const { text, left, top } of runs) {
-      const letters = Array.from(text);
-      let before = "", at = 0, open = "";
-      let shown: string[] = [];
-      const close = () => { if (open) out.push(`${open}[${shown.join("")}] TJ ET`); shown = []; };
-      let last: EmbeddedFont | undefined;
-      for (const char of letters) {
-        const { font, key } = fonts.get(char)!;
-        let embedded = this.fonts.get(key);
-        if (!embedded) this.fonts.set(key, embedded = new EmbeddedFont(this.doc.context, font, key.split("|")[0]));
-        if (embedded !== last) {
-          close();
-          last = embedded;
-          open = `BT ${this.use(layer, "Font", embedded.ref)} ${num(size)} Tf 1 0 0 -1 ${num(left + at * size / 1000)} ${num(top)} Tm `;
-        }
-        before += char;
-        const next = width(before), gap = font.width(font.glyphs.get(char.codePointAt(0)!)!) - (next - at);
-        shown.push(`<${embedded.encode(char)}>${Math.abs(gap) > 0.5 ? num(+gap.toFixed(1)) : ""}`);
-        at = next;
+      let line = lines[lines.length - 1], before = "", at = 0;
+      if (line?.top !== top) lines.push(line = { top, letters: [] });
+      for (const char of Array.from(text)) {
+        line.letters.push({ char, at: left * 1000 / size + at });
+        at = width(before += char);
       }
+    }
+    for (const { top, letters: line } of lines) {
+      let open = "", key = "", shown: string[] = [];
+      const close = () => { if (open) out.push(`${open}[${shown.join("")}] TJ ET`); shown = []; };
+      line.forEach(({ char, at }, i) => {
+        const letter = letters.get(char)!, { ref, hex } = letter.write();
+        if (letter.key !== key) {
+          close();
+          key = letter.key;
+          open = `BT ${this.use(layer, "Font", ref)} ${num(size)} Tf 1 0 0 -1 ${num(at * size / 1000)} ${num(top)} Tm `;
+        }
+        const gap = i + 1 < line.length ? at + letter.width - line[i + 1].at : 0;
+        shown.push(`${hex && `<${hex}>`}${Math.abs(gap) > 0.5 ? num(+gap.toFixed(1)) : ""}`);
+      });
       close();
     }
     return out.join("\n");
@@ -674,7 +664,9 @@ class MarkWriter {
   }
 }
 
-const isBold = (obj: any) => obj.fontWeight === "bold" || Number(obj.fontWeight) >= 600;
+const weightOf = (obj: any) => obj.fontWeight === "bold" ? 700 : Number(obj.fontWeight) || 400;
+
+interface WrittenLetter { key: string; /** In thousandths of the font size. */ width: number; write: () => { ref: PDFRef; hex: string }; }
 
 /** Where Fabric draws each line of a text object and its underlines, around the object's center. */
 function layout(obj: any) {

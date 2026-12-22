@@ -11,13 +11,15 @@ export async function loadPdfjs() {
 
 /**
  * Open a PDF. pdf.js detaches the buffer it is given, so it always gets a copy.
+ * `fontDetails` keeps the names and files of its fonts.
  */
-export async function openPdf(bytes: Uint8Array): Promise<PDFDocumentProxy> {
+export async function openPdf(bytes: Uint8Array, fontDetails = false): Promise<PDFDocumentProxy> {
   const pdfjs = await loadPdfjs();
   const assets = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}`;
   return await pdfjs.getDocument({
     data: bytes.slice(),
     useSystemFonts: true,
+    fontExtraProperties: fontDetails,
     // JPEG 2000, JBIG2 and ICC decoding moved to separate WASM files in v5;
     // without these URLs such images silently render blank.
     wasmUrl: `${assets}/wasm/`,
