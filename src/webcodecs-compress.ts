@@ -1,4 +1,5 @@
 import type { FileData } from "./FormatHandler.ts";
+import type { CompressionWatch } from "./compress.ts";
 import {
   Input, Output, Conversion, BufferSource, BufferTarget,
   Mp4OutputFormat, WebMOutputFormat, MkvOutputFormat,
@@ -65,7 +66,8 @@ export async function compressVideoWebCodecs(
   crf?: number,
   codec: "h264" | "h265" = "h264",
   webmMode?: boolean,
-  audioBitrate = 96000
+  audioBitrate = 96000,
+  watch: CompressionWatch = {}
 ): Promise<FileData | null> {
   if (!isWebCodecsAvailable()) return null;
 
@@ -156,8 +158,9 @@ export async function compressVideoWebCodecs(
     const firstAttempt = () => attemptConversion(makeInput(), makeOutput(), {
       videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel,
       ...(targetBytes > 0 ? {} : { audioBitrate }),
-    });
+    }, watch);
     const result = await firstAttempt().catch(e => {
+      watch.signal?.throwIfAborted();
       // Hardware encoders refuse some sizes (e.g. very small videos)
       if (hwAccel !== "prefer-hardware") throw e;
       hwAccel = "prefer-software";
@@ -213,34 +216,31 @@ export async function compressVideoWebCodecs(
 
     // Strategy 1: Calibrated bitrate, same encoder
     {
-      updatePopupHeading("Calibrating bitrate...");
-      resetProgressBar();
+      watch.onStep?.("again");
       const br = calibrate(lastBitrate, lastSize);
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel,
-      });
+      }, watch);
       if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
       track(res, br, outputName);
     }
 
     // Strategy 2: Software encoder + lower audio (64kbps) + subtle fps drop
     {
-      updatePopupHeading("Trying lower audio bitrate...");
-      resetProgressBar();
+      watch.onStep?.("again");
       const br = calibrate(lastBitrate, lastSize);
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio,
         hwAccel: "prefer-software", audioBitrate: 64000,
         ...(reducedFps > 0 ? { frameRate: reducedFps } : {}),
-      });
+      }, watch);
       if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
       track(res, br, outputName);
     }
 
     // ── Strategy 3: Re-compress the closest result ──
     if (bestResult && bestSize < targetBytes * 1.5) {
-      updatePopupHeading("Re-compressing closest result...");
-      resetProgressBar();
+      watch.onStep?.("again");
 
       const bestBytes = new Uint8Array(bestResult);
       const bestExt = (bestName.split(".").pop() ?? "").toLowerCase();
@@ -271,7 +271,7 @@ export async function compressVideoWebCodecs(
           videoCodec: reVideoCodec, videoBitrate: reBitrate,
           audioCodec: reAudioCodec, hasAudio: reHasAudio,
           hwAccel: "prefer-software", audioBitrate: 64000,
-        });
+        }, watch);
 
         if (res && res.byteLength <= targetBytes) {
           return { name: bestName, bytes: new Uint8Array(res) };
@@ -281,6 +281,7 @@ export async function compressVideoWebCodecs(
 
     return null; // All strategies exhausted, fall back to ffmpeg
   } catch (e) {
+    watch.signal?.throwIfAborted();
     console.warn(`WebCodecs compression failed for "${file.name}":`, e);
     return null;
   }
@@ -309,8 +310,11 @@ async function decodableHwAccel(
 async function attemptConversion(
   input: Input,
   output: Output,
-  opts: ConversionOptions
+  opts: ConversionOptions,
+  watch?: CompressionWatch
 ): Promise<ArrayBuffer | null> {
+  watch?.signal?.throwIfAborted();
+  watch?.onProgress?.(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const videoConfig: any = {
     codec: opts.videoCodec as "avc" | "hevc" | "vp9",
@@ -368,6 +372,7 @@ async function attemptConversion(
   }
 
   conversion.onProgress = (progress: number) => {
+    if (watch) { watch.onProgress?.(Math.min(progress, .99)); return; }
     const pct = Math.min(Math.round(progress * 100), 99);
     const bar = document.getElementById("compress-progress-bar");
     const pctEl = document.getElementById("compress-progress-pct");
@@ -375,7 +380,16 @@ async function attemptConversion(
     if (pctEl) pctEl.textContent = pct + "%";
   };
 
-  await conversion.execute();
+  // Closes the decoder and the encoders, and lets go of what was made so far
+  const cancel = () => { void conversion.cancel().catch(() => {}).then(() => input.dispose()); };
+  if (watch?.signal?.aborted) { cancel(); watch.signal.throwIfAborted(); }
+  watch?.signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    await conversion.execute();
+  } finally {
+    watch?.signal?.removeEventListener("abort", cancel);
+  }
+  watch?.signal?.throwIfAborted();
   return (output.target as BufferTarget).buffer;
 }
 
@@ -386,6 +400,7 @@ async function attemptConversion(
 export async function compressVideoVP9(
   file: FileData,
   targetBytes: number,
+  watch: CompressionWatch = {},
 ): Promise<FileData | null> {
   if (!isWebCodecsAvailable()) return null;
 
@@ -409,9 +424,6 @@ export async function compressVideoVP9(
 
     // Up to 2 calibrated attempts
     for (let attempt = 0; attempt < 2; attempt++) {
-      updatePopupHeading(attempt === 0 ? "Trying VP9 codec..." : "Calibrating VP9...");
-      resetProgressBar();
-
       const res = await attemptConversion(
         new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) }),
         new Output({ format: new WebMOutputFormat(), target: new BufferTarget() }),
@@ -419,6 +431,7 @@ export async function compressVideoVP9(
           videoCodec: "vp9", videoBitrate: bitrate, audioCodec: "opus", hasAudio,
           hwAccel: "prefer-software", audioBitrate: 64000,
         },
+        watch,
       );
 
       if (!res) return null;
@@ -432,6 +445,7 @@ export async function compressVideoVP9(
 
     return null;
   } catch {
+    watch.signal?.throwIfAborted();
     return null;
   }
 }

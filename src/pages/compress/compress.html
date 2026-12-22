@@ -1,42 +1,74 @@
-  <section id="compress-page" class="page legacy tool-page hidden">
-    <div class="tool-page-header">
-      <h2>Compress</h2>
-    </div>
+  <section id="compress-page" class="page hidden" data-view="empty">
+    <input id="compress-file-input" type="file" multiple accept="video/*,image/gif,.mp4,.webm,.avi,.mov,.mkv,.flv,.wmv,.ogv,.m4v,.3gp,.ts,.mts,.hevc,.h265" hidden>
 
-    <!-- Drop zone (empty state) -->
-    <div id="compress-drop-zone">
-      <svg class="compress-drop-icon" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
-        <polygon points="23 7 16 12 23 17 23 7"></polygon>
-        <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-      </svg>
-      <span class="compress-drop-text">Drop video here</span>
-      <span class="compress-drop-sub">or click to browse</span>
-      <span class="compress-drop-formats">MP4, WebM, AVI, MOV, MKV, FLV, WMV, GIF and more</span>
-    </div>
-
-    <!-- Workspace (visible after files loaded) -->
-    <div id="compress-workspace" class="hidden">
-      <div class="compress-quick-bar">
-        <div class="compress-pill">
-          <span class="compress-pill-label">Codec</span>
-          <span class="compress-pill-value" id="cq-codec">H.264</span>
-        </div>
-        <div class="compress-pill">
-          <span class="compress-pill-label">Speed</span>
-          <span class="compress-pill-value" id="cq-speed">Balanced</span>
-        </div>
-        <div class="compress-pill">
-          <span class="compress-pill-label">Target</span>
-          <span class="compress-pill-value" id="cq-target">Auto</span>
-        </div>
-        <button class="compress-settings-btn tool-page-settings-link" data-open-panel="compress" title="Compression settings">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          Settings
-        </button>
+    <div class="cz-empty" data-on="empty">
+      <div class="cz-shrink" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="start" id="compress-start">
+        <h2>Make a video smaller.</h2>
+        <p>MP4, MOV, MKV, WebM, AVI, GIF and more.<br>Nothing is uploaded.</p>
+        <button type="button" class="go">{icon:folder}Choose videos</button>
       </div>
-      <div id="compress-file-list"></div>
-      <button id="compress-button">Compress</button>
+      <div class="cz-wrong" id="cz-wrong"></div>
     </div>
 
-    <input id="compress-file-input" type="file" multiple accept="video/*,image/gif,.mp4,.webm,.avi,.mov,.mkv,.flv,.wmv,.ogv,.m4v,.3gp,.ts,.mts,.hevc,.h265" style="display:none">
+    <div class="cz" data-on="pick working done" hidden>
+      <section class="cz-pile" aria-label="Your videos">
+        <div id="cz-pile"></div>
+        <div class="cz-tray" data-on="pick">
+          <button type="button" id="cz-add">{icon:plus}Add more videos</button>
+          <div class="cz-slots" aria-hidden="true"></div>
+        </div>
+        <p class="q cz-under" data-on="pick"><span id="cz-total"></span><button type="button" id="cz-clear">Clear table</button></p>
+      </section>
+
+      <section class="cz-side">
+        <div data-on="pick">
+          <h1>How small should it be?</h1>
+          <div id="cz-aim" role="radiogroup" aria-label="How small">
+            <div class="cz-q" id="cz-quality"></div>
+            <h2 class="cz-or">Or keep it under a limit</h2>
+            <div class="cz-lim" id="cz-limits"></div>
+          </div>
+          <div class="cz-two">
+            <div>
+              <label class="st-lb" for="cz-type">Video type</label>
+              <div class="st-sel"><select id="cz-type">
+                <option value="h264">Plays everywhere (H.264)</option>
+                <option value="h265">Smaller files (H.265)</option>
+                <option value="webm">WebM, for websites</option>
+              </select>{icon:chev}</div>
+            </div>
+            <div>
+              <label class="st-lb" for="cz-speed">Speed</label>
+              <div class="st-sel"><select id="cz-speed">
+                <option value="fast">Fast</option>
+                <option value="balanced">Balanced</option>
+                <option value="quality">Best quality</option>
+              </select>{icon:chev}</div>
+            </div>
+            <p class="st-h" id="cz-hint" hidden></p>
+          </div>
+          <div class="cz-foot">
+            <div class="cz-size" aria-live="polite"><p><span id="cz-now"></span><b id="cz-then"></b></p><div class="cz-bar" id="cz-bar"><i></i></div></div>
+            <button type="button" class="go" id="compress-button">Compress video</button>
+          </div>
+        </div>
+
+        <div data-on="working" class="cz-work" hidden>
+          <h1 id="cz-work-title" tabindex="-1"></h1>
+          <p class="cz-big" id="cz-percent" aria-hidden="true"></p>
+          <div id="cz-progress"></div>
+          <p class="cz-line"><span id="cz-name"></span><span id="cz-which"></span></p>
+          <div id="cz-note" role="status"></div>
+          <button type="button" class="st-b" id="cz-cancel"><b>Cancel</b></button>
+        </div>
+
+        <div data-on="done" class="cz-done" hidden>
+          <h1 id="cz-done-title" tabindex="-1"></h1>
+          <p class="cz-lead" id="cz-lead"></p>
+          <div id="cz-result"></div>
+          <div class="cz-acts" id="cz-acts"></div>
+        </div>
+      </section>
+    </div>
   </section>

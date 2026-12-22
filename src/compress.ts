@@ -3,25 +3,21 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload, cdnFetch } from "./cdn.ts";
 
-const escHtml = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+/** What is happening to a file, for a page that shows it */
+export type CompressionStep =
+  | "loading"   // the encoder that comes from the network is on its way
+  | "encoding"  // a first try
+  | "again"     // the result was over the limit, so once more with less
+  | "h264"      // H.265 can't be made in this browser
+  | "webm";     // only WebM can get under the limit
 
-/** Build the standard HTML for the compression progress popup */
-function buildProgressPopupHtml(heading: string, fileName?: string, subtitle?: string): string {
-  return `<h2>${heading}</h2>` +
-    (fileName ? `<p>${escHtml(fileName)}</p>` : '') +
-    (subtitle ? `<p style="color:var(--text-muted);font-size:0.85rem">${subtitle}</p>` : '') +
-    `<div style="background:var(--input-border);border-radius:8px;height:18px;margin:12px 0;overflow:hidden">` +
-      `<div id="compress-progress-bar" style="background:var(--accent);height:100%;width:0%;transition:width 0.6s cubic-bezier(0.4,0,0.2,1);border-radius:8px"></div>` +
-    `</div>` +
-    `<p id="compress-progress-pct" style="text-align:center;color:var(--text-muted);font-size:0.85rem">0%</p>`;
-}
-
-/** Update the progress bar and percentage label in the compression popup */
-function updateProgressBar(pct: number): void {
-  const bar = document.getElementById("compress-progress-bar");
-  const label = document.getElementById("compress-progress-pct");
-  if (bar) bar.style.width = pct + "%";
-  if (label) label.textContent = Math.round(pct) + "%";
+/** Lets a page follow a compression and stop it */
+export interface CompressionWatch {
+  /** Stops the work at once, frees its memory, and makes the call throw */
+  signal?: AbortSignal;
+  /** Part of the current try that is done, from 0 to 1, or null when it can't be known */
+  onProgress?(part: number | null): void;
+  onStep?(step: CompressionStep): void;
 }
 
 /** Coerce FFmpeg readFile result to Uint8Array without unnecessary copies */
@@ -34,39 +30,116 @@ function privacyArgs(): string[] {
   try { return localStorage.getItem("convert-privacy") === "true" ? ["-map_metadata", "-1"] : []; } catch { return []; }
 }
 
-/** Yield to the browser so pending DOM updates get painted */
-const yieldToBrowser = () => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+/** Let the page react and draw. A timer, because animation frames stop in a tab that is in the background. */
+const yieldToBrowser = () => new Promise<void>(r => setTimeout(r, 20));
 
-// ── Lazy FFmpeg instances ──
+// ── FFmpeg ──
 
-let compressFFmpeg: FFmpeg | null = null;
-let ffmpegReady: Promise<void> | null = null;
+/** One FFmpeg with its worker. A job keeps its engine for itself, so stopping one never breaks another. */
+class Engine {
+  private ff = new FFmpeg();
+  /** The input being processed, so it can be restored after a crash wipes FFmpeg's files */
+  private input: { name: string; bytes: Uint8Array } | null = null;
+  watch: CompressionWatch = {};
 
-async function getFFmpeg(): Promise<FFmpeg> {
-  if (!compressFFmpeg) compressFFmpeg = new FFmpeg();
-  const ff = compressFFmpeg;
-  if (ffmpegReady) await ffmpegReady.catch(() => {});
-  // Not loaded: first use, a failed download, or a crash that killed the worker
-  if (!ff.loaded) {
-    ffmpegReady = cdnUrlPreload("ffmpegCore").then(coreURL => ff.load({ coreURL })).then(() => {});
-    await ffmpegReady;
+  private async get(): Promise<FFmpeg> {
+    this.watch.signal?.throwIfAborted();
+    // Not loaded: first use, a failed download, or a crash that killed the worker
+    if (!this.ff.loaded) {
+      this.watch.onStep?.("loading");
+      this.watch.onProgress?.(null);
+      const coreURL = await cdnUrlPreload("ffmpegCore");
+      this.watch.signal?.throwIfAborted();
+      await this.ff.load({ coreURL });
+    }
+    return this.ff;
   }
-  return ff;
-}
 
-/** Restart the worker. Keeps the same FFmpeg object, so callers holding it stay valid. */
-async function reloadFFmpeg(): Promise<FFmpeg> {
-  compressFFmpeg?.terminate();
-  return getFFmpeg();
-}
+  /** Ends the worker and gives its memory back. Calls that are waiting for it fail. */
+  stop() {
+    this.ff.terminate();
+    this.input = null;
+  }
 
-/** The input being processed, so it can be restored after a crash wipes FFmpeg's files */
-let currentInput: { name: string; bytes: Uint8Array } | null = null;
+  /** Copy a file into FFmpeg. By default writeFile() moves the bytes, leaving the original empty. */
+  async write(name: string, bytes: Uint8Array): Promise<void> {
+    const ff = await this.get();
+    this.input = { name, bytes };
+    await ff.writeFile(name, bytes, { transfer: false });
+  }
 
-/** Copy a file into FFmpeg. By default writeFile() moves the bytes, leaving the original empty. */
-async function writeInput(ff: FFmpeg, name: string, bytes: Uint8Array): Promise<void> {
-  currentInput = { name, bytes };
-  await ff.writeFile(name, bytes, { transfer: false });
+  async read(name: string): Promise<Uint8Array> {
+    return ensureUint8Array(await (await this.get()).readFile(name));
+  }
+
+  async remove(...names: string[]): Promise<void> {
+    for (const name of names) if (this.ff.loaded) await this.ff.deleteFile(name).catch(() => {});
+    this.input = null;
+  }
+
+  async exec(args: string[]): Promise<void> {
+    const checkExit = (code: number | void) => {
+      if (typeof code === "number" && code !== 0) throw new Error(`FFmpeg exited with code ${code}`);
+    };
+    const ff = await this.get();
+    try {
+      checkExit(await ff.exec(args));
+    } catch (e) {
+      this.watch.signal?.throwIfAborted();
+      if (!isCrash(e)) throw e;
+      const input = this.input;
+      ff.terminate();
+      if (input) await this.write(input.name, input.bytes);
+      checkExit(await (await this.get()).exec(args));
+    }
+  }
+
+  async execWithLog(args: string[]): Promise<string> {
+    const ff = await this.get();
+    let log = "";
+    const handler = (e: LogEvent) => { log += e.message + "\n"; };
+    ff.on("log", handler);
+    try {
+      await this.exec(args);
+    } catch {
+      this.watch.signal?.throwIfAborted();
+      // We still want the log even on error (e.g. probing without an output)
+    } finally {
+      ff.off("log", handler);
+    }
+    return log;
+  }
+
+  /** Runs FFmpeg and reports its progress. Fails when nothing has moved after `stallTimeout` ms. */
+  async execWithProgress(args: string[], duration: number, stallTimeout = -1): Promise<void> {
+    const ff = await this.get();
+    let moved = false, stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const report = (part: number) => {
+      if (!(part > 0)) return;
+      moved = true;
+      this.watch.onProgress?.(Math.min(part, .99));
+    };
+    this.watch.onProgress?.(0);
+    const onProgress = (e: { progress?: number }) => report(e.progress ?? 0);
+    // Also parse time= from the log as fallback (some FFmpeg builds)
+    const onLog = (e: LogEvent) => {
+      const seconds = parseTime(e.message.match(/time=\s*(\d+):(\d+):(\d+)\.(\d+)/));
+      if (seconds > 0) moved = true;
+      if (duration > 0) report(seconds / duration);
+    };
+    ff.on("progress", onProgress);
+    ff.on("log", onLog);
+    try {
+      const run = this.exec(args);
+      await (stallTimeout > 0 ? Promise.race([run, new Promise<never>((_, reject) => {
+        stallTimer = setTimeout(() => { if (!moved) reject(new Error("FFmpeg stall timeout")); }, stallTimeout);
+      })]) : run);
+    } finally {
+      clearTimeout(stallTimer);
+      ff.off("progress", onProgress);
+      ff.off("log", onLog);
+    }
+  }
 }
 
 /** FFmpeg 0.13 rejects with an Error and stops its worker; older versions threw a string */
@@ -74,119 +147,26 @@ function isCrash(e: unknown): boolean {
   return /out of bounds|RuntimeError|crashed/i.test(String(e));
 }
 
-async function ffExec(args: string[], timeout = -1): Promise<void> {
-  const ff = await getFFmpeg();
-  const checkExit = (code: number | void) => {
-    if (typeof code === "number" && code !== 0) throw new Error(`FFmpeg exited with code ${code}`);
-  };
+/** Engines without work. Usually there is just one, which is used again and again. */
+const idle: Engine[] = [];
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+const IDLE_MS = 2 * 60_000;
+
+async function withEngine<T>(watch: CompressionWatch, job: (engine: Engine) => Promise<T>): Promise<T> {
+  watch.signal?.throwIfAborted();
+  const engine = idle.pop() ?? new Engine();
+  engine.watch = watch;
+  const stop = () => engine.stop();
+  watch.signal?.addEventListener("abort", stop, { once: true });
   try {
-    if (timeout === -1) {
-      checkExit(await ff.exec(args));
-    } else {
-      checkExit(await Promise.race([
-        ff.exec(args, timeout),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("FFmpeg timeout")), timeout)),
-      ]));
-    }
-  } catch (e) {
-    if (isCrash(e)) {
-      const ff2 = await reloadFFmpeg();
-      if (currentInput) await writeInput(ff2, currentInput.name, currentInput.bytes);
-      checkExit(await ff2.exec(args));
-    } else {
-      throw e;
-    }
-  }
-}
-
-async function ffExecWithLog(args: string[]): Promise<string> {
-  const ff = await getFFmpeg();
-  let log = "";
-  const handler = (e: LogEvent) => { log += e.message + "\n"; };
-  ff.on("log", handler);
-  try {
-    await ffExec(args);
-  } catch {
-    // We still want the log even on error (e.g. probing with -f null)
-  }
-  ff.off("log", handler);
-  return log;
-}
-
-/** Run FFmpeg with progress bar updates via the "progress" event */
-async function ffExecWithProgress(args: string[], _totalDuration: number, _label: string, timeout = -1): Promise<void> {
-  const ff = await getFFmpeg();
-
-  // Track whether encoding progress has moved beyond 0% (for stall detection)
-  let progressMoved = false;
-
-  // Use the "progress" event which provides { progress: 0..1, time: microseconds }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const onProgress = (e: any) => {
-    if ((e.progress ?? 0) > 0) progressMoved = true;
-    const pct = Math.min(Math.round((e.progress ?? 0) * 100), 99);
-    updateProgressBar(pct);
-  };
-
-  // Also parse time= from log as fallback (some ffmpeg.wasm versions)
-  const onLog = (e: LogEvent) => {
-    const match = e.message.match(/time=\s*(\d+):(\d+):(\d+)\.(\d+)/);
-    if (match) {
-      const current = parseInt(match[1]) * 3600 + parseInt(match[2]) * 60 + parseInt(match[3]) + parseInt(match[4]) / 100;
-      if (current > 0) progressMoved = true;
-      if (_totalDuration > 0) {
-        const pct = Math.min(Math.round((current / _totalDuration) * 100), 99);
-        updateProgressBar(pct);
-      }
-    }
-  };
-
-  ff.on("progress", onProgress);
-  ff.on("log", onLog);
-  try {
-    if (timeout > 0) {
-      // Stall detection: if progress hasn't moved from 0% within the timeout, abort.
-      // Once progress moves, the stall check disarms and encoding runs freely.
-      // Shows a visible countdown so the user knows when fallback will happen.
-      const stallSeconds = Math.round(timeout / 1000);
-      let stallTimer: ReturnType<typeof setTimeout>;
-      const stallPromise = new Promise<void>((resolve, reject) => {
-        let elapsed = 0;
-        const check = setInterval(() => {
-          if (progressMoved) {
-            clearInterval(check); clearTimeout(stallTimer);
-            const fallbackEl = document.getElementById("compress-fallback-timer");
-            if (fallbackEl) fallbackEl.remove();
-            resolve();
-            return;
-          }
-          elapsed++;
-          const remaining = stallSeconds - elapsed;
-          const fallbackEl = document.getElementById("compress-fallback-timer");
-          if (fallbackEl) fallbackEl.textContent = `Falling back to H.264 in ${remaining}s if no progress...`;
-        }, 1000);
-        // Insert countdown element into the popup
-        const pctEl = document.getElementById("compress-progress-pct");
-        if (pctEl) {
-          const timer = document.createElement("p");
-          timer.id = "compress-fallback-timer";
-          timer.style.cssText = "text-align:center;color:var(--text-muted);font-size:0.8rem;margin-top:4px";
-          timer.textContent = `Falling back to H.264 in ${stallSeconds}s if no progress...`;
-          pctEl.insertAdjacentElement("afterend", timer);
-        }
-        stallTimer = setTimeout(() => {
-          clearInterval(check);
-          if (!progressMoved) reject(new Error("FFmpeg stall timeout"));
-          else resolve();
-        }, timeout);
-      });
-      await Promise.race([ffExec(args), stallPromise]);
-    } else {
-      await ffExec(args);
-    }
+    return await job(engine);
   } finally {
-    ff.off("progress", onProgress);
-    ff.off("log", onLog);
+    watch.signal?.removeEventListener("abort", stop);
+    engine.watch = {};
+    if (watch.signal?.aborted || idle.length) engine.stop();
+    else idle.push(engine);
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { for (const e of idle.splice(0)) e.stop(); }, IDLE_MS);
   }
 }
 
@@ -226,18 +206,20 @@ function getMediaType(name: string): "image" | "video" | "audio" | "unknown" {
 
 // ── Duration parsing ──
 
-function parseDuration(ffmpegLog: string): number {
-  const match = ffmpegLog.match(/Duration:\s*(\d+):(\d+):(\d+)\.(\d+)/);
+/** Seconds in a "00:01:23.45" that was matched in four parts */
+function parseTime(match: RegExpMatchArray | null): number {
   if (!match) return 0;
   return parseInt(match[1]) * 3600 + parseInt(match[2]) * 60 + parseInt(match[3]) + parseInt(match[4]) / 100;
 }
 
+const parseDuration = (log: string) => parseTime(log.match(/Duration:\s*(\d+):(\d+):(\d+)\.(\d+)/));
+
 // ── Image compression ──
 
-async function compressImage(file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
+async function compressImage(engine: Engine, file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
   const ext = getExt(file.name);
   // ImageMagick.read() only sees the first frame, which would drop the animation
-  if (ext === "gif") return compressGif(file, targetBytes);
+  if (ext === "gif") return compressGif(engine, file, targetBytes);
 
   await ensureMagick();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
@@ -254,8 +236,8 @@ async function compressImage(file: FileData, targetBytes: number, mode: "auto" |
   };
 
   const updateProgress = async (step: number, total: number) => {
-    const pct = Math.round((step / total) * 100);
-    updateProgressBar(pct);
+    engine.watch.signal?.throwIfAborted();
+    engine.watch.onProgress?.(step / total);
     await yieldToBrowser();
   };
 
@@ -390,21 +372,19 @@ async function resizeToFit(
   return { name: baseName + "." + outExt, bytes: bestBytes };
 }
 
-async function compressGif(file: FileData, targetBytes: number, quality: CompressQuality = "balanced"): Promise<FileData> {
-  const ff = await getFFmpeg();
+async function compressGif(engine: Engine, file: FileData, targetBytes: number, quality: CompressQuality = "balanced"): Promise<FileData> {
   const inputName = "compress_input.gif";
   const outputName = "compress_output.gif";
 
-  await writeInput(ff, inputName, file.bytes);
+  await engine.write(inputName, file.bytes);
 
   // No target size: one pass with the preset's settings
   if (targetBytes === 0) {
     const { fps, colors, scale } = QUALITY_PRESETS[quality].gif;
     const vf = `fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${colors}[p];[s1][p]paletteuse`;
-    await ffExecWithProgress(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName], 0, "Compressing GIF...");
-    const bytes = ensureUint8Array(await ff.readFile(outputName));
-    await ff.deleteFile(inputName).catch(() => {});
-    await ff.deleteFile(outputName).catch(() => {});
+    await engine.execWithProgress(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName], 0);
+    const bytes = await engine.read(outputName);
+    await engine.remove(inputName, outputName);
     return { name: file.name, bytes };
   }
 
@@ -415,15 +395,17 @@ async function compressGif(file: FileData, targetBytes: number, quality: Compres
 
   async function tryEncode(fps: number, scale: number): Promise<Uint8Array | null> {
     totalAttempts++;
-    updateProgressBar(Math.min(Math.round((totalAttempts / maxAttempts) * 100), 99));
+    engine.watch.onProgress?.(Math.min((totalAttempts - 1) / maxAttempts, .99));
     const vf = scale < 1
       ? `fps=${fps},scale=iw*${scale}:ih*${scale}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse`
       : `fps=${fps},split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse`;
     try {
-      await ffExec(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName]);
-      const data = await ff.readFile(outputName);
-      return ensureUint8Array(data);
-    } catch { return null; }
+      await engine.exec(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName]);
+      return await engine.read(outputName);
+    } catch {
+      engine.watch.signal?.throwIfAborted();
+      return null;
+    }
   }
 
   // For each fps tier, binary-search the scale factor (most impactful parameter)
@@ -435,8 +417,7 @@ async function compressGif(file: FileData, targetBytes: number, quality: Compres
     if (fullScaleBytes) {
       bestBytes = fullScaleBytes;
       if (fullScaleBytes.length <= targetBytes) {
-        await ff.deleteFile(inputName).catch(() => {});
-        await ff.deleteFile(outputName).catch(() => {});
+        await engine.remove(inputName, outputName);
         return { name: file.name, bytes: fullScaleBytes };
       }
     }
@@ -457,8 +438,7 @@ async function compressGif(file: FileData, targetBytes: number, quality: Compres
             hi = mid;
           }
         }
-        await ff.deleteFile(inputName).catch(() => {});
-        await ff.deleteFile(outputName).catch(() => {});
+        await engine.remove(inputName, outputName);
         return { name: file.name, bytes: bestBytes };
       }
       bestBytes = minScaleBytes;
@@ -467,8 +447,7 @@ async function compressGif(file: FileData, targetBytes: number, quality: Compres
   }
 
   // Return best effort
-  await ff.deleteFile(inputName).catch(() => {});
-  await ff.deleteFile(outputName).catch(() => {});
+  await engine.remove(inputName, outputName);
   if (bestBytes) {
     console.warn(`Could not compress GIF "${file.name}" to target size.`);
     return { name: file.name, bytes: bestBytes };
@@ -488,6 +467,7 @@ async function loadWebCodecs() {
 }
 
 async function compressVideo(
+  engine: Engine,
   file: FileData,
   targetBytes: number,
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
@@ -496,20 +476,17 @@ async function compressVideo(
   webmMode?: boolean,
   audioBitrate = 96000
 ): Promise<FileData> {
+  const { watch } = engine;
   // ── WebCodecs fast path (hardware-accelerated) ──
   const webCodecs = await loadWebCodecs();
   if (webCodecs) {
-    const result = await webCodecs.compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode, audioBitrate);
+    const result = await webCodecs.compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode, audioBitrate, watch);
     if (result !== null) return result;
     console.info(`WebCodecs unavailable for "${file.name}", falling back to ffmpeg.wasm`);
-    await showCompressPopup(
-      buildProgressPopupHtml("Falling back to software encoding...", file.name, "WebCodecs couldn't hit target size. Using ffmpeg for tighter control.")
-    );
   }
 
   // ── ffmpeg.wasm fallback ──
   {
-  const ff = await getFFmpeg();
   const ext = getExt(file.name);
   const inputName = "compress_input." + ext;
   const outExt = webmMode ? "webm" : ext;
@@ -525,10 +502,10 @@ async function compressVideo(
   // Stall detection: if progress stays at 0% for 15s, codec likely unsupported in this WASM build
   const stallTimeout = (codec === "h265" && !isWebM) ? 15000 : -1;
 
-  await writeInput(ff, inputName, file.bytes);
+  await engine.write(inputName, file.bytes);
 
   // Probe duration and audio presence
-  const probeLog = await ffExecWithLog(["-hide_banner", "-i", inputName, "-f", "null", "-"]);
+  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName, "-t", "0", "-f", "null", "-"]);
   const duration = parseDuration(probeLog);
   const hasAudio = probeLog.includes("Audio:");
 
@@ -554,32 +531,29 @@ async function compressVideo(
     ];
 
     try {
-      await ffExecWithProgress(args, duration > 0 ? duration : 0, "Re-encoding video...", stallTimeout);
+      await engine.execWithProgress(args, duration, stallTimeout);
     } catch (e) {
+      watch.signal?.throwIfAborted();
       // If H.265 failed or stalled, reload FFmpeg and fall back to H.264
       if (codec === "h265" && !isWebM) {
         console.warn(`H.265 encoding failed for "${file.name}", falling back to H.264:`, e);
-        await showCompressPopup(
-          buildProgressPopupHtml("H.265 failed, falling back to H.264...", file.name, "H.265 is not supported in this browser build. Re-encoding with H.264 instead.")
-        );
-        await reloadFFmpeg();
-        return compressVideo(file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
+        watch.onStep?.("h264");
+        engine.stop();
+        return compressVideo(engine, file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
       }
-      await ff.deleteFile(inputName).catch(() => {});
+      await engine.remove(inputName);
       throw e;
     }
 
-    const data = await ff.readFile(outputName);
-    const bytes = ensureUint8Array(data);
-    await ff.deleteFile(inputName).catch(() => {});
-    await ff.deleteFile(outputName).catch(() => {});
+    const bytes = await engine.read(outputName);
+    await engine.remove(inputName, outputName);
 
     return { name: resultName, bytes };
   }
 
   // ── Target size mode ──
   if (duration <= 0) {
-    await ff.deleteFile(inputName).catch(() => {});
+    await engine.remove(inputName);
     throw new Error("could not determine duration");
   }
 
@@ -595,41 +569,36 @@ async function compressVideo(
 
   // Single-pass ABR: direct bitrate targeting for tight size control
   try {
-    await ffExecWithProgress([
+    await engine.execWithProgress([
       "-hide_banner", "-y", "-i", inputName,
       "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs,
       "-b:v", String(videoBitrate),
       ...audioArgs,
       ...privacyArgs(),
       outputName,
-    ], duration, "Compressing video...", stallTimeout);
+    ], duration, stallTimeout);
   } catch (e) {
+    watch.signal?.throwIfAborted();
     // If H.265 failed or stalled, reload FFmpeg and fall back to H.264
     if (codec === "h265" && !isWebM) {
       console.warn(`H.265 compression failed for "${file.name}", falling back to H.264:`, e);
-      await showCompressPopup(
-        buildProgressPopupHtml("H.265 failed, falling back to H.264...", file.name, "H.265 is not supported in this browser build. Compressing with H.264 instead.")
-      );
-      await reloadFFmpeg();
-      return compressVideo(file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
+      watch.onStep?.("h264");
+      engine.stop();
+      return compressVideo(engine, file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
     }
-    await ff.deleteFile(inputName).catch(() => {});
+    await engine.remove(inputName);
     throw e;
   }
 
-  const data = await ff.readFile(outputName);
-  const bytes = ensureUint8Array(data);
+  const bytes = await engine.read(outputName);
 
-  await ff.deleteFile(inputName).catch(() => {});
-  await ff.deleteFile(outputName).catch(() => {});
+  await engine.remove(inputName, outputName);
 
   if (bytes.length > targetBytes) {
     // ffmpeg couldn't hit target — try VP9 as last resort (changes format to WebM)
     if (targetBytes > 0 && webCodecs) {
-      await showCompressPopup(
-        buildProgressPopupHtml("Trying VP9 codec (last resort)...", file.name, "Original codec couldn't hit target. Trying VP9 — output will be WebM.")
-      );
-      const vp9Result = await webCodecs.compressVideoVP9(file, targetBytes);
+      watch.onStep?.("webm");
+      const vp9Result = await webCodecs.compressVideoVP9(file, targetBytes, watch);
       if (vp9Result) return vp9Result;
     }
     console.warn(`Could not compress "${file.name}" to target size. Best: ${(bytes.length / 1024 / 1024).toFixed(1)} MB`);
@@ -641,36 +610,34 @@ async function compressVideo(
 
 // ── Audio compression ──
 
-async function compressAudio(file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
-  const ff = await getFFmpeg();
+async function compressAudio(engine: Engine, file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
   const ext = getExt(file.name);
   const inputName = "compress_input." + ext;
   const baseName = file.name.replace(/\.[^.]+$/, "");
 
-  await writeInput(ff, inputName, file.bytes);
+  await engine.write(inputName, file.bytes);
 
   // Lossless: WAV → FLAC
   if (mode === "auto" && ext === "wav") {
     const flacName = "compress_output.flac";
     try {
-      await ffExec(["-hide_banner", "-y", "-i", inputName, "-c:a", "flac", ...privacyArgs(), flacName]);
-      const data = await ff.readFile(flacName);
-      const bytes = ensureUint8Array(data);
-      await ff.deleteFile(flacName).catch(() => {});
+      await engine.exec(["-hide_banner", "-y", "-i", inputName, "-c:a", "flac", ...privacyArgs(), flacName]);
+      const bytes = await engine.read(flacName);
+      await engine.remove(flacName);
 
       if (bytes.length <= targetBytes) {
-        await ff.deleteFile(inputName).catch(() => {});
+        await engine.remove(inputName);
         return { name: baseName + ".flac", bytes };
       }
-    } catch { /* fall through to lossy */ }
+    } catch { engine.watch.signal?.throwIfAborted(); /* fall through to lossy */ }
   }
 
   // Get duration
-  const probeLog = await ffExecWithLog(["-hide_banner", "-i", inputName, "-f", "null", "-"]);
+  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName, "-t", "0", "-f", "null", "-"]);
   const duration = parseDuration(probeLog);
 
   if (duration <= 0) {
-    await ff.deleteFile(inputName).catch(() => {});
+    await engine.remove(inputName);
     console.warn(`Could not determine duration for "${file.name}", skipping compression.`);
     return file;
   }
@@ -695,23 +662,22 @@ async function compressAudio(file: FileData, targetBytes: number, mode: "auto" |
   const outputName = "compress_output." + outExt;
 
   try {
-    await ffExecWithProgress([
+    await engine.execWithProgress([
       "-hide_banner", "-y", "-i", inputName,
       "-c:a", codec, "-b:a", String(Math.floor(bitrate / 1000)) + "k",
       ...privacyArgs(),
       outputName,
-    ], duration, "Compressing audio...");
+    ], duration);
   } catch (e) {
-    await ff.deleteFile(inputName).catch(() => {});
+    engine.watch.signal?.throwIfAborted();
+    await engine.remove(inputName);
     console.warn(`Audio compression failed for "${file.name}":`, e);
     return file;
   }
 
-  const data = await ff.readFile(outputName);
-  const bytes = ensureUint8Array(data);
+  const bytes = await engine.read(outputName);
 
-  await ff.deleteFile(inputName).catch(() => {});
-  await ff.deleteFile(outputName).catch(() => {});
+  await engine.remove(inputName, outputName);
 
   if (bytes.length > targetBytes) {
     console.warn(`Could not compress "${file.name}" to target size. Best: ${(bytes.length / 1024 / 1024).toFixed(1)} MB`);
@@ -722,12 +688,6 @@ async function compressAudio(file: FileData, targetBytes: number, mode: "auto" |
 
 // ── Main entry point ──
 
-async function showCompressPopup(html: string) {
-  const popup = document.getElementById("popup");
-  if (popup) popup.innerHTML = html;
-  await yieldToBrowser();
-}
-
 /**
  * Strip metadata from a file by remuxing through FFmpeg with -map_metadata -1.
  * Uses -c copy so streams are passed through untouched (no re-encode) — lossless
@@ -735,18 +695,18 @@ async function showCompressPopup(html: string) {
  * faithfully re-encode (gif, avif, tiff, bmp).
  */
 export async function stripMetadataViaFFmpeg(bytes: Uint8Array, ext: string): Promise<Uint8Array> {
-  const ff = await getFFmpeg();
+  return withEngine({}, engine => stripMetadata(engine, bytes, ext));
+}
+
+async function stripMetadata(engine: Engine, bytes: Uint8Array, ext: string): Promise<Uint8Array> {
   const inputName = "strip_input." + ext;
   const outputName = "strip_output." + ext;
-  await writeInput(ff, inputName, bytes);
+  await engine.write(inputName, bytes);
   try {
-    await ffExec(["-hide_banner", "-y", "-i", inputName, "-map_metadata", "-1", "-c", "copy", outputName]);
-    const data = await ff.readFile(outputName);
-    return ensureUint8Array(data);
+    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-map_metadata", "-1", "-c", "copy", outputName]);
+    return await engine.read(outputName);
   } finally {
-    try { await ff.deleteFile(inputName); } catch {}
-    try { await ff.deleteFile(outputName); } catch {}
-    currentInput = null;
+    await engine.remove(inputName, outputName);
   }
 }
 
@@ -766,19 +726,21 @@ export interface CompressionNote {
 }
 
 /** Hand back the original, still honouring privacy mode (images are stripped before compression) */
-async function keepOriginal(file: FileData, notes: CompressionNote[]): Promise<FileData> {
+async function keepOriginal(engine: Engine, file: FileData, notes: CompressionNote[]): Promise<FileData> {
   if (privacyArgs().length === 0 || !["video", "audio"].includes(getMediaType(file.name))) return file;
   try {
-    const bytes = await stripMetadataViaFFmpeg(file.bytes, getExt(file.name));
+    const bytes = await stripMetadata(engine, file.bytes, getExt(file.name));
     if (bytes.length > 0) return { name: file.name, bytes };
   } catch (e) {
+    engine.watch.signal?.throwIfAborted();
     console.warn(`Could not strip metadata from "${file.name}":`, e);
   }
   notes.push({ name: file.name, reason: "metadata-kept" });
   return file;
 }
 
-export async function applyFileCompression(
+/** Compresses files one after the other. Files that can't be made smaller come back as they were, with a note. */
+export function applyFileCompression(
   files: FileData[],
   targetBytes: number,
   mode: "auto" | "lossy",
@@ -787,8 +749,25 @@ export async function applyFileCompression(
   codec: "h264" | "h265" = "h264",
   webmMode?: boolean,
   quality: CompressQuality = "balanced",
-  notes: CompressionNote[] = []
+  notes: CompressionNote[] = [],
+  watch: CompressionWatch = {}
 ): Promise<FileData[]> {
+  return withEngine(watch, engine => compressAll(engine, files, targetBytes, mode, encoderSpeed, crf, codec, webmMode, quality, notes));
+}
+
+async function compressAll(
+  engine: Engine,
+  files: FileData[],
+  targetBytes: number,
+  mode: "auto" | "lossy",
+  encoderSpeed: "fast" | "balanced" | "quality",
+  crf: number | undefined,
+  codec: "h264" | "h265",
+  webmMode: boolean | undefined,
+  quality: CompressQuality,
+  notes: CompressionNote[]
+): Promise<FileData[]> {
+  const { watch } = engine;
   const isReencode = targetBytes === 0 && crf !== undefined;
   const result: FileData[] = [];
 
@@ -800,46 +779,36 @@ export async function applyFileCompression(
     ? files.filter(f => getMediaType(f.name) === "video" || getExt(f.name) === "gif")
     : files.filter(f => f.bytes.length > targetBytes || changesFormat(f));
 
-  const targetMB = isReencode ? null : (targetBytes / 1024 / 1024).toFixed(1);
-
   for (const f of files) {
     if (!toProcess.includes(f)) {
       if (!isReencode) notes.push({ name: f.name, reason: "under-target" });
-      result.push(await keepOriginal(f, notes));
+      result.push(await keepOriginal(engine, f, notes));
       continue;
     }
 
-    const idx = toProcess.indexOf(f) + 1;
     const type = getMediaType(f.name);
-    const sizeMB = (f.bytes.length / 1024 / 1024).toFixed(1);
-
-    const headingText = isReencode ? "Re-encoding video..." : `Compressing ${type}...`;
-    const fileLabel = isReencode
-      ? `${f.name} (${sizeMB} MB)`
-      : `${f.name} (${sizeMB} MB → ${targetMB} MB)`;
-    const subtitle = toProcess.length > 1 ? `File ${idx} of ${toProcess.length}` : undefined;
-
-    await showCompressPopup(
-      buildProgressPopupHtml(headingText, fileLabel, subtitle)
-    );
+    watch.onStep?.("encoding");
+    watch.onProgress?.(0);
+    await yieldToBrowser();
 
     let out = f;
     let failed = false;
     try {
       switch (type) {
         case "image":
-          out = isReencode ? await compressGif(f, 0, quality) : await compressImage(f, targetBytes, mode);
+          out = isReencode ? await compressGif(engine, f, 0, quality) : await compressImage(engine, f, targetBytes, mode);
           break;
         case "video":
           // A file already under target is only here to become WebM: keep it at its current size or less
-          out = await compressVideo(f, Math.min(targetBytes, f.bytes.length), encoderSpeed, crf, codec, webmMode, QUALITY_PRESETS[quality].audioBitrate);
+          out = await compressVideo(engine, f, Math.min(targetBytes, f.bytes.length), encoderSpeed, crf, codec, webmMode, QUALITY_PRESETS[quality].audioBitrate);
           break;
         case "audio":
-          if (!isReencode) out = await compressAudio(f, targetBytes, mode);
+          if (!isReencode) out = await compressAudio(engine, f, targetBytes, mode);
           break;
       }
       if (out.bytes.length === 0) throw new Error("empty output");
     } catch (e) {
+      watch.signal?.throwIfAborted();
       // One unreadable file must not stop the rest of the batch
       console.warn(`Compression failed for "${f.name}":`, e);
       failed = true;
@@ -848,13 +817,12 @@ export async function applyFileCompression(
     // Same format and no smaller: the original is the better file
     if (failed || (getExt(out.name) === getExt(f.name) && out.bytes.length >= f.bytes.length)) {
       notes.push({ name: f.name, reason: failed ? "failed" : "not-smaller" });
-      out = await keepOriginal(f, notes);
+      out = await keepOriginal(engine, f, notes);
     } else if (targetBytes > 0 && out.bytes.length > targetBytes) {
       notes.push({ name: f.name, reason: "over-target" });
     }
     result.push(out);
   }
 
-  currentInput = null;
   return result;
 }
