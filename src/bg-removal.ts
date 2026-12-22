@@ -1,7 +1,7 @@
 // Main-thread client for the background removal worker.
 
 import { getCachePref } from "./cached-fetch.ts";
-import type { BgModel, BgRequest, BgResponse } from "./bg-removal-worker.ts";
+import type { BgModel, BgRequest, BgResponse, BgTier } from "./bg-removal-worker.ts";
 
 export type { BgModel };
 
@@ -15,6 +15,16 @@ let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let nextId = 0;
 /** Set once the GPU has failed, so later images don't wait for it to fail again. */
 let gpuBroken = false;
+/**
+ * Largest network worth trying here, lowered whenever one fails. Phones and
+ * low-memory machines start at the smallest: running out of memory there can
+ * kill the whole tab instead of raising an error.
+ */
+let maxTier: BgTier = (() => {
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const mobile = /Android|iPhone|iPad|Mobile/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && nav.maxTouchPoints > 1);
+  return mobile || (nav.deviceMemory ?? 8) < 8 ? 0 : 2;
+})();
 /** Requests run one at a time; parallel sessions would only multiply memory use. */
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -24,13 +34,16 @@ function stopWorker() {
 }
 
 class WorkerError extends Error {
-  canRetryOnCpu: boolean;
+  canRetry: boolean;
   /** The image was at fault, not the runtime: the loaded model is still good. */
   keepWorker: boolean;
-  constructor(message: string, canRetryOnCpu: boolean, keepWorker: boolean) {
+  /** Largest network still worth trying on the GPU; -1 leaves only the CPU. */
+  nextTier: number;
+  constructor(message: string, canRetry: boolean, keepWorker: boolean, nextTier: number) {
     super(message);
-    this.canRetryOnCpu = canRetryOnCpu;
+    this.canRetry = canRetry;
     this.keepWorker = keepWorker;
+    this.nextTier = nextTier;
   }
 }
 
@@ -43,9 +56,9 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
       clearTimeout(timer);
       w.onmessage = w.onerror = null;
     };
-    const fail = (message: string, canRetryOnCpu: boolean, keepWorker = false) => {
+    const fail = (message: string, canRetry: boolean, keepWorker = false, nextTier = -1) => {
       settle();
-      reject(new WorkerError(message, canRetryOnCpu, keepWorker));
+      reject(new WorkerError(message, canRetry, keepWorker, nextTier));
     };
     w.onmessage = (e: MessageEvent<BgResponse>) => {
       const msg = e.data;
@@ -57,7 +70,7 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
         case "running":
           onProgress?.(msg.device === "webgpu" ? "Removing background…" : "Removing background on CPU…");
           if (msg.device === "webgpu") {
-            timer = setTimeout(() => fail("The GPU stopped responding.", true), GPU_TIMEOUT_MS);
+            timer = setTimeout(() => fail("The GPU stopped responding.", true, false, msg.tier > 0 ? 0 : -1), GPU_TIMEOUT_MS);
           }
           break;
         case "result":
@@ -65,7 +78,13 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
           resolve(msg.png);
           break;
         case "error":
-          fail(msg.message, msg.device === "webgpu" && msg.stage === "inference", msg.stage === "decode");
+          fail(
+            msg.message,
+            // A larger model that can't be downloaded is worth replacing too.
+            msg.device === "webgpu" && (msg.stage === "inference" || (msg.stage === "download" && msg.tier > 0)),
+            msg.stage === "decode",
+            (msg.tier ?? 0) - 1,
+          );
           break;
       }
     };
@@ -92,19 +111,29 @@ export function removeBackgroundLocally(
     try { forcedCpu = localStorage.getItem("convert-ai-device") === "wasm"; } catch {}
     const cacheModels = getCachePref() === "yes";
     const request = (forceWasm: boolean): BgRequest =>
-      ({ id: ++nextId, bytes, mime, model, keepGraphics, forceWasm, cacheModels });
+      ({ id: ++nextId, bytes, mime, model, keepGraphics, forceWasm, maxTier, cacheModels });
 
     try {
-      return await runOnce(request(forcedCpu || gpuBroken), onProgress);
-    } catch (err) {
-      if (err instanceof WorkerError && err.keepWorker) throw err;
-      // A failed session leaves the runtime in an unknown state; start clean.
-      stopWorker();
-      if (!(err instanceof WorkerError) || !err.canRetryOnCpu) throw err;
-      console.warn("[Background removal] GPU failed, retrying on CPU:", err.message);
-      gpuBroken = true;
-      onProgress?.("GPU unavailable, switching to CPU…");
-      return await runOnce(request(true), onProgress);
+      for (;;) {
+        const onCpu = forcedCpu || gpuBroken;
+        try {
+          return await runOnce(request(onCpu), onProgress);
+        } catch (err) {
+          if (err instanceof WorkerError && err.keepWorker) throw err;
+          // A failed session leaves the runtime in an unknown state; start clean.
+          stopWorker();
+          if (onCpu || !(err instanceof WorkerError) || !err.canRetry) throw err;
+          if (err.nextTier >= 0) {
+            console.warn("[Background removal] Trying a smaller model:", err.message);
+            maxTier = err.nextTier as BgTier;
+            onProgress?.("Switching to a smaller model…");
+          } else {
+            console.warn("[Background removal] GPU failed, retrying on CPU:", err.message);
+            gpuBroken = true;
+            onProgress?.("GPU unavailable, switching to CPU…");
+          }
+        }
+      }
     } finally {
       // Without the persistent cache, unloading would force a full re-download.
       if (cacheModels) idleTimer = setTimeout(stopWorker, IDLE_MS);

@@ -112,7 +112,7 @@ Re-encode videos with quality control and target file size constraints. Supports
 ### Image Tools
 > **AI-powered** image manipulation
 
-On-device background removal with two models: **Fast** (RMBG-1.4, WebGPU or CPU) and **Fine detail** (BiRefNet-lite, for hair and soft edges; needs a WebGPU GPU with 16-bit shader support, otherwise Fast is used). An option keeps text and graphics on plain backgrounds. The remove.bg API is also supported, but that service is being wound down. AI image generation and editing via OpenRouter API. Plus rescaling with aspect ratio lock and metadata stripping.
+On-device background removal with two models: **Fast** (BiRefNet-lite, ~120 MB) and **Fine detail** (full BiRefNet, ~500 MB, for busy photos and fine edges). Both need a desktop WebGPU GPU with 16-bit shader support; phones, low-memory devices and machines without such a GPU use RMBG-1.4 (WebGPU or CPU) instead. An option keeps text and graphics on plain backgrounds. The remove.bg API is also supported, but that service is being wound down. AI image generation and editing via OpenRouter API. Plus rescaling with aspect ratio lock and metadata stripping.
 
 </td>
 <td width="50%" valign="top">
@@ -263,7 +263,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 | **Text-to-Speech** | Kokoro TTS (82M params) |
 | **Speech-to-Text** | Whisper via Transformers.js |
 | **Summarization** | DistilBART / BART via Transformers.js |
-| **Background Removal** | RMBG-1.4 (weights licensed for non-commercial use only) and BiRefNet-lite (MIT) via ONNX Runtime Web |
+| **Background Removal** | BiRefNet and BiRefNet-lite (MIT), with RMBG-1.4 as the fallback for phones, CPUs and weaker GPUs (weights licensed for non-commercial use only), via ONNX Runtime Web |
 | **PDF** | pdfjs-dist + Fabric.js + pdf-lib |
 | **3D Models** | Three.js |
 | **Archives** | 7z-WASM, JSZip, pako |

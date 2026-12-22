@@ -499,10 +499,10 @@
           <button id="bg-mode-toggle" class="sm-btn">Mode: Local</button>
           <div id="bg-model-row">
             <select id="bg-model-select" class="sm-select" aria-label="Background removal model">
-              <option value="fast">Fast — RMBG-1.4 (~45–90 MB)</option>
-              <option value="detail">Fine detail — BiRefNet (~125 MB, needs GPU)</option>
+              <option value="fast">Fast — BiRefNet-lite (~120 MB)</option>
+              <option value="detail">Fine detail — BiRefNet (~500 MB, needs strong GPU)</option>
             </select>
-            <p class="sm-hint">Fine detail keeps hair and soft edges cleaner on people and animals. Fast is better for objects, and is used automatically when no compatible GPU is available.</p>
+            <p class="sm-hint">Fine detail finds the subject more reliably in busy photos, but is a large download and needs about 4 GB of GPU memory. If your device can't run the chosen model, a smaller one is used automatically (RMBG-1.4, ~45–180 MB).</p>
           </div>
           <label class="sm-switch-row">
             <span class="sm-switch-label">Keep text &amp; graphics on plain backgrounds</span>
