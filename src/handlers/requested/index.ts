@@ -11,6 +11,8 @@ import { lottieReader, packageReader, packageWriter, splitPackageReader } from "
 import { iworkHandler, openRasterHandler, retroPictureHandlers, vtfWriter } from "./pictures.ts";
 import { ankiReader, ankiWriter } from "./anki.ts";
 import djvuHandler from "./djvu.ts";
+import { gimpHandler } from "./gimp.ts";
+import { dlsHandler, moggHandler } from "./soundBanks.ts";
 import embroideryHandler from "./embroidery.ts";
 import { geoHandler, osmHandler } from "./geo.ts";
 import { emlHandler, mailboxHandler } from "./mail.ts";
@@ -37,6 +39,7 @@ const requestedHandlers: FormatHandler[] = [
   ...soundHandlers, wemHandler, soundFontHandler, vtfWriter, ...retroPictureHandlers, openRasterHandler, iworkHandler,
   keyHandler, charsetHandler, contactReader, contactWriter, calendarReader, calendarWriter, collectionReader, collectionWriter,
   packageReader, splitPackageReader, packageWriter, lottieReader, regionHandler, ticHandler, flipnoteHandler,
-  torrentHandler, drawingHandler, mathHandler, terminalHandler, firmwareHandler, uuHandler, rccHandler, hpkgHandler, clipHandler, ...robloxHandlers
+  torrentHandler, drawingHandler, mathHandler, terminalHandler, firmwareHandler, uuHandler, rccHandler, hpkgHandler, clipHandler, ...robloxHandlers,
+  gimpHandler, dlsHandler, moggHandler
 ];
 export default requestedHandlers;

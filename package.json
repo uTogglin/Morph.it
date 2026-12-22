@@ -71,7 +71,6 @@
     "@toon-format/toon": "^4.4.0",
     "bson": "^7.2.0",
     "buffer": "^6.0.3",
-    "imagetracer": "^0.2.2",
     "jszip": "^3.10.1",
     "mediabunny": "^1.66.8",
     "meyda": "^5.6.3",
@@ -114,7 +113,9 @@
     "occt-import-js": "^0.0.23",
     "@mlightcad/libredwg-web": "^0.9.16",
     "flipnote.js": "^6.3.1",
-    "fzstd": "^0.1.1"
+    "fzstd": "^0.1.1",
+    "@pixagram/vtracer": "0.1.1",
+    "esm-potrace-wasm": "0.5.1"
   },
   "overrides": {
     "kokoro-js": {

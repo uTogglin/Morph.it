@@ -40,6 +40,7 @@ function normalizeMimeType (mime: string) {
     case "text/json5": return "application/json5";
     case "application/x-json5": return "application/json5";
     case "video/x-ms-wmv": return "video/x-ms-asf";
+    case "video/avi": return "video/x-msvideo";
     case "video/MP2T": return "video/mp2t";
     case "video/qoa": return "audio/x-qoa";
     case "application/x-ndjson": return "application/jsonl";

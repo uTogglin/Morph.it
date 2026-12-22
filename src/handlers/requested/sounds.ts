@@ -229,7 +229,11 @@ async function readSF2(bytes: Uint8Array): Promise<Uint8Array> {
   if (!samples || !heads) throw new Error("The SoundFont is damaged (no samples).");
   const all = new Int16Array(samples.slice(0, samples.length & ~1).buffer), r = new Reader(heads), files = [], done = new Set<number>();
   const list = Array.from({ length: Math.floor(heads.length / 46) - 1 }, () => { const name = latin1(r.take(20)).split("\0")[0].trim(), start = r.u32(), end = r.u32(); r.skip(8); const rate = r.u32(); r.skip(2); return { name, start, end, rate, link: r.u16(), type: r.u16() }; });
-  if (list.some(s => s.type & 0x10)) throw new Error("This is an SF3 file (compressed SoundFont), which can't be unpacked here.");
+  // SF3 files hold each sample as an Ogg file, at byte positions
+  if (list.some(s => s.type & 0x10)) {
+    const sounds = list.filter(s => s.type & 0x10 && s.end > s.start && s.end <= samples.length);
+    return zip(sounds.map((s, i) => ({ name: `${String(i + 1).padStart(3, "0")} ${s.name.replace(/[\\/]/g, "_") || "sample"}.ogg`, bytes: samples.slice(s.start, s.end) })), true);
+  }
   for (const [i, s] of list.entries()) {
     if (done.has(i) || s.type & 0x8000 || !(s.end > s.start && s.end <= all.length) || !s.rate) continue;
     // Left and right are separate samples that point to each other

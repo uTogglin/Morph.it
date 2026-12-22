@@ -1,0 +1,24 @@
+#svg-trace-panel {
+  background: var(--surface-color);
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin-bottom: 12px;
+}
+#svg-trace-panel.hidden { display: none; }
+.svg-trace-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+#svg-trace-panel p {
+  margin: 0 0 10px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+#svg-trace-panel .category-filter-btn:focus-visible,
+#svg-trace-panel .sm-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

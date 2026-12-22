@@ -1,6 +1,7 @@
 ﻿import type { FileFormat, FileData, FormatHandler, ConvertPathNode } from "./FormatHandler.js";
 import normalizeMimeType from "./normalizeMimeType.js";
-import { prescanFiles, getCachedDetectedMime, isWrappedFormat } from "./utils/detect-format.js";
+import { prescanFiles, getCachedDetectedMime } from "./utils/detect-format.js";
+import { pickInput } from "./utils/pick-input.js";
 import handlers from "./handlers";
 import requestedHandlers from "./handlers/requested/index.ts";
 import { sortFormatCache } from "./utils/handler-order.ts";
@@ -8,6 +9,8 @@ import { TraversionGraph, type DeadRoute } from "./TraversionGraph.js";
 import JSZip from "jszip";
 import { gzip as pakoGzip } from "pako";
 import { createTar } from "./handlers/archive.js";
+import { setSvgTraceTarget } from "./svg-trace-options.ts";
+import { initSvgTracePanel } from "./svg-trace-panel.ts";
 import { applyFileCompression, stripMetadataViaFFmpeg, QUALITY_PRESETS, type CompressQuality, type CompressionNote } from "./compress.js";
 
 import { generateSubtitles } from "./subtitle-generator.js";
@@ -251,42 +254,21 @@ function getMediaCategory(file: File): string {
   return mime.split("/")[0] || "unknown";
 }
 
-/** Finds the matching allOptions entry for a file (O(1) MIME lookup via Map).
- *  Prefers magic-byte detected MIME over browser-reported MIME for more
- *  reliable detection of files with wrong or missing extensions. */
+/** Finds the matching allOptions entry for a file. */
 function findInputOption(file: File): { format: FileFormat; handler: FormatHandler } | null {
-  const browserMime = normalizeMimeType(file.type);
-  const ext = file.name.split(".").pop()?.toLowerCase();
-  const detectedMime = getCachedDetectedMime(file);
+  return pickInput(allOptions, file, getCachedDetectedMime(file));
+}
 
-  // Determine effective MIME: prefer magic bytes, but for ZIP-based
-  // containers (DOCX, XLSX, etc.) defer to extension-based detection
-  // since they all share the PK\x03\x04 signature.
-  let effectiveMime = browserMime;
-  if (detectedMime) {
-    const normalizedDetected = normalizeMimeType(detectedMime);
-    if (isWrappedFormat(normalizedDetected, ext)) {
-      // ZIP- or gzip-based format: trust the extension / browser MIME instead
-      effectiveMime = browserMime;
-    } else if (normalizedDetected !== browserMime) {
-      console.info(
-        `[magic-bytes] Overriding MIME for "${file.name}": ` +
-        `browser="${browserMime}" → detected="${normalizedDetected}"`
-      );
-      effectiveMime = normalizedDetected;
-    }
-  }
+/** Identifies an input format, for the conversion routes kept per format */
+const inputKey = (o: { format: FileFormat }) => `${o.format.mime}|${o.format.format}`;
 
-  const matches = mimeToOptions.get(effectiveMime);
-  if (!matches || matches.length === 0) {
-    // Fall back to extension match
-    return allOptions.find(o => o.format.from && o.format.extension?.toLowerCase() === ext) || null;
-  }
-  if (matches.length > 1 && ext) {
-    const extMatch = matches.find(o => o.format.extension?.toLowerCase() === ext);
-    if (extMatch) return extMatch;
-  }
-  return matches[0];
+/** Input format of each file in a group: the selected one for files like the first, their own for the others */
+function getGroupInputOptions(files: File[], selected: { format: FileFormat; handler: FormatHandler }) {
+  const own = files.map(findInputOption);
+  return new Map(files.map((file, i) => {
+    const option = own[i];
+    return [file, option && own[0] && inputKey(option) !== inputKey(own[0]) ? option : selected];
+  }));
 }
 
 /** Handlers that support conversion from any formats. */
@@ -1157,57 +1139,22 @@ const fileSelectHandler = async (event: Event) => {
   ui.fileInput.value = "";
 };
 
-/** Auto-select the input format button for a given file.
- *  Prefers magic-byte detected MIME when available. */
+/** Auto-select the input format button for a given file. */
 function autoSelectInputFormat(file: File) {
-  const ext = file.name.split(".").pop()?.toLowerCase();
-  const detectedMime = getCachedDetectedMime(file);
+  const buttons = Array.from(ui.inputList.children)
+    .filter(button => button instanceof HTMLButtonElement && button.hasAttribute("format-index"))
+    .map(button => ({ button: button as HTMLButtonElement, ...allOptions[Number(button.getAttribute("format-index"))] }));
+  const match = pickInput(buttons, file, getCachedDetectedMime(file));
 
-  // Prefer magic-byte MIME, but not for formats wrapped in ZIP or gzip
-  let mimeType: string;
-  if (detectedMime && !isWrappedFormat(normalizeMimeType(detectedMime), ext)) {
-    mimeType = normalizeMimeType(detectedMime);
+  if (match) {
+    match.button.click();
+    ui.inputSearch.value = match.format.mime;
   } else {
-    mimeType = normalizeMimeType(file.type);
-  }
-  const fileExtension = ext;
-
-  const buttonsMatchingMime = Array.from(ui.inputList.children).filter(button => {
-    if (!(button instanceof HTMLButtonElement)) return false;
-    return button.getAttribute("mime-type") === mimeType;
-  }) as HTMLButtonElement[];
-
-  let inputFormatButton: HTMLButtonElement;
-  if (buttonsMatchingMime.length > 1) {
-    inputFormatButton = buttonsMatchingMime.find(button => {
-      const formatIndex = button.getAttribute("format-index");
-      if (!formatIndex) return;
-      const format = allOptions[parseInt(formatIndex)];
-      return format.format.extension === fileExtension;
-    }) || buttonsMatchingMime[0];
-  } else {
-    inputFormatButton = buttonsMatchingMime[0];
-  }
-
-  if (mimeType && inputFormatButton instanceof HTMLButtonElement) {
-    inputFormatButton.click();
-    ui.inputSearch.value = mimeType;
-    filterButtonList(ui.inputList, ui.inputSearch.value);
-    return;
-  }
-
-  const buttonExtension = Array.from(ui.inputList.children).find(button => {
-    if (!(button instanceof HTMLButtonElement)) return false;
-    const formatIndex = button.getAttribute("format-index");
-    if (!formatIndex) return;
-    const format = allOptions[parseInt(formatIndex)];
-    return format.format.extension.toLowerCase() === fileExtension;
-  });
-  if (buttonExtension instanceof HTMLButtonElement) {
-    buttonExtension.click();
-    ui.inputSearch.value = buttonExtension.getAttribute("mime-type") || "";
-  } else {
-    ui.inputSearch.value = fileExtension || "";
+    // Don't keep the format of an earlier file
+    const previous = ui.inputList.querySelector(".selected");
+    if (previous) previous.className = "";
+    if (!isSameCategoryBatch || allUploadedFiles.length < 2) ui.convertButton.className = "disabled";
+    ui.inputSearch.value = file.name.split(".").pop()?.toLowerCase() || "";
   }
   filterButtonList(ui.inputList, ui.inputSearch.value);
 }
@@ -1392,8 +1339,6 @@ window.hidePopup = function () {
 }
 
 const allOptions: Array<{ format: FileFormat, handler: FormatHandler }> = [];
-/** Map from normalized MIME type to matching allOptions entries (built in buildOptionList) */
-let mimeToOptions = new Map<string, Array<{ format: FileFormat, handler: FormatHandler }>>();
 
 window.supportedFormatCache = new Map();
 window.traversionGraph = new TraversionGraph();
@@ -1564,16 +1509,6 @@ async function buildOptionList () {
     }
   }
   window.traversionGraph.init(window.supportedFormatCache, handlers, false, _deadRoutes);
-
-  // Build MIME lookup map for O(1) findInputOption
-  mimeToOptions = new Map();
-  for (const opt of allOptions) {
-    if (!opt.format.from || !opt.format.mime) continue;
-    const key = opt.format.mime;
-    const arr = mimeToOptions.get(key);
-    if (arr) arr.push(opt);
-    else mimeToOptions.set(key, [opt]);
-  }
 
   // Render category filters above each format list
   const inputContainer = ui.inputList.parentElement as HTMLDivElement;
@@ -2309,6 +2244,8 @@ async function tryWebCodecs(
   onProgress?: (progress: number) => void
 ): Promise<FileData[] | null> {
   if (!await canTryWebCodecs(from, to)) return null;
+  // Browsers can't read these, but their bytes can pass for an MP3
+  if (["audio/x-ms-wma", "audio/x-dff"].includes(from.format.mime)) return null;
   const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
   const results: FileData[] = [];
   for (const file of files) {
@@ -2325,6 +2262,7 @@ async function convertFileDirectly(
   cancelToken: { cancelled: boolean }
 ): Promise<FileData[] | null> {
   let files: FileData[] = [fileData];
+  setSvgTraceTarget(route[route.length - 1].format);
   for (let i = 0; i < route.length - 1; i++) {
     if (cancelToken.cancelled || _batchCancelled) return null;
     const handler = route[i + 1].handler;
@@ -2480,6 +2418,7 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
     el.textContent = `Elapsed: ${min}:${sec.toString().padStart(2, "0")}`;
   }, 1000);
 
+  setSvgTraceTarget(path[path.length - 1].format);
   for (let i = 0; i < path.length - 1; i ++) {
     const handler = path[i + 1].handler;
     try {
@@ -3588,7 +3527,8 @@ function addToOutputTray(bytes: Uint8Array, name: string) {
     ui.outputTrayGrid.firstElementChild?.remove();
   }
 
-  const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
+  // Browsers only show an SVG preview when the type says so
+  const blob = new Blob([bytes as BlobPart], { type: /\.svg$/i.test(name) ? "image/svg+xml" : "application/octet-stream" });
   const blobUrl = URL.createObjectURL(blob);
   outputTrayUrls.push(blobUrl);
 
@@ -4781,6 +4721,8 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 
+initSvgTracePanel(ui.inputList, ui.outputList, () => selectedFiles);
+
 ui.convertButton.onclick = async function () {
 
   const inputFiles = selectedFiles;
@@ -5059,21 +5001,24 @@ ui.convertButton.onclick = async function () {
       const inputButton = document.querySelector("#from-list .selected");
       if (!inputButton) return alert("Specify input file format.");
       const inputOption = allOptions[Number(inputButton.getAttribute("format-index"))];
-      const inputFormat = inputOption.format;
+      const inputOptions = getGroupInputOptions(inputFiles, inputOption);
 
       // Pre-read files in parallel
       const inputFileData: FileData[] = [];
+      const fileOptions: typeof inputOption[] = [];
       const passThroughFiles: { name: string; bytes: Uint8Array }[] = [];
       const readResults = await Promise.all(inputFiles.map(async (inputFile) => {
         const inputBuffer = await inputFile.arrayBuffer();
         return { file: inputFile, bytes: new Uint8Array(inputBuffer) };
       }));
       for (const { file, bytes } of readResults) {
-        if (inputFormat.mime === outputFormat.mime && inputFormat.format === outputFormat.format) {
+        const option = inputOptions.get(file)!;
+        if (inputKey(option) === inputKey(outputOption)) {
           downloadFile(bytes, file.name);
           passThroughFiles.push({ name: file.name, bytes });
         } else {
           inputFileData.push({ name: file.name, bytes });
+          fileOptions.push(option);
         }
       }
 
@@ -5083,9 +5028,9 @@ ui.convertButton.onclick = async function () {
 
       if (inputFileData.length > 0) {
         // Build batch states for per-file cancel UI
-        const queueBatchStates: BatchFileState[] = inputFileData.map(fd => ({
+        const queueBatchStates: BatchFileState[] = inputFileData.map((fd, i) => ({
           file: new File([fd.bytes as BlobPart], fd.name),
-          inputOption,
+          inputOption: fileOptions[i],
           status: "queued" as const,
           result: null,
           cancelToken: { cancelled: false },
@@ -5094,30 +5039,32 @@ ui.convertButton.onclick = async function () {
         _batchCancelled = false;
         _inBatchMode = true;
 
-        // Step 1: find route with first file
-        let cachedRoute: ConvertPathNode[] | null = null;
-        const firstState = queueBatchStates[0];
-        firstState.status = "converting";
-        if (inputFileData.length > 1) showBatchProgressPopup(queueBatchStates);
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        // Step 1: find a route per input format, with its first file
+        const cachedRoutes = new Map<string, ConvertPathNode[] | null>();
+        for (const [i, state] of queueBatchStates.entries()) {
+          const key = inputKey(state.inputOption);
+          if (_batchCancelled) break;
+          if (cachedRoutes.has(key) || state.cancelToken.cancelled) continue;
+          state.status = "converting";
+          if (inputFileData.length > 1) showBatchProgressPopup(queueBatchStates);
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-        const firstFile = inputFileData[0];
-        const firstOutput = await window.tryConvertByTraversing([firstFile], inputOption, outputOption);
-        if (firstOutput) {
-          cachedRoute = firstOutput.path;
-          queueSuccessFiles.push(...firstOutput.files);
-          firstState.status = "done";
-        } else {
-          cachedRoute = _finalFailure?.path ?? null;
-          firstState.status = _conversionCancelled ? "skipped" : "failed";
-          (_conversionCancelled ? queueSkipped : queueFailures).push(firstFile.name);
+          const output = await window.tryConvertByTraversing([inputFileData[i]], state.inputOption, outputOption);
+          cachedRoutes.set(key, output ? output.path : _finalFailure?.path ?? null);
+          if (output) {
+            queueSuccessFiles.push(...output.files);
+            state.status = "done";
+          } else {
+            state.status = _conversionCancelled ? "skipped" : "failed";
+            (_conversionCancelled ? queueSkipped : queueFailures).push(inputFileData[i].name);
+          }
         }
 
         // Step 2: convert remaining files in parallel
-        if (cachedRoute && !_batchCancelled && inputFileData.length > 1) {
+        if (!_batchCancelled && inputFileData.length > 1) {
           const concurrency = Math.min(navigator.hardwareConcurrency || 4, 6);
-          const remaining = queueBatchStates.filter(s => s.status === "queued");
-          const remainingData = inputFileData.filter((_, idx) => queueBatchStates[idx].status === "queued");
+          const remaining = queueBatchStates.filter(s => s.status === "queued" && cachedRoutes.get(inputKey(s.inputOption)));
+          const remainingData = inputFileData.filter((_, idx) => remaining.includes(queueBatchStates[idx]));
 
           showBatchProgressPopup(queueBatchStates);
 
@@ -5134,7 +5081,7 @@ ui.convertButton.onclick = async function () {
 
             const fd = remainingData[taskIdx];
             try {
-              const result = await convertFileDirectly(fd, cachedRoute!, state.cancelToken);
+              const result = await convertFileDirectly(fd, cachedRoutes.get(inputKey(state.inputOption))!, state.cancelToken);
               if (result) {
                 queueSuccessFiles.push(...result);
                 state.status = "done";
@@ -5234,7 +5181,7 @@ ui.convertButton.onclick = async function () {
       const inputButton = document.querySelector("#from-list .selected");
       if (!inputButton) return alert("Specify input file format.");
       const inputOption = allOptions[Number(inputButton.getAttribute("format-index"))];
-      const inputFormat = inputOption.format;
+      const inputOptions = getGroupInputOptions(inputFiles, inputOption);
 
       // Pre-read all files in parallel
       const readResults = await Promise.all(inputFiles.map(async (inputFile) => {
@@ -5243,11 +5190,14 @@ ui.convertButton.onclick = async function () {
       }));
 
       const inputFileData: FileData[] = [];
+      const fileOptions: typeof inputOption[] = [];
       for (const { file, bytes } of readResults) {
-        if (inputFormat.mime === outputFormat.mime && inputFormat.format === outputFormat.format) {
+        const option = inputOptions.get(file)!;
+        if (inputKey(option) === inputKey(outputOption)) {
           downloadFile(bytes, file.name);
         } else {
           inputFileData.push({ name: file.name, bytes });
+          fileOptions.push(option);
         }
       }
 
@@ -5259,9 +5209,9 @@ ui.convertButton.onclick = async function () {
       const isMultiFile = inputFileData.length > 1;
 
       // Build batch states for multi-file per-file cancel UI
-      const singleBatchStates: BatchFileState[] = inputFileData.map(fd => ({
+      const singleBatchStates: BatchFileState[] = inputFileData.map((fd, i) => ({
         file: new File([fd.bytes as BlobPart], fd.name),
-        inputOption,
+        inputOption: fileOptions[i],
         status: "queued" as const,
         result: null,
         cancelToken: { cancelled: false },
@@ -5295,30 +5245,32 @@ ui.convertButton.onclick = async function () {
       } else {
         // Multi-file — parallel conversion with route caching
 
-        // Step 1: find route with first file
-        let cachedRoute: ConvertPathNode[] | null = null;
-        const firstState = singleBatchStates[0];
-        firstState.status = "converting";
-        showBatchProgressPopup(singleBatchStates);
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        // Step 1: find a route per input format, with its first file
+        const cachedRoutes = new Map<string, ConvertPathNode[] | null>();
+        for (const [i, state] of singleBatchStates.entries()) {
+          const key = inputKey(state.inputOption);
+          if (_batchCancelled) break;
+          if (cachedRoutes.has(key) || state.cancelToken.cancelled) continue;
+          state.status = "converting";
+          if (inputFileData.length > 1) showBatchProgressPopup(singleBatchStates);
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-        const firstFile = inputFileData[0];
-        const output = await window.tryConvertByTraversing([firstFile], inputOption, outputOption);
-        if (output) {
-          cachedRoute = output.path;
-          singleResults.push(...output.files);
-          firstState.status = "done";
-        } else {
-          cachedRoute = _finalFailure?.path ?? null;
-          firstState.status = _conversionCancelled ? "skipped" : "failed";
-          (_conversionCancelled ? singleSkipped : singleFailures).push(firstFile.name);
+          const output = await window.tryConvertByTraversing([inputFileData[i]], state.inputOption, outputOption);
+          cachedRoutes.set(key, output ? output.path : _finalFailure?.path ?? null);
+          if (output) {
+            singleResults.push(...output.files);
+            state.status = "done";
+          } else {
+            state.status = _conversionCancelled ? "skipped" : "failed";
+            (_conversionCancelled ? singleSkipped : singleFailures).push(inputFileData[i].name);
+          }
         }
 
         // Step 2: convert remaining files in parallel
-        if (cachedRoute && !_batchCancelled) {
+        if (!_batchCancelled && inputFileData.length > 1) {
           const concurrency = Math.min(navigator.hardwareConcurrency || 4, 6);
-          const remaining = singleBatchStates.filter(s => s.status === "queued");
-          const remainingData = inputFileData.filter((_, idx) => singleBatchStates[idx].status === "queued");
+          const remaining = singleBatchStates.filter(s => s.status === "queued" && cachedRoutes.get(inputKey(s.inputOption)));
+          const remainingData = inputFileData.filter((_, idx) => remaining.includes(singleBatchStates[idx]));
 
           showBatchProgressPopup(singleBatchStates);
 
@@ -5335,7 +5287,7 @@ ui.convertButton.onclick = async function () {
 
             const fd = remainingData[taskIdx];
             try {
-              const result = await convertFileDirectly(fd, cachedRoute!, state.cancelToken);
+              const result = await convertFileDirectly(fd, cachedRoutes.get(inputKey(state.inputOption))!, state.cancelToken);
               if (result) {
                 singleResults.push(...result);
                 state.status = "done";

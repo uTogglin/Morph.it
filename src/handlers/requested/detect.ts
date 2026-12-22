@@ -1,3 +1,5 @@
+import { detectMore } from "./detectMore.ts";
+
 /** Detection for the formats in this folder: signatures, and extensions that say more than the signature or the browser does. */
 
 const SIGNATURES: [string, string][] = [
@@ -35,5 +37,5 @@ export function detectRequestedMime(bytes: Uint8Array, fileName: string, known: 
     mime = SIGNATURES.find(([magic]) => start.startsWith(magic))?.[1] ?? null;
     if (start.startsWith("FORM") && start.startsWith("8SVX", 8)) mime = "audio/x-8svx";
   }
-  return (mime && CONTAINERS[mime] && Object.hasOwn(CONTAINERS[mime], extension) ? CONTAINERS[mime][extension] : mime) ?? (Object.hasOwn(EXTENSIONS, extension) ? EXTENSIONS[extension] : null);
+  return (mime && CONTAINERS[mime] && Object.hasOwn(CONTAINERS[mime], extension) ? CONTAINERS[mime][extension] : mime) ?? (Object.hasOwn(EXTENSIONS, extension) ? EXTENSIONS[extension] : null) ?? detectMore(bytes, extension);
 }

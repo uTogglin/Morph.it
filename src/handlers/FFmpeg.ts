@@ -8,6 +8,7 @@ import type { LogEvent } from "@ffmpeg/ffmpeg";
 import mime from "mime";
 import normalizeMimeType from "../normalizeMimeType.ts";
 import CommonFormats from "src/CommonFormats.ts";
+import { extraFFmpegArgs, extraFFmpegFormats } from "./ffmpegFormats.ts";
 import { cdnUrlPreload, cdnUrlSync } from "../cdn.ts";
 
 class FFmpegHandler implements FormatHandler {
@@ -302,6 +303,7 @@ class FFmpegHandler implements FormatHandler {
     if (this.supportedFormats.some(f => f.internal === "webp_anim" && f.from)) {
       this.supportedFormats.push(CommonFormats.WEBP.builder("webp_anim").allowFrom());
     }
+    this.supportedFormats.push(...extraFFmpegFormats());
 
     this.#ffmpeg.terminate();
 
@@ -406,6 +408,7 @@ class FFmpegHandler implements FormatHandler {
       // Leave out cover art: Ogg, for one, would turn it into a video track
       command.push("-vn");
     }
+    command.push(...extraFFmpegArgs(inputFormat, outputFormat));
     if (args) command.push(...args);
     if (
       ["image/png", "image/webp", "image/gif"].includes(inputFormat.mime)

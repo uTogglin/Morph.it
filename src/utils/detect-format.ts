@@ -1,4 +1,5 @@
 import { detectRequestedMime } from "../handlers/requested/detect.ts";
+import { detectCameraRaw } from "./camera-raw.ts";
 
 /**
  * Detect file format from magic bytes (file signature).
@@ -278,7 +279,12 @@ export async function detectMimeForFile(
   const slice = file.slice(0, 64);
   const buf = await slice.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  const mime = detectRequestedMime(bytes, file.name, detectMimeFromBytes(bytes));
+  const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+  const known = detectMimeFromBytes(bytes);
+  let mime = detectCameraRaw(bytes, extension, known) ?? detectRequestedMime(bytes, file.name, known);
+  // Audio in an MP4 whose brand is that of a video, and video in an Ogg
+  if (mime === "video/mp4" && ["m4a", "m4b", "m4r"].includes(extension)) mime = "audio/mp4";
+  if (mime === "audio/ogg" && extension === "ogv") mime = "video/ogg";
 
   fileDetectedMimes.set(file, mime);
   return mime;

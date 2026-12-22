@@ -68,6 +68,8 @@ TARGETS.mkv = TARGETS.matroska;
 
 /** Whether it's worth loading this module's codecs for a conversion between these formats. */
 export function canTryWebCodecs(from: FileFormat, to: FileFormat): boolean {
+  // Neither these codecs nor FFmpeg can open it before its own handler unpacks it
+  if (from.mime === "audio/x-mogg") return false;
   const target = TARGETS[to.format];
   if (!target || !/^(video|audio)\//.test(to.mime)) return false;
   return /^video\//.test(from.mime) || (!target.video && /^audio\//.test(from.mime));

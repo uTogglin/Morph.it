@@ -1,6 +1,7 @@
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { cdnFetch, cdnScript } from "../cdn.ts";
 import { extractEvents, tableToString, stringToTable, buildMidi, parseRtttl, parseGrubTune, tableToRtttl, tableToGrubTune, pngToMidi, midiToPng } from "./midi/midifilelib.js";
+import { convertMidiContainer, unwrapMidi } from "./midi/container.ts";
 import CommonFormats from "src/CommonFormats.ts";
 import { buildWav } from "../utils/build-wav.ts";
 import { getBaseName } from "../utils/file-utils.ts";
@@ -96,7 +97,9 @@ export class midiCodecHandler implements FormatHandler {
       CommonFormats.TEXT.builder("txt").allowFrom().allowTo().markLossless(),
       // PNG spectrogram -> MIDI (routing picks up the audio->png->mid path
       // automatically)
-      CommonFormats.PNG.builder("png").allowFrom().allowTo()
+      CommonFormats.PNG.builder("png").allowFrom().allowTo(),
+      { name: "MIDI Karaoke",  format: "kar",    extension: "kar",    mime: "audio/midi",   from: true,  to: true,  internal: "kar",   category: "audio", lossless: true },
+      { name: "RIFF MIDI",     format: "rmi",    extension: "rmi",    mime: "audio/midi",   from: true,  to: true,  internal: "rmi",   category: "audio", lossless: true }
     );
     this.ready = true;
   }
@@ -111,6 +114,12 @@ export class midiCodecHandler implements FormatHandler {
 
     for (const inputFile of inputFiles) {
       const baseName = getBaseName(inputFile.name);
+
+      const midi = convertMidiContainer(inputFile.bytes, inputFormat.internal, outputFormat.internal);
+      if (midi) {
+        outputFiles.push({ bytes: midi, name: baseName + "." + outputFormat.extension });
+        continue;
+      }
 
       // Step 1: input -> event table
 
@@ -138,8 +147,8 @@ export class midiCodecHandler implements FormatHandler {
         const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
         table = pngToMidi(data, width, height);
 
-      } else if (inputFormat.internal === "mid" || inputFormat.internal === "midi") {
-        table = extractEvents(inputFile.bytes);
+      } else if (["mid", "midi", "kar", "rmi"].includes(inputFormat.internal)) {
+        table = extractEvents(unwrapMidi(inputFile.bytes));
 
       } else {
         // Text input: MIDI-text, RTTTL, or GRUB tune
@@ -211,7 +220,9 @@ export class midiSynthHandler implements FormatHandler {
 
     this.supportedFormats.push(
       { name: "MIDI",           format: "mid", extension: "mid", mime: "audio/midi", from: true,  to: false, internal: "mid", category: "audio", lossless: true },
-      CommonFormats.WAV.builder("wav").allowTo().markLossless()
+      CommonFormats.WAV.builder("wav").allowTo().markLossless(),
+      { name: "MIDI Karaoke",   format: "kar", extension: "kar", mime: "audio/midi", from: true,  to: false, internal: "kar", category: "audio", lossless: true },
+      { name: "RIFF MIDI",      format: "rmi", extension: "rmi", mime: "audio/midi", from: true,  to: false, internal: "rmi", category: "audio", lossless: true }
     );
 
     this.ready = true;
@@ -233,7 +244,7 @@ export class midiSynthHandler implements FormatHandler {
       await synth.loadSFont(this.#sfontBin);
 
       // slice() guarantees a clean ArrayBuffer with no byteOffset
-      const midiBin: ArrayBuffer = inputFile.bytes.slice().buffer;
+      const midiBin: ArrayBuffer = unwrapMidi(inputFile.bytes).slice().buffer;
       await synth.addSMFDataToPlayer(midiBin);
       await synth.playPlayer();
 

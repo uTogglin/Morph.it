@@ -17,7 +17,9 @@ import normalizeMimeType from "../normalizeMimeType.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 import { cdnFetch } from "../cdn.ts";
+import { extraMagickFormats, isSinglePicture, joinColorPlanes, prepareExtraImage } from "./magickFormats.ts";
 import CommonFormats, { Category } from "src/CommonFormats.ts";
+import { cameraRawFormats } from "../utils/camera-raw.ts";
 
 // Formats that lose transparency, which would otherwise turn black
 const OPAQUE_FORMATS = new Set([
@@ -86,23 +88,11 @@ class ImageMagickHandler implements FormatHandler {
     // ====== Camera RAW formats (input-only) ======
     // ImageMagick WASM may not report these in supportedFormats or they may
     // lack a MIME type, so we add them explicitly as input-only entries.
-    const rawFormats: FileFormat[] = [
-      CommonFormats.DNG.builder("DNG").allowFrom().markLossless(),
-      CommonFormats.CR2.builder("CR2").allowFrom().markLossless(),
-      CommonFormats.NEF.builder("NEF").allowFrom().markLossless(),
-      CommonFormats.ARW.builder("ARW").allowFrom().markLossless(),
-      CommonFormats.RAF.builder("RAF").allowFrom().markLossless(),
-      CommonFormats.ORF.builder("ORF").allowFrom().markLossless(),
-      CommonFormats.RW2.builder("RW2").allowFrom().markLossless(),
-      CommonFormats.CR3.builder("CR3").allowFrom().markLossless()
-    ];
-    for (const raw of rawFormats) {
-      const already = this.supportedFormats.some(
-        f => f.format === raw.format || f.extension === raw.extension
-      );
-      if (!already) {
-        this.supportedFormats.push(raw);
-      }
+    // One listed under a type that isn't its own (DCR as Director) is replaced.
+    for (const raw of cameraRawFormats) {
+      const index = this.supportedFormats.findIndex(f => f.internal === raw.internal);
+      if (index === -1) this.supportedFormats.push(raw);
+      else this.supportedFormats[index] = raw;
     }
 
     // ====== Manual fine-tuning ======
@@ -116,6 +106,9 @@ class ImageMagickHandler implements FormatHandler {
       return priorityIndexB - priorityIndexA;
     });
 
+    // Last, so the formats above keep their priority
+    this.supportedFormats.push(...extraMagickFormats());
+
     this.ready = true;
   }
 
@@ -128,7 +121,7 @@ class ImageMagickHandler implements FormatHandler {
     // Formats that hold several images get all files in one (PDF pages, GIF frames).
     // The others, and icons, get one output per file.
     const outputInfo = Magick.supportedFormats.find(f => f.format === outputFormat.internal);
-    if (inputFiles.length > 1 && (outputFormat.internal === "ICO" || !outputInfo?.supportsMultipleFrames)) {
+    if (inputFiles.length > 1 && (outputFormat.internal === "ICO" || isSinglePicture(outputFormat.internal) || !outputInfo?.supportsMultipleFrames)) {
       const results: FileData[] = [];
       for (const file of inputFiles) {
         results.push(...await this.doConvert([file], inputFormat, outputFormat));
@@ -165,9 +158,17 @@ class ImageMagickHandler implements FormatHandler {
               && ANIMATED_FORMATS.has(inputFormat.internal)
               && !ANIMATED_FORMATS.has(outputFormat.internal)
             ) fileCollection.coalesce();
+            joinColorPlanes(fileCollection, inputFormat.internal);
             while (fileCollection.length > 0) {
               const image = fileCollection.shift();
               if (!image) break;
+              if (outputCollection.length && isSinglePicture(outputFormat.internal)) {
+                image.dispose();
+                continue;
+              }
+              prepareExtraImage(image, inputFormat.internal, outputFormat.internal);
+              // The pixels are as the sensor saw them, and most outputs lose the orientation tag
+              if (cameraRawFormats.some(f => f.internal === inputFormat.internal)) image.autoOrient();
               if(outputFormat.format == "ico" && (image.width > 256 || image.height > 256)) {
                 const geometry = new MagickGeometry(256, 256);
                 image.resize(geometry);

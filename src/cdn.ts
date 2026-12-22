@@ -56,9 +56,10 @@ const CDN_MAP: Record<AssetKey, string[]> = {
     "/wasm/js-synthesizer.js",
   ],
   pandocWasm: [
+    // Our own copy first: it is sent compressed (16 MB), GitHub sends all 58 MB.
     // jsDelivr has a 50 MB file limit for GitHub repos; skip it
-    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/pandoc/pandoc.wasm",
     "/wasm/pandoc.wasm",
+    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/pandoc/pandoc.wasm",
   ],
   libopenmptWasm: [
     "https://cdn.jsdelivr.net/gh/uTogglin/Morph.it@master/src/handlers/libopenmpt/libopenmpt.wasm",

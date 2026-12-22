@@ -180,9 +180,9 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 
 | Category | Examples |
 |:---|:---|
-| **Image** | PNG, JPEG, WebP, GIF, SVG, TIFF, BMP, ICO, HEIF, AVIF, JP2, JXL, QOI, VTF, Aseprite, DjVu, OpenRaster, EMF, WMF, and 50+ more |
+| **Image** | PNG, JPEG, WebP, GIF, SVG, TIFF, BMP, ICO, HEIF, AVIF, JP2, JXL, QOI, VTF, Aseprite, DjVu, OpenRaster, GIMP XCF, Radiance HDR, EMF, WMF, camera RAW (CR2, CR3, NEF, ARW, RAF, PEF, 3FR and more), and 70+ more |
 | **Video** | MP4, AVI, MKV, WebM, MOV, FLV, and 100+ FFmpeg formats |
-| **Audio** | MP3, WAV, OGG, FLAC, AAC, MIDI, MOD, XM, S3M, IT, QOA, Wwise WEM, SoundFont, 8SVX, XMA, and more |
+| **Audio** | MP3, WAV, OGG, FLAC, AAC, MIDI, MOD, XM, S3M, IT, QOA, Wwise WEM, SoundFont, DLS, 8SVX, XMA, WMA, DSD (DFF, DSF), MOGG, karaoke MIDI, and more |
 | **Document** | PDF, DOCX, XLSX, PPTX, HTML, Markdown, EPUB, RTF, LaTeX, ODT, and 50+ via Pandoc |
 | **Subtitle** | SRT, WebVTT, ASS, SSA, SUB, SBV, SMI, LRC |
 | **E-mail and contacts** | EML, MSG, MBOX, MHTML, vCard, iCalendar |
