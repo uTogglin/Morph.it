@@ -15,6 +15,7 @@ import { generateSubtitles } from "./subtitle-generator.js";
 import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, applyHfCachePolicy, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
+import { createImageEditor } from "./photocraft-editor.ts";
 
 // ── In-app console log capture ─────────────────────────────────────────────
 interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
@@ -543,6 +544,7 @@ function ensureToolInit(tool: string): Promise<void> {
 }
 
 function showHomePage() {
+  if (activeTool === "image" && !imageEditor.mayLeave()) return;
   // Clean up tool state when navigating away
   if (activeTool === "compress") compressResetState();
   if (activeTool === "image") imgResetState();
@@ -568,6 +570,7 @@ function showHomePage() {
 }
 
 function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor") {
+  if (activeTool === "image" && tool !== "image" && !imageEditor.mayLeave()) return;
   // Clean up tool state when switching away
   if (activeTool === "compress" && tool !== "compress") compressResetState();
   if (activeTool === "image" && tool !== "image") imgResetState();
@@ -4107,6 +4110,7 @@ function imgResetState() {
   imgProcessedUrls.clear();
   imgShowAfter = false;
   miniPaintReady = false;
+  imageEditor.close();
   // Show drop zone, hide editor
   ui.imgDropZone?.classList.remove("hidden");
   ui.imgFrame?.classList.add("hidden");
@@ -4114,16 +4118,43 @@ function imgResetState() {
   if (ui.imgFrame) ui.imgFrame.removeAttribute("src");
 }
 
-/** Load files into the image tools — opens miniPaint editor */
+/** Load files into the image tools — opens the full editor, or miniPaint where that can't run */
 function imgLoadFiles(files: File[]) {
   const imageFiles = files.filter(f =>
-    f.type.startsWith("image/") || IMAGE_TOOL_EXTS.has(f.name.split(".").pop()?.toLowerCase() ?? "")
+    f.type.startsWith("image/") || IMAGE_TOOL_EXTS.has(f.name.split(".").pop()?.toLowerCase() ?? "") || imageEditor.accepts(f.name)
   );
   if (imageFiles.length === 0) return;
 
   imgToolFiles = imageFiles;
   selectedFiles = imgToolFiles;
   allUploadedFiles = imgToolFiles;
+  ui.imgDropZone?.classList.add("hidden");
+  imageEditor.open(imageFiles);
+}
+
+/** Full image editor (src/photocraft-editor.ts); it opens miniPaint itself when it can't run */
+const imageEditor = createImageEditor({
+  container: ui.imgEditorContainer,
+  tools: {
+    removeBackground: (png, model, onProgress) => bgMode === "api"
+      ? removeBgViaApi(png, "png")
+      : removeBackgroundLocally(png, "image/png", { model, keepGraphics: bgCorrection, onProgress }),
+    inpaint: (png, mask) => {
+      if (inpaintFeather) applyGaussianBlur(mask, mask.width, mask.height, 3);
+      return runInpainting(png, "png", mask);
+    },
+    generate: generateImageViaOpenRouter,
+  },
+  openClassic: openInMiniPaint,
+  closeClassic: () => {
+    miniPaintReady = false;
+    ui.imgFrame?.classList.add("hidden");
+    ui.imgFrame?.removeAttribute("src");
+  },
+  classicImage: getImageFromMiniPaint,
+});
+
+function openInMiniPaint(imageFiles: File[]) {
 
   // Lazy-load miniPaint iframe
   if (ui.imgFrame && !ui.imgFrame.src?.includes("minipaint")) {
@@ -4365,8 +4396,10 @@ ui.qiOpenEditor?.addEventListener("click", async () => {
   const ext = qiFileName.split(".").pop()?.toLowerCase() || "png";
   const mimeMap: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml", tiff: "image/tiff", tif: "image/tiff", ico: "image/x-icon" };
   const mime = mimeMap[ext] || "image/png";
+  // Switching tools clears the picture here, so take it first
+  const file = new File([qiImageBytes as BlobPart], qiFileName, { type: mime });
   showToolView("image");
-  imgLoadFiles([new File([qiImageBytes as BlobPart], qiFileName, { type: mime })]);
+  imgLoadFiles([file]);
 });
 
 // AI Edit
