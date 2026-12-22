@@ -1,0 +1,233 @@
+diff --git a/crates/font-manager/src/picker.rs b/crates/font-manager/src/picker.rs
+index ec836be..6e86c0e 100644
+--- a/crates/font-manager/src/picker.rs
++++ b/crates/font-manager/src/picker.rs
+@@ -41,6 +41,16 @@ use crate::missing::MissingFontsWords;
+ use crate::panel::browse::SCAN_POLL_SECONDS;
+ pub use rank::FamilyInfos;
+ use rank::{Info, shown_name};
++
++/// Set while a picker's list is on screen.
++static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether a font picker's list was on screen since the last call: a host that lists fonts it
++/// fetches from the network asks for them only then.
++pub fn take_opened() -> bool {
++    OPENED.swap(false, std::sync::atomic::Ordering::Relaxed)
++}
++
+ #[doc(hidden)]
+ #[cfg(feature = "screen-testing")]
+ pub use rank::{rankings, replaced_reads_hold, table_reads};
+@@ -100,7 +110,7 @@ craft_ui::words! {
+         format_open_type: "fontPicker.formatOpenType" = "OpenType";
+         format_true_type: "fontPicker.formatTrueType" = "TrueType";
+         format_variable: "fontPicker.formatVariable" = "Variable";
+-        served: "fontPicker.served" = "Not installed";
++        served: "fontPicker.served" = "Web font";
+         all_scripts: "fontPicker.allScripts" = "All Scripts";
+         script_filter: "fontPicker.scriptFilter" = "Script";
+         script_latin: "fontPicker.scriptLatin" = "Latin";
+diff --git a/crates/font-manager/src/picker/rows.rs b/crates/font-manager/src/picker/rows.rs
+index 7c2b0c0..5c02a2f 100644
+--- a/crates/font-manager/src/picker/rows.rs
++++ b/crates/font-manager/src/picker/rows.rs
+@@ -812,6 +812,9 @@ pub(super) fn popup<'a>(picker: &mut FontPicker<'a>, ui: &mut OverlayUi<'_>, cx:
+     let (folder, collator) = (cx.env.folder(), cx.env.collator());
+     let listing = Listing { query: &query, settings: settings.as_ref(), filters: &narrowing, language: &language_code, served: picker.served, sets };
+     let open = popup.is_open(cx);
++    if open {
++        super::OPENED.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
+     // A closed popup lists with the reads already held, so a bound property filter starts no reads for a list nobody
+     // sees, and a fading popup keeps its rows.
+     let language = Language { folder: &folder, collator: &collator };
+diff --git a/crates/imaging/src/ui/channels/rows.rs b/crates/imaging/src/ui/channels/rows.rs
+index 7d49621..5b8ea90 100644
+--- a/crates/imaging/src/ui/channels/rows.rs
++++ b/crates/imaging/src/ui/channels/rows.rs
+@@ -60,7 +60,11 @@ pub(super) fn channel_row<'r, K: Clone + Eq + Hash + Debug + Send + Sync + 'stat
+     let row = &cx.rows[at];
+     let words = cx.words;
+     let tooltip = if matches!(row.kind, ChannelKind::LayerMask(_)) { &words.mask_overlay } else { &words.toggle_visibility };
+-    let eye = ToggleCell::eye(EYE, row.visible).name(named(&words.visibility.clone(), &row.name)).tooltip(tooltip.clone());
++    let mut name = named(&words.visibility.clone(), &row.name);
++    if !row.visible {
++        name = Label::from(format!("{}, {}", name.as_str(), words.hidden.as_str()));
++    }
++    let eye = ToggleCell::eye(EYE, row.visible).always_visible().name(name).tooltip(tooltip.clone());
+     let mut list_row = ListRow::new(row.name.clone()).layer(true).toggle(eye).italic(row.kind.italic());
+     if !row.visible {
+         list_row = list_row.description(words.hidden.as_str().to_owned());
+diff --git a/crates/layers/src/ui/panel/row.rs b/crates/layers/src/ui/panel/row.rs
+index da79381..7d817c4 100644
+--- a/crates/layers/src/ui/panel/row.rs
++++ b/crates/layers/src/ui/panel/row.rs
+@@ -99,6 +99,12 @@ pub(super) fn named(pattern: &Label, row: &str) -> Label {
+     Label::from(craft_i18n::fmt(pattern.as_str(), &[("row", row)]))
+ }
+ 
++/// The eye cell's name: "Visibility Layer 1", and "Visibility Layer 1, hidden" while the row is off.
++fn eye_name(words: &LayersPanelWords, row: &str, visible: bool) -> Label {
++    let name = craft_i18n::fmt(words.visibility.as_str(), &[("row", row)]);
++    if visible { Label::from(name) } else { Label::from(format!("{name}, {}", words.hidden.as_str())) }
++}
++
+ pub(super) fn build_row<'r, T: LayerTree>(cx: &'r PanelContext<'r, T>, key: &LayerRowKey<T::Id>) -> ListRow<'r> {
+     match key {
+         LayerRowKey::Layer(id) => layer_row(cx, id),
+@@ -316,9 +322,8 @@ fn with_toggles<'r, T: LayerTree>(cx: &PanelContext<'_, T>, info: &LayerInfo, ro
+         LayerView::Template => "layer_template",
+     };
+     let face = ToggleFace::icons(IconId::new(on), IconId::new("eye_off"));
+-    // A hidden layer's eye cell shows an empty square box with no icon, also under the pointer (the reference
+-    // application, photocraft#16321, #20350).
+-    let mut eye = ToggleCell::new(EYE, face, ToggleState::of(info.visible), named(&words.visibility, &info.name)).off_box();
++    // A hidden layer's eye cell shows the crossed-out eye, dimmed, in every row.
++    let mut eye = ToggleCell::new(EYE, face, ToggleState::of(info.visible), eye_name(words, &info.name, info.visible)).always_visible();
+     if !bar && let Some(color) = info.label {
+         eye = eye.fill(DataColor::new(paint_color(color.fill())));
+     }
+@@ -530,7 +535,7 @@ fn sub_row<'r, T: LayerTree>(cx: &'r PanelContext<'r, T>, id: &T::Id, group: Sub
+         row = row.ink(RowInk::Dimmed);
+     }
+     if sub.eye_shown {
+-        row = row.toggle(ToggleCell::eye(EYE, sub.on).empty_off().name(named(&words.visibility, &sub.label)));
++        row = row.toggle(ToggleCell::eye(EYE, sub.on).always_visible().name(eye_name(words, &sub.label, sub.on)));
+     }
+     let size = cx.options.thumbnail_size;
+     let header_mask = group == SubRowGroup::SmartFilters && index.is_none() && sub.mask && size != ThumbSize::None;
+diff --git a/crates/layers/tests/it/panel_eye.rs b/crates/layers/tests/it/panel_eye.rs
+index e34f46f..92ba45e 100644
+--- a/crates/layers/tests/it/panel_eye.rs
++++ b/crates/layers/tests/it/panel_eye.rs
+@@ -1,5 +1,4 @@
+-//! `LayersPanel` eye boxes: a hidden layer's box shows an empty square and no icon, also under the pointer
+-//! (photocraft#16321, #20350); an effect row's off box stays empty.
++//! `LayersPanel` eye boxes: a hidden layer's and an off effect's box show the crossed-out eye, in every row.
+ 
+ use craft_layers::ui::mock::{FakeLayers, effects};
+ use craft_layers::ui::panel::LayersPanel;
+@@ -55,13 +54,12 @@ fn eye(fixture: &Fixture, row: &str) -> Rect {
+     fixture.by_label(&format!("Visibility {row}")).unwrap_or_else(|| panic!("no eye box for {row}")).rect
+ }
+ 
+-/// A visible layer's box draws its eye and no square; a hidden layer's box draws the empty square and no icon, at
+-/// rest and under the pointer (no crossed-out eye).
++/// Both boxes draw an icon and no square, at rest and under the pointer.
+ #[trial]
+-fn a_hidden_layers_eye_box_shows_an_empty_square_also_under_the_pointer() {
++fn a_hidden_layers_eye_box_shows_the_crossed_out_eye() {
+     let mut fixture = rig();
+     let shown = eye(&fixture, "Shown");
+-    let hidden = eye(&fixture, "Hidden");
++    let hidden = eye(&fixture, "Hidden, hidden");
+ 
+     fixture.frame(vec![pointer::moved(shown.center())]).idle(2);
+     let (icons, boxes) = drawn_in(&mut fixture, shown);
+@@ -69,19 +67,19 @@ fn a_hidden_layers_eye_box_shows_an_empty_square_also_under_the_pointer() {
+     assert_eq!(boxes, 0, "a visible layer's eye box looks as before: no square");
+ 
+     let (icons, boxes) = drawn_in(&mut fixture, hidden);
+-    assert_eq!(icons, 0, "the hidden layer's box holds no icon");
+-    assert!(boxes > 0, "the hidden layer's box shows its square");
++    assert!(icons > 0, "the hidden layer's crossed-out eye is drawn");
++    assert_eq!(boxes, 0, "no square");
+ 
+     fixture.frame(vec![pointer::moved(hidden.center())]).idle(2);
+     let (icons, boxes) = drawn_in(&mut fixture, hidden);
+-    assert_eq!(icons, 0, "the hidden layer's box stays empty under the pointer");
+-    assert!(boxes > 0, "the square stays under the pointer");
++    assert!(icons > 0, "the crossed-out eye stays under the pointer");
++    assert_eq!(boxes, 0, "no square under the pointer");
+ }
+ 
+-/// An effect row's off box keeps today's look: nothing drawn at rest (not measured, photocraft#20350).
++/// An off effect row shows the crossed-out eye at rest too.
+ #[trial]
+-fn an_effect_rows_off_box_stays_empty() {
++fn an_off_effect_row_shows_the_crossed_out_eye() {
+     let mut fixture = rig();
+-    let stroke = eye(&fixture, "Stroke");
+-    assert_eq!(drawn_in(&mut fixture, stroke), (0, 0), "no icon and no square on an effect row");
++    let stroke = eye(&fixture, "Stroke, hidden");
++    assert!(drawn_in(&mut fixture, stroke).0 > 0, "the crossed-out eye is drawn on an effect row");
+ }
+diff --git a/crates/theme/themes/artcraft.json b/crates/theme/themes/artcraft.json
+index e25e702..92536fa 100644
+--- a/crates/theme/themes/artcraft.json
++++ b/crates/theme/themes/artcraft.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.artcraft",
+-  "name": "ArtCraft",
++  "name": "Default",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
+diff --git a/crates/theme/themes/vectorcraft-modern-medium.json b/crates/theme/themes/vectorcraft-modern-medium.json
+index fac83ba..bc482b7 100644
+--- a/crates/theme/themes/vectorcraft-modern-medium.json
++++ b/crates/theme/themes/vectorcraft-modern-medium.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.vectorcraft-modern-medium",
+-  "name": "VectorCraft Modern Medium",
++  "name": "Modern Medium",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
+diff --git a/crates/theme/themes/vectorcraft-modern.json b/crates/theme/themes/vectorcraft-modern.json
+index a118d9c..63be62b 100644
+--- a/crates/theme/themes/vectorcraft-modern.json
++++ b/crates/theme/themes/vectorcraft-modern.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.vectorcraft-modern",
+-  "name": "VectorCraft Modern",
++  "name": "Modern",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
+diff --git a/crates/ui-patterns/src/patterns/form_dialogs/about.rs b/crates/ui-patterns/src/patterns/form_dialogs/about.rs
+index 0696652..a6356fb 100644
+--- a/crates/ui-patterns/src/patterns/form_dialogs/about.rs
++++ b/crates/ui-patterns/src/patterns/form_dialogs/about.rs
+@@ -441,6 +441,12 @@ impl Shown<'_> {
+             (AboutTab::Contributors, words.contributors_tab.clone()),
+             (AboutTab::Models, words.models_tab.clone()),
+         ];
++        // A build without credits data has nothing to show on these.
++        tabs.retain(|(tab, _)| match tab {
++            AboutTab::Contributors => !self.credits.contributors.is_empty(),
++            AboutTab::Models => !self.credits.models.is_empty(),
++            _ => true,
++        });
+         if !self.licenses.is_empty() {
+             tabs.push((AboutTab::Licenses, words.licenses_tab.clone()));
+         }
+diff --git a/crates/ui-patterns/src/patterns/form_dialogs/new_document/presets.rs b/crates/ui-patterns/src/patterns/form_dialogs/new_document/presets.rs
+index 85fcc36..810f96f 100644
+--- a/crates/ui-patterns/src/patterns/form_dialogs/new_document/presets.rs
++++ b/crates/ui-patterns/src/patterns/form_dialogs/new_document/presets.rs
+@@ -169,7 +169,7 @@ pub struct DocumentOptions {
+ }
+ 
+ impl Default for DocumentOptions {
+-    /// 2100 x 1500 px at 300 ppi (7 x 5 in), RGB, 8 bit, white.
++    /// 2100 x 1500 px at 300 ppi (7 x 5 in), RGB, 8 bit, transparent.
+     fn default() -> Self {
+         Self {
+             name: String::new(),
+@@ -180,7 +180,7 @@ impl Default for DocumentOptions {
+             color_mode: ColorMode::Rgb,
+             depth: BitDepth::Eight,
+             profile: None,
+-            background: BackgroundContents::White,
++            background: BackgroundContents::Transparent,
+             artboard: false,
+             pixel_aspect: square_pixels(),
+         }

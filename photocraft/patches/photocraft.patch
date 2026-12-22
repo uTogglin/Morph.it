@@ -1,0 +1,1048 @@
+diff --git a/apps/photocraft-web/Cargo.toml b/apps/photocraft-web/Cargo.toml
+index 8171db5..f5c1e37 100644
+--- a/apps/photocraft-web/Cargo.toml
++++ b/apps/photocraft-web/Cargo.toml
+@@ -36,7 +36,7 @@ rfd = { workspace = true }
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "DomRect", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Storage", "Event", "EventTarget", "MouseEvent", "PointerEvent", "BeforeUnloadEvent", "AbortController", "AbortSignal", "DomException", "Response", "IdbFactory", "IdbOpenDbRequest", "IdbDatabase", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "IdbObjectStore", "IdbCursor", "IdbCursorWithValue", "RequestInit", "RequestMode", "Navigator", "ErrorEvent", "PromiseRejectionEvent"] }
++web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "DomRect", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Storage", "Event", "EventTarget", "MouseEvent", "PointerEvent", "BeforeUnloadEvent", "AbortController", "AbortSignal", "DomException", "Response", "IdbFactory", "IdbOpenDbRequest", "IdbDatabase", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "IdbObjectStore", "IdbCursor", "IdbCursorWithValue", "RequestInit", "RequestMode", "Navigator", "ErrorEvent", "PromiseRejectionEvent", "MessageEvent"] }
+ 
+ [dev-dependencies]
+ photocraft-paint = { workspace = true }
+diff --git a/apps/photocraft-web/src/main.rs b/apps/photocraft-web/src/main.rs
+index 6084619..c03ada5 100644
+--- a/apps/photocraft-web/src/main.rs
++++ b/apps/photocraft-web/src/main.rs
+@@ -27,6 +27,9 @@ mod preset_bridge;
+ #[cfg(target_arch = "wasm32")]
+ mod indexed_presets;
+ 
++#[cfg(target_arch = "wasm32")]
++mod bridge;
++
+ #[cfg(target_arch = "wasm32")]
+ mod web;
+ 
+diff --git a/apps/photocraft-web/src/web.rs b/apps/photocraft-web/src/web.rs
+index fe25657..d673775 100644
+--- a/apps/photocraft-web/src/web.rs
++++ b/apps/photocraft-web/src/web.rs
+@@ -2,14 +2,12 @@
+ 
+ use photocraft_engine::actions_cmds::ActionsExt;
+ use std::cell::Cell;
+-use std::collections::{HashMap, HashSet};
+ use std::rc::Rc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ use photocraft_doc::Document;
+ use photocraft_ui_egui::i18n;
+-use photocraft_ui_egui::served_fonts;
+ use photocraft_ui_egui::theme::AppTheme;
+ use photocraft_ui_egui::{FileDialogAnswer, FileDialogRequest, PhotocraftApp, Services};
+ use wasm_bindgen::JsCast as _;
+@@ -32,23 +30,6 @@ const SVG_EXTS: &[&str] = &["svg", "svgz"];
+ static STOPPED: AtomicBool = AtomicBool::new(false);
+ const CANVAS_ID: &str = "photocraft_canvas";
+ 
+-/// Fonts the host serves next to the page (`photocraft_ui_egui::served_fonts`): craft-fonts' manifest
+-/// format, each file relative to the site root. No manifest (a 404) means no served fonts.
+-const FONTS_MANIFEST: &str = "fonts/manifest.txt";
+-
+-/// The served fonts: the manifest once read, and what the network has delivered.
+-#[derive(Default)]
+-struct ServedFonts {
+-    /// Font files by family, each with its Subresource Integrity value when the manifest has one.
+-    files: HashMap<String, Vec<(String, Option<String>)>>,
+-    /// Families fetched or being fetched: each one once per page load.
+-    fetched: HashSet<String>,
+-    /// Downloaded files waiting for the next frame: (family, bytes).
+-    arrived: Vec<(String, Vec<u8>)>,
+-}
+-
+-type Served = Arc<Mutex<ServedFonts>>;
+-
+ pub fn start() {
+     eframe::WebLogger::init(log::LevelFilter::Info).ok();
+     wasm_bindgen_futures::spawn_local(async {
+@@ -98,8 +79,6 @@ pub fn start() {
+                     PhotocraftApp::setup_context(&cc.egui_ctx, AppTheme::pro());
+                     let inbox: Inbox = Arc::default();
+                     let place_inbox: PlaceInbox = Arc::default();
+-                    let served: Served = Arc::default();
+-                    load_font_manifest(served.clone(), cc.egui_ctx.clone());
+                     let (session, warnings) = crate::preset_bridge::session(presets.clone());
+                     let actions_revision = session.actions().list.revision();
+                     preset_warnings.extend(warnings);
+@@ -132,10 +111,9 @@ pub fn start() {
+                         inbox,
+                         place_inbox,
+                         unsaved,
+-                        served,
++                        bridge: crate::bridge::Bridge::new(&cc.egui_ctx),
+                         database,
+                         presets,
+-                        ui_language: "",
+                         actions_revision,
+                         prefs_revision: None,
+                     }))
+@@ -300,72 +278,6 @@ fn query() -> String {
+     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
+ }
+ 
+-/// Reads the served font manifest, if the host has one, and lists its families in the font menus.
+-fn load_font_manifest(served: Served, ctx: egui::Context) {
+-    wasm_bindgen_futures::spawn_local(async move {
+-        // Most hosts serve no fonts: a missing manifest is the normal case, not an error.
+-        let bytes = match fetch_bytes(FONTS_MANIFEST, None).await {
+-            Ok(bytes) => bytes,
+-            Err(e) => {
+-                log::debug!("{FONTS_MANIFEST}: not loaded: {e}");
+-                return;
+-            }
+-        };
+-        let text = String::from_utf8_lossy(&bytes);
+-        // A host that answers unknown paths with its HTML page (single-page app fallback).
+-        if text.trim_start().starts_with('<') {
+-            return;
+-        }
+-        let (fonts, skipped) = served_fonts::parse_manifest(&text);
+-        for s in skipped {
+-            log::warn!("{FONTS_MANIFEST}: skipped {s}");
+-        }
+-        let mut files: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+-        for f in &fonts {
+-            files.entry(f.family.clone()).or_default().push((f.file.clone(), f.integrity.clone()));
+-        }
+-        log::info!("photocraft-web: {} served font families", files.len());
+-        served.lock().unwrap_or_else(PoisonError::into_inner).files = files;
+-        // The families for the font menus, and the script fallbacks (the manifest's `scripts`).
+-        served_fonts::add_fonts(&fonts);
+-        // Fetch now the fallbacks of the scripts the browser's languages use (an Arabic reader gets
+-        // the Arabic font before typing); the rest is fetched when text or a font menu needs it.
+-        // Also the interface language's: `serve_fonts` asked for it once already, maybe before
+-        // this manifest arrived, when no fallback was registered yet.
+-        let ui_language = photocraft_ui_egui::i18n::current().code();
+-        served_fonts::request_for_languages(browser_languages().iter().map(String::as_str).chain([ui_language]));
+-        ctx.request_repaint();
+-    });
+-}
+-
+-/// The browser's preferred languages (`navigator.languages`, e.g. `["ar-EG", "en"]`).
+-fn browser_languages() -> Vec<String> {
+-    web_sys::window().map(|w| w.navigator().languages().iter().filter_map(|l| l.as_string()).collect()).unwrap_or_default()
+-}
+-
+-/// GET `url` (a relative path on the same origin) and read the whole body. With `integrity` (a
+-/// Subresource Integrity value), the browser rejects a body whose hash differs.
+-async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, String> {
+-    use wasm_bindgen_futures::JsFuture;
+-    if !served_fonts::is_relative_path(url) {
+-        return Err("url must be a relative path".into());
+-    }
+-    let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
+-    let window = web_sys::window().ok_or("no window")?;
+-    let init = web_sys::RequestInit::new();
+-    init.set_mode(web_sys::RequestMode::SameOrigin);
+-    if let Some(sri) = integrity {
+-        init.set_integrity(sri);
+-    }
+-    let request = window.fetch_with_str_and_init(url, &init);
+-    let resp: web_sys::Response = JsFuture::from(request).await.map_err(js)?.dyn_into().map_err(|_| "not a Response")?;
+-    if !resp.ok() {
+-        return Err(format!("HTTP {}", resp.status()));
+-    }
+-    let body = JsFuture::from(resp.array_buffer().map_err(js)?).await.map_err(js)?;
+-    Ok(js_sys::Uint8Array::new(&body).to_vec())
+-}
+-
+ /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously,
+ /// so the app's own drop path can't handle them) and feed them through the inboxes.
+ struct WebShell {
+@@ -376,13 +288,11 @@ struct WebShell {
+     place_inbox: PlaceInbox,
+     /// Read by the `beforeunload` listener ([`guard_unload`]).
+     unsaved: Arc<AtomicBool>,
+-    served: Served,
++    bridge: crate::bridge::Bridge,
+     database: Option<web_sys::IdbDatabase>,
+     presets: crate::preset_bridge::Bridge,
+     actions_revision: u64,
+     prefs_revision: Option<u64>,
+-    /// The interface language whose served script font was last asked for.
+-    ui_language: &'static str,
+ }
+ 
+ impl WebShell {
+@@ -413,45 +323,9 @@ impl WebShell {
+                 wake.request_repaint();
+             });
+         }
+-        self.unsaved.store(self.app.has_unsaved_work() || self.presets.unsaved(), Ordering::Relaxed);
+-    }
+-
+-    /// Fetches the served families asked for (picked in a font menu, or needed by a layout) and
+-    /// installs the files that arrived.
+-    fn serve_fonts(&mut self, ctx: &egui::Context) {
+-        // The interface language's script font draws its labels (Arabic, Japanese…).
+-        let ui_language = photocraft_ui_egui::i18n::current().code();
+-        if ui_language != self.ui_language {
+-            self.ui_language = ui_language;
+-            served_fonts::request_for_languages([ui_language]);
+-        }
+-        let requested = served_fonts::take_requests();
+-        let (fetch, arrived) = {
+-            let mut s = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+-            let mut fetch = Vec::new();
+-            for family in requested {
+-                if let Some(files) = s.files.get(&family).cloned()
+-                    && s.fetched.insert(family.clone())
+-                {
+-                    fetch.extend(files.into_iter().map(|(file, integrity)| (family.clone(), file, integrity)));
+-                }
+-            }
+-            (fetch, std::mem::take(&mut s.arrived))
+-        };
+-        for (family, file, integrity) in fetch {
+-            let served = self.served.clone();
+-            let ctx = ctx.clone();
+-            wasm_bindgen_futures::spawn_local(async move {
+-                match fetch_bytes(&file, integrity.as_deref()).await {
+-                    Ok(bytes) => {
+-                        served.lock().unwrap_or_else(PoisonError::into_inner).arrived.push((family, bytes));
+-                        ctx.request_repaint();
+-                    }
+-                    Err(e) => log::error!("couldn't fetch served font {file}: {e}"),
+-                }
+-            });
+-        }
+-        served_fonts::install(&mut self.app, ctx, arrived);
++        let unsaved = self.bridge.unsaved(&self.app);
++        self.unsaved.store(unsaved || self.presets.unsaved(), Ordering::Relaxed);
++        self.bridge.send(&self.app, unsaved);
+     }
+ }
+ 
+@@ -504,7 +378,7 @@ impl eframe::App for WebShell {
+                 }
+             });
+         }
+-        self.serve_fonts(ctx);
++        self.bridge.receive(&mut self.app, ctx);
+         self.app.logic_frame(ctx, frame);
+         self.save_presets(ctx);
+     }
+@@ -664,7 +538,7 @@ fn save_local_preferences(text: &str) -> Result<(), String> {
+ /// Trigger a browser download of `bytes` named after the last component of `path`.
+ fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+     let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
+-    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photocraft".into());
++    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
+     let window = web_sys::window().ok_or("no window")?;
+     let document = window.document().ok_or("no document")?;
+     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+@@ -679,6 +553,7 @@ fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+     let body = document.body().ok_or("no body")?;
+     body.append_child(&a).map_err(js)?;
+     a.click();
++    crate::bridge::note_download();
+     a.remove();
+     // Revoke after the click has been dispatched; the download keeps its own reference.
+     let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
+diff --git a/crates/engine-core/src/build_info.rs b/crates/engine-core/src/build_info.rs
+index 76267af..1d3e57b 100644
+--- a/crates/engine-core/src/build_info.rs
++++ b/crates/engine-core/src/build_info.rs
+@@ -20,9 +20,6 @@ pub const VERSION: &str = match option_env!("PHOTOCRAFT_OVERRIDE_VERSION") {
+     None => env!("CARGO_PKG_VERSION"),
+ };
+ 
+-/// The releases page the About and memory-error texts link to.
+-pub const RELEASES: &str = "https://github.com/storytold/photocraft/releases";
+-
+ /// The full git commit this build was made from, when the build environment recorded it.
+ pub fn git_sha() -> Option<&'static str> {
+     option_env!("PHOTOCRAFT_BUILD_SHA").map(str::trim).filter(|s| !s.is_empty())
+diff --git a/crates/engine-core/src/cmd/layer_menu_cmds.rs b/crates/engine-core/src/cmd/layer_menu_cmds.rs
+index c10e89b..3514b71 100644
+--- a/crates/engine-core/src/cmd/layer_menu_cmds.rs
++++ b/crates/engine-core/src/cmd/layer_menu_cmds.rs
+@@ -543,7 +543,7 @@ fn spawn(program: &str, args: &[String]) -> Result<()> {
+ 
+ #[cfg(target_arch = "wasm32")]
+ fn spawn(_: &str, _: &[String]) -> Result<()> {
+-    Err(other("Reveal in Finder needs the desktop app"))
++    Err(other("Reveal in Finder is not available in the browser"))
+ }
+ 
+ fn native(_: &Session) -> Enabled {
+@@ -1114,7 +1114,7 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+ 
+ #[cfg(target_arch = "wasm32")]
+ fn write_file(_: &str, _: &[u8]) -> Result<()> {
+-    Err(other("writing files needs the desktop app"))
++    Err(other("writing files is not available in the browser"))
+ }
+ 
+ macro_rules! spec {
+diff --git a/crates/engine-core/src/cmd/print_cmds.rs b/crates/engine-core/src/cmd/print_cmds.rs
+index 6f99ad0..33c5c7a 100644
+--- a/crates/engine-core/src/cmd/print_cmds.rs
++++ b/crates/engine-core/src/cmd/print_cmds.rs
+@@ -473,7 +473,7 @@ fn cups_spool(job: &PrintJob) -> std::result::Result<String, SpoolError> {
+ #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
+ fn cups_spool(job: &PrintJob) -> std::result::Result<String, SpoolError> {
+     let why = if cfg!(target_arch = "wasm32") {
+-        "printing needs the desktop app"
++        "printing is not available in the browser"
+     } else {
+         "a print server over IPP is not available on Windows yet; print to PDF instead"
+     };
+diff --git a/crates/engine-core/src/error.rs b/crates/engine-core/src/error.rs
+index b2776eb..767e1cb 100644
+--- a/crates/engine-core/src/error.rs
++++ b/crates/engine-core/src/error.rs
+@@ -84,13 +84,12 @@ fn memory_limit_for(is_wasm32: bool, is_32_bit: bool) -> BuildMemoryLimit {
+ /// The text after "hard limit": where the limit comes from and, where another build could open
+ /// the file, where to get it. Its sentences stand apart so the action isn't lost in the cause.
+ fn build_limit_scope(limit: BuildMemoryLimit) -> String {
+-    let releases = crate::build_info::RELEASES;
+     match limit {
+         BuildMemoryLimit::Measured => " on this machine".to_owned(),
+-        BuildMemoryLimit::Desktop32Bit => format!(
+-            " on this machine. This 32-bit build of PhotoCraft can use at most 2 GiB of memory for a file, or less if the computer has less memory free. The 64-bit build may be able to open it: download it from {releases}"
++        BuildMemoryLimit::Desktop32Bit => String::from(
++            " on this machine. This 32-bit build of PhotoCraft can use at most 2 GiB of memory for a file, or less if the computer has less memory free."
+         ),
+-        BuildMemoryLimit::FixedWeb => format!(" of the browser version of PhotoCraft. To open it, download the desktop app from {releases}"),
++        BuildMemoryLimit::FixedWeb => " of the browser version. Use a desktop image editor to open it".to_owned(),
+     }
+ }
+ 
+@@ -209,16 +208,15 @@ mod tests {
+     #[test]
+     fn hard_budget_scope_text_per_build() {
+         assert_eq!(build_limit_scope(BuildMemoryLimit::Measured), " on this machine");
+-        let releases = crate::build_info::RELEASES;
+         assert_eq!(
+             build_limit_scope(BuildMemoryLimit::Desktop32Bit),
+-            format!(
+-                " on this machine. This 32-bit build of PhotoCraft can use at most 2 GiB of memory for a file, or less if the computer has less memory free. The 64-bit build may be able to open it: download it from {releases}"
++            String::from(
++                " on this machine. This 32-bit build of PhotoCraft can use at most 2 GiB of memory for a file, or less if the computer has less memory free."
+             )
+         );
+         assert_eq!(
+             build_limit_scope(BuildMemoryLimit::FixedWeb),
+-            format!(" of the browser version of PhotoCraft. To open it, download the desktop app from {releases}")
++            " of the browser version. Use a desktop image editor to open it".to_owned()
+         );
+     }
+ 
+diff --git a/crates/engine-core/src/lib.rs b/crates/engine-core/src/lib.rs
+index c31ba4c..41124b2 100644
+--- a/crates/engine-core/src/lib.rs
++++ b/crates/engine-core/src/lib.rs
+@@ -10,6 +10,7 @@
+ mod action_history;
+ mod actions_record;
+ pub mod adjust_params;
++pub mod ai_layers;
+ pub mod allocation;
+ pub mod brush_defs;
+ pub mod build_info;
+diff --git a/crates/engine-core/src/memory_gate.rs b/crates/engine-core/src/memory_gate.rs
+index 67fc681..5c62b2c 100644
+--- a/crates/engine-core/src/memory_gate.rs
++++ b/crates/engine-core/src/memory_gate.rs
+@@ -50,7 +50,7 @@ fn check(what: &str, need: u64, advice: &str) -> Result<()> {
+         if need == u64::MAX {
+             // Freeing memory cannot satisfy an unbounded need, so the retry advice would mislead.
+             EngineError::Other(format!(
+-                "Not enough memory to safely {what} in the browser: the file has a format whose memory use cannot be bounded in advance. Open it in the desktop app, or flatten it to a plain 8-bit RGB or grayscale image first."
++                "Not enough memory to safely {what} in the browser: the file has a format whose memory use cannot be bounded in advance. Open it in a desktop image editor, or flatten it to a plain 8-bit RGB or grayscale image first."
+             ))
+         } else {
+             EngineError::Other(format!("Not enough memory to {what} (it needs about {} MB). {advice}", mb(need)))
+diff --git a/crates/engine-core/src/shell_commands.rs b/crates/engine-core/src/shell_commands.rs
+index 1ebc43d..fd035c7 100644
+--- a/crates/engine-core/src/shell_commands.rs
++++ b/crates/engine-core/src/shell_commands.rs
+@@ -82,14 +82,16 @@ pub const SHELL_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
+     ("window.nextDocument", "Next Document", &[], Some("Ctrl+Tab")),
+     ("window.previousDocument", "Previous Document", &[], Some("Ctrl+Shift+Tab")),
+     ("edit.search", "Search…", &["Edit"], Some("Cmd+F")),
+-    ("help.discord", "Join the ArtCraft Discord…", &["Help"], None),
+-    ("help.website", "PhotoCraft Website", &["Help"], None),
+-    ("help.artcraftWebsite", "ArtCraft Website", &["Help"], None),
+-    ("help.github", "PhotoCraft on GitHub", &["Help"], None),
+     ("help.reportIssue", "Report an Issue…", &["Help"], None),
+-    ("help.checkForUpdates", "Check for Updates…", &["Help"], None),
+     ("help.systemInfo", "System Info…", &["Help"], None),
+-    ("help.about", "About PhotoCraft", &["Help"], None),
++    ("help.licences", "Open-source licences", &["Help"], None),
++    ("help.about", "About Image Editor", &["Help"], None),
++    // Morph.it's AI tools: the page around the editor runs them (`ui-egui/src/ai_tools.rs`).
++    ("ai.removeBackgroundFast", "Remove Background (Fast)", &["AI"], None),
++    ("ai.removeBackgroundDetail", "Remove Background (Fine Detail)", &["AI"], None),
++    ("ai.removeObject", "Remove Object", &["AI"], None),
++    ("ai.generate", "Generate Image…", &["AI"], None),
++    ("ai.edit", "Edit with a Prompt…", &["AI"], None),
+ ];
+ 
+ /// The tools, in toolbar order: shortcut id (`tools.select.<tool>`), Photoshop's name for it
+diff --git a/crates/engine-paint/src/cmd/face_cmds.rs b/crates/engine-paint/src/cmd/face_cmds.rs
+index 2ebdbbd..7006b04 100644
+--- a/crates/engine-paint/src/cmd/face_cmds.rs
++++ b/crates/engine-paint/src/cmd/face_cmds.rs
+@@ -14,7 +14,7 @@ use crate::{EngineError, Result, Session};
+ pub const MIN_SCORE: f32 = 0.5;
+ 
+ /// Why there are no faces in the browser build (see [`photocraft_algo::faces`]).
+-const UNAVAILABLE: &str = "face detection isn't available in the browser version of PhotoCraft; use the desktop app";
++const UNAVAILABLE: &str = "face detection isn't available in the browser";
+ 
+ /// The faces in `px` (`w × h` straight RGBA), as [`faces::detect`] finds them.
+ pub fn detect(px: &[[f32; 4]], w: usize, h: usize, min_score: f32) -> Result<Vec<Face>> {
+diff --git a/crates/raster/src/memory.rs b/crates/raster/src/memory.rs
+index a75f579..ace338f 100644
+--- a/crates/raster/src/memory.rs
++++ b/crates/raster/src/memory.rs
+@@ -148,7 +148,15 @@ pub fn try_reserve_operation(bytes: u64) -> Result<Reservation, String> {
+     // for working sets, so normal-sized operations are never refused by a high RSS sample.
+     let evictable = if crate::spill::enabled() { crate::spill::stats().resident_bytes as u64 } else { 0 };
+     let untiled = sample.process_resident_bytes.saturating_sub(evictable);
+-    let available = if sample.total_bytes == 0 { b.transient_bytes } else { b.effective_process_bytes.saturating_sub(untiled).max(b.transient_bytes) };
++    // A browser gives no measurements. Tiles stay below 1.5 GiB of the 4 GiB it can address, which
++    // leaves room for the filters of a large photo (a blur of 24 megapixels needs about 800 MB).
++    let available = if cfg!(target_arch = "wasm32") {
++        b.transient_bytes.max(1 << 30)
++    } else if sample.total_bytes == 0 {
++        b.transient_bytes
++    } else {
++        b.effective_process_bytes.saturating_sub(untiled).max(b.transient_bytes)
++    };
+     let refused = || "not enough working memory for this operation; reduce its region or use a streaming format".to_string();
+     if bytes > available {
+         return Err(refused());
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index 2aa0265..912ff16 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -885,7 +885,7 @@ fn isolated_face(blob: Blob<u8>, index: u32) -> Option<Blob<u8>> {
+     }
+ }
+ 
+-fn fallback_style(weight: f32, italic: bool) -> String {
++pub(crate) fn fallback_style(weight: f32, italic: bool) -> String {
+     let name = match weight.round() as i32 {
+         ..=150 => "Thin",
+         151..=250 => "ExtraLight",
+diff --git a/crates/text/src/layout/shaping.rs b/crates/text/src/layout/shaping.rs
+index 399b398..1c6ede4 100644
+--- a/crates/text/src/layout/shaping.rs
++++ b/crates/text/src/layout/shaping.rs
+@@ -24,6 +24,7 @@ pub(super) fn resolve_run_styles(fonts: &mut FontDb, runs: &[photocraft_doc::tex
+     runs.iter()
+         .map(|r| {
+             let mut s = r.style.clone();
++            crate::webfonts::need(fonts, &s);
+             adopt_postscript_face(fonts, &mut s);
+             // Drawn with a fallback for now; a host that serves this family fetches it (`served`).
+             if !fonts.has_family(&s.font_family) {
+diff --git a/crates/text/src/lib.rs b/crates/text/src/lib.rs
+index 0e0c00c..22cf2e8 100644
+--- a/crates/text/src/lib.rs
++++ b/crates/text/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod scripts;
+ pub mod served;
+ pub mod spell;
+ pub mod warp;
++pub mod webfonts;
+ 
+ use photocraft_color::PixelFormat;
+ use photocraft_doc::TextLayer;
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 6cb562b..a127224 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -289,6 +289,7 @@ impl PhotocraftApp {
+         // Over the window: the background job and update dialogs before the host runs, then every
+         // hosted dialog, then the other OS windows' contents.
+         jobs_ui::dialog(self, ui);
++        crate::ai_tools::dialog(self, ui);
+         updates_ui::show(self, &ctx);
+         // The Keyboard Shortcuts dialog draws while its session is open.
+         prefs_ui::show_shortcuts(self, ui);
+diff --git a/crates/ui-egui/src/canvas/document_windows.rs b/crates/ui-egui/src/canvas/document_windows.rs
+index 5dd5e12..555e2cf 100644
+--- a/crates/ui-egui/src/canvas/document_windows.rs
++++ b/crates/ui-egui/src/canvas/document_windows.rs
+@@ -6,7 +6,7 @@ use craft::behavior::canvas::zoom::wrapped_canvas;
+ use craft::behavior::kurbo::Size;
+ use craft::host::target::WindowState;
+ use craft::ui::canvas::ToolHost;
+-use craft::ui::contract::{Show as _, ShowContainer as _, SizeLimits};
++use craft::ui::contract::{ShowContainer as _, SizeLimits};
+ use craft::ui::runtime::windows::{WindowAction, WindowHost};
+ use craft::ui::shell::{DocumentWindow, ScreenMode, Title, TitleBar, Wrapped};
+ use craft::ui::tabs::{DocumentTab, DocumentTabs};
+@@ -967,18 +967,12 @@ fn window_title_bar(ui: &mut egui::Ui, title: Title) -> Option<ShownBar> {
+     let out = TitleBar::new().show_titled(
+         ui,
+         title,
+-        |ui, _| {
+-            crate::panels::brand::mark().show(ui);
+-        },
++        |_, _| {},
+         |_, _| {},
+     );
+     Some(ShownBar { rect: out.response.rect, close: out.close_requested })
+ }
+ 
+-#[cfg(test)]
+-#[path = "floating_title_bar_icon_tests.rs"]
+-mod floating_title_bar_icon_tests;
+-
+ /// A floating document window's title bar as this pass showed it.
+ struct ShownBar {
+     /// Its rect, in the window's points.
+diff --git a/crates/ui-egui/src/canvas/floating_title_bar_icon_tests.rs b/crates/ui-egui/src/canvas/floating_title_bar_icon_tests.rs
+deleted file mode 100644
+index 97b5ac6..0000000
+--- a/crates/ui-egui/src/canvas/floating_title_bar_icon_tests.rs
++++ /dev/null
+@@ -1,66 +0,0 @@
+-//! Inspect the title bar that the floating-window path actually draws, using PhotoCraft's bundled mark.
+-
+-use craft::ui::shell::{Title, TitleBar};
+-use craft::window::policy::{CaptionFamily, Captions, Decision, Desktop, DesktopKind, Frame};
+-use egui::accesskit::Role;
+-use egui::{Rect, Shape, TextureId, vec2};
+-use egui_kittest::Harness;
+-use egui_kittest::kittest::Queryable as _;
+-
+-const TITLE: &str = "Floated @ 85% (RGB/8)";
+-
+-fn window_bar(show: impl FnMut(&mut egui::Ui) + 'static) -> Harness<'static, ()> {
+-    let ctx = egui::Context::default();
+-    let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout: craft::window::Layout::default() });
+-    let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+-    crate::PhotocraftApp::setup_window(&ctx, crate::theme::AppTheme::pro(), Decision { frame, overridden: None, desktop }, None);
+-    ctx.set_embed_viewports(false);
+-    let mut h = Harness::builder().with_context(ctx).with_size(vec2(600.0, 160.0)).build_ui(show);
+-    h.run_steps(4);
+-    h
+-}
+-
+-fn painted(h: &Harness<'static, ()>, bounds: impl Fn(&Shape) -> Option<Rect>) -> Option<Rect> {
+-    fn find(shape: &Shape, bounds: &impl Fn(&Shape) -> Option<Rect>) -> Option<Rect> {
+-        match shape {
+-            Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, bounds)),
+-            Shape::PaintChunk(shapes) => shapes.iter().find_map(|shape| find(&shape.shape, bounds)),
+-            _ => bounds(shape),
+-        }
+-    }
+-    h.output().shapes.iter().find_map(|shape| find(&shape.shape, &bounds))
+-}
+-
+-#[test]
+-fn the_floating_title_bar_paints_the_app_mark_left_of_the_unchanged_title_and_captions() {
+-    let bare = window_bar(|ui| {
+-        let _ = TitleBar::new().show_titled(ui, Title::new(TITLE), |_, _| {}, |_, _| {});
+-    });
+-    let branded = window_bar(|ui| {
+-        super::window_title_bar(ui, Title::new(TITLE)).expect("the window uses the integrated bar");
+-    });
+-    let title = |h: &Harness<'static, ()>| {
+-        painted(h, |shape| match shape {
+-            Shape::Text(text) if text.galley.text() == TITLE => Some(text.visual_bounding_rect()),
+-            _ => None,
+-        })
+-        .expect("the document title is drawn")
+-    };
+-    let reference_title = title(&bare);
+-    let branded_title = title(&branded);
+-    assert!((branded_title.center().x - reference_title.center().x).abs() <= 1.0, "a short title stays on its centre line");
+-    let left_picture = |shape: &Shape| match shape {
+-        Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+-            let rect = mesh.calc_bounds();
+-            (rect.right() < branded_title.left() && rect.contains(egui::pos2(rect.center().x, branded_title.center().y))).then_some(rect)
+-        }
+-        _ => None,
+-    };
+-    assert!(painted(&bare, left_picture).is_none(), "the plain title bar has no mark");
+-    assert!(painted(&branded, left_picture).is_some(), "the floating bar paints the mark at the start");
+-    assert!(branded.query_all_by_role(Role::Image).next().is_none(), "the mark is decorative");
+-    for name in ["Minimize", "Maximize", "Close"] {
+-        let caption = |h: &Harness<'static, ()>| h.get_by_role_and_label(Role::Button, name).rect();
+-        assert_eq!(caption(&branded), caption(&bare), "{name} stays at its original position");
+-    }
+-}
+diff --git a/crates/ui-egui/src/canvas/start_screen.rs b/crates/ui-egui/src/canvas/start_screen.rs
+index 3fbf497..cd17958 100644
+--- a/crates/ui-egui/src/canvas/start_screen.rs
++++ b/crates/ui-egui/src/canvas/start_screen.rs
+@@ -26,13 +26,12 @@ pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+     // The source reads the app, so the page binds copies of the view and the sort and they are written back after.
+     let (mut view, mut sort) = (app.ui.chrome.home_recent_view, app.ui.chrome.home_recent_sort);
+     let links = links();
+-    let footer = footer_links();
+     let actions = {
+         let source = crate::home_recent_ui::source(app, &ctx);
+         StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
+             .thumbnails(&thumbs, &source)
+             .links(&links[..])
+-            .home_layout(Label::from(crate::native_menu::APP_NAME), &footer[..])
++            .home_layout(Label::from(crate::native_menu::APP_NAME), &[])
+             .max_recent(HOME_RECENT)
+             .card_zoom(HOME_CARD_ZOOM)
+             .drop_hint(Label::from(tl!("Drop an image or PSD anywhere to open it.")))
+@@ -76,23 +75,9 @@ fn reveal(app: &mut PhotocraftApp, path: &std::path::Path) {
+     let _ = (app, path);
+ }
+ 
+-/// The navigation of the Home rail: Home (the page shown, so selected), which leaves Home for the open documents, then
+-/// Learn.
+-fn links() -> [StartLink; 2] {
+-    [
+-        StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home").selected(true),
+-        StartLink::url(tl!("Learn"), Some(IconId::new("sparkles")), crate::links::TUTORIALS),
+-    ]
+-}
+-
+-/// The community pages, at the bottom of the Home rail.
+-fn footer_links() -> [StartLink; 3] {
+-    [
+-        StartLink::url(tl!("Website"), Some(IconId::new("link")), crate::links::APP_PAGE),
+-        // A speech bubble and a chain link, as the rail showed before the framework move (#15449).
+-        StartLink::url(tl!("Discord"), Some(IconId::new("note")), crate::links::DISCORD),
+-        StartLink::url(tl!("GitHub"), Some(IconId::new("link_layers")), crate::links::GITHUB),
+-    ]
++/// The navigation of the Home rail: Home (the page shown, so selected), which leaves Home for the open documents.
++fn links() -> [StartLink; 1] {
++    [StartLink::command(tl!("Home"), Some(IconId::new("home")), "window.home").selected(true)]
+ }
+ 
+ /// Shows Home over the open documents, or leaves it for them: the rule of the options bar's Home button, the Home
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 1bb477b..33c0731 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -118,6 +118,7 @@ pub(crate) mod params {
+ 
+     /// Every family of parameter dialogs, first match wins; the generic filter family owns what is left.
+     pub(crate) const PARAM_FAMILIES: &[ParamFamily] = &[
++        ParamFamily { check: Some(crate::ai_tools::check), ..ParamFamily::new(crate::ai_tools::owns, crate::ai_tools::run) },
+         ParamFamily { check: Some(fill_ui::check), ..ParamFamily::new(fill_ui::owns, fill_ui::run) },
+         ParamFamily { check: Some(fill_ui::check), footer: Some(fill_script_ui::footer), ..ParamFamily::new(fill_script_ui::owns, fill_script_ui::run) },
+         ParamFamily { check: Some(stroke_ui::check), ..ParamFamily::new(stroke_ui::owns, stroke_ui::run) },
+diff --git a/crates/ui-egui/src/dialogs/credits.rs b/crates/ui-egui/src/dialogs/credits.rs
+index d3518b9..33a58ab 100644
+--- a/crates/ui-egui/src/dialogs/credits.rs
++++ b/crates/ui-egui/src/dialogs/credits.rs
+@@ -84,20 +84,14 @@ pub fn about_info(_app: &PhotocraftApp) -> AboutInfo {
+ 
+ fn about_info_for(identity: crate::os_window::LaunchIdentity, version: String, commit: Option<&str>) -> AboutInfo {
+     let nightly = identity == crate::os_window::LaunchIdentity::NightlyV1;
+-    let mut links = vec![
+-        AboutLink::new(tl!("PhotoCraft website"), crate::links::APP_PAGE),
+-        AboutLink::new(tl!("GitHub"), crate::links::GITHUB),
+-        AboutLink::new(tl!("ArtCraft"), crate::links::ARTCRAFT_WEBSITE),
+-    ];
++    let mut links = vec![AboutLink::new(tl!("Open-source licences"), crate::links::LICENCES)];
+     if nightly {
+         // Opens only after a user click. No diagnostics, paths or documents are sent automatically.
+         links.push(AboutLink::new(tl!("Report a problem"), crate::links::ISSUES));
+     }
+     let version = if nightly { nightly_about_version(&version, commit) } else { version };
+-    AboutInfo::new(crate::os_window::name_for(identity), tl!("PhotoCraft — an open-source, native image editor written in Rust."), version)
+-        .community(AboutLink::new(tl!("Join us on Discord"), crate::links::DISCORD))
++    AboutInfo::new(crate::os_window::name_for(identity), tl!("The image editor of Morph.it."), version)
+         .links(links)
+-        .built_with("egui · wgpu · photocraft-engine")
+ }
+ 
+ fn nightly_about_version(version: &str, commit: Option<&str>) -> String {
+@@ -142,9 +136,8 @@ mod nightly_about_tests {
+         assert_eq!(info.version, expected.version);
+         assert_eq!(
+             info.links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
+-            [crate::links::APP_PAGE, crate::links::GITHUB, crate::links::ARTCRAFT_WEBSITE]
++            [crate::links::LICENCES]
+         );
+-        assert_eq!(info.community.unwrap().url, crate::links::DISCORD);
+     }
+ 
+     #[test]
+@@ -155,9 +148,8 @@ mod nightly_about_tests {
+         let expected = AboutInfo::new("PhotoCraft Nightly", "", nightly_about_version(version, Some(commit)));
+         assert_eq!(info.app_name, expected.app_name);
+         assert_eq!(info.version, expected.version);
+-        assert_eq!(info.links.len(), 4);
++        assert_eq!(info.links.len(), 2);
+         assert_eq!(info.links.last().unwrap().url, crate::links::ISSUES);
+-        assert_eq!(info.community.unwrap().url, crate::links::DISCORD);
+     }
+ 
+     #[test]
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index fdf98ca..ec13aff 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -13,7 +13,7 @@
+ /// prompt shows both, and an AppImage's menu entry gets the icon.
+ #[cfg(not(target_arch = "wasm32"))]
+ pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
+-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png")),
++    icon_png: None,
+     accent: Some([0x2f, 0x7b, 0xf5]),
+     ..craft::update::suite::PHOTOCRAFT
+ };
+@@ -24,6 +24,7 @@ macro_rules! tl {
+         $crate::i18n::t($s)
+     };
+ }
++pub mod ai_tools;
+ mod brush_mode_menu;
+ pub mod canvas;
+ mod channel_titles;
+diff --git a/crates/ui-egui/src/links.rs b/crates/ui-egui/src/links.rs
+index fd16d2d..fff5373 100644
+--- a/crates/ui-egui/src/links.rs
++++ b/crates/ui-egui/src/links.rs
+@@ -1,21 +1,15 @@
+-//! Community and project links: the Help menu, the About dialog, the start screen and the title
+-//! bar all open these. URLs follow the crafting-app pattern (`getartcraft.com/apps/<app>`,
+-//! `github.com/storytold/<app>`).
++//! Project links: the Help menu and the About dialog open these.
+ 
+ use serde_json::{Value, json};
+ 
+ use crate::PhotocraftApp;
+ 
+-pub const DISCORD: &str = "https://discord.gg/artcraft";
+-pub const ARTCRAFT_WEBSITE: &str = "https://getartcraft.com";
+-pub const APP_PAGE: &str = "https://getartcraft.com/apps/photocraft";
+-pub const TUTORIALS: &str = "https://getartcraft.com/tutorials";
+-pub const GITHUB: &str = "https://github.com/storytold/photocraft";
+-pub const ISSUES: &str = "https://github.com/storytold/photocraft/issues";
++/// The licence texts and credits, a page next to this one.
++pub const LICENCES: &str = "licences.html";
++pub const ISSUES: &str = "https://github.com/uTogglin/Morph.it/issues";
+ 
+ /// Help-menu link commands: (id, url). Labels live in `menus::UI_COMMANDS`.
+-pub const COMMANDS: &[(&str, &str)] =
+-    &[("help.discord", DISCORD), ("help.website", APP_PAGE), ("help.artcraftWebsite", ARTCRAFT_WEBSITE), ("help.github", GITHUB), ("help.reportIssue", ISSUES)];
++pub const COMMANDS: &[(&str, &str)] = &[("help.reportIssue", ISSUES), ("help.licences", LICENCES)];
+ 
+ pub fn url_for(id: &str) -> Option<&'static str> {
+     static URLS: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+@@ -67,8 +61,7 @@ mod tests {
+             crate::menus::invoke(&mut app, &ctx, id, json!({})).unwrap();
+             assert_eq!(opened.lock().unwrap().last().map(String::as_str), Some(*url), "{id}");
+         }
+-        // The direct open() helper (Discord button / start-page links) also uses it.
+-        open(&mut app, &ctx, DISCORD);
+-        assert_eq!(opened.lock().unwrap().last().map(String::as_str), Some(DISCORD));
++        open(&mut app, &ctx, LICENCES);
++        assert_eq!(opened.lock().unwrap().last().map(String::as_str), Some(LICENCES));
+     }
+ }
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 71bd819..948b669 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -124,8 +124,8 @@ fn refused(app: &PhotocraftApp) -> Vec<CommandRef> {
+     screen_modes.chain(colors).chain(zoom_out).collect()
+ }
+ 
+-/// Top-level menus in Photoshop order.
+-pub const TOP_MENUS: [&str; 10] = ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "View", "Window", "Help"];
++/// Top-level menus in Photoshop order, with the page's AI tools after Filter.
++pub const TOP_MENUS: [&str; 11] = ["File", "Edit", "Image", "Layer", "Type", "Select", "Filter", "AI", "View", "Window", "Help"];
+ 
+ /// UI-level commands (handled by the shell rather than the engine): id, label, menu, shortcut.
+ /// The table is the engine's ([`photocraft_engine::shell_commands::SHELL_COMMANDS`]), so the
+diff --git a/crates/ui-egui/src/menus/bar.rs b/crates/ui-egui/src/menus/bar.rs
+index 8aa7bee..79ae503 100644
+--- a/crates/ui-egui/src/menus/bar.rs
++++ b/crates/ui-egui/src/menus/bar.rs
+@@ -5,7 +5,7 @@ use super::items;
+ use super::menu_gate;
+ 
+ /// Mnemonic letters of the top-level menus, followed by the English command-specific letters.
+-const PREFERRED: [(&str, char); 11] = [
++const PREFERRED: [(&str, char); 12] = [
+     ("File", 'F'),
+     ("Edit", 'E'),
+     ("Image", 'I'),
+@@ -13,6 +13,7 @@ const PREFERRED: [(&str, char); 11] = [
+     ("Type", 'Y'),
+     ("Select", 'S'),
+     ("Filter", 'T'),
++    ("AI", 'A'),
+     ("View", 'V'),
+     ("Window", 'W'),
+     ("Help", 'H'),
+diff --git a/crates/ui-egui/src/menus/invoke.rs b/crates/ui-egui/src/menus/invoke.rs
+index b2cb9e5..8294c04 100644
+--- a/crates/ui-egui/src/menus/invoke.rs
++++ b/crates/ui-egui/src/menus/invoke.rs
+@@ -202,6 +202,9 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
+     if id == crate::panels::QUICK_MASK {
+         return Some(crate::panels::run_quick_mask(app, params.clone()));
+     }
++    if let Some(r) = crate::ai_tools::invoke(app, id, params) {
++        return Some(r);
++    }
+     if id == "help.checkForUpdates" {
+         return Some(crate::updates_ui::check(app, ctx, params.clone()));
+     }
+@@ -245,7 +248,7 @@ fn invoke_early_commands(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str,
+     if let Some(result) = crate::panel_docking::command(app, id, params) {
+         return Some(result);
+     }
+-    // Help › Discord, website, GitHub, Report an Issue.
++    // Help › Report an Issue, Open-source licences.
+     if let Some(url) = crate::links::url_for(id) {
+         return Some(Ok(crate::links::open(app, ctx, url)));
+     }
+diff --git a/crates/ui-egui/src/menus/state.rs b/crates/ui-egui/src/menus/state.rs
+index 8acd471..167b451 100644
+--- a/crates/ui-egui/src/menus/state.rs
++++ b/crates/ui-egui/src/menus/state.rs
+@@ -93,6 +93,9 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> bool {
+     if crate::view_cmds::needs_document(id) {
+         return app.session.active().is_some();
+     }
++    if let Some(e) = crate::ai_tools::is_enabled(app, id) {
++        return e;
++    }
+     if let Some(e) = crate::workspace_ui::is_enabled(app, id) {
+         return e;
+     }
+diff --git a/crates/ui-egui/src/panels.rs b/crates/ui-egui/src/panels.rs
+index 1c18b12..40a4d2c 100644
+--- a/crates/ui-egui/src/panels.rs
++++ b/crates/ui-egui/src/panels.rs
+@@ -25,7 +25,6 @@ pub mod apply_data_set_ui;
+ pub(crate) mod blend_preview;
+ #[cfg(test)]
+ mod blend_rows_tests;
+-pub(super) mod brand;
+ pub mod brush_panel;
+ pub mod brush_preview;
+ pub mod brush_sections;
+diff --git a/crates/ui-egui/src/panels/brand.rs b/crates/ui-egui/src/panels/brand.rs
+deleted file mode 100644
+index 0686a1e..0000000
+--- a/crates/ui-egui/src/panels/brand.rs
++++ /dev/null
+@@ -1,44 +0,0 @@
+-//! The PhotoCraft brand mark at the left of the title bar: the app icon (the kitsune,
+-//! `assets/app-icon/`, see its README), where Photoshop shows its "Ps" tile. The PNG carries the
+-//! icon's rounded corners; the framework `Picture` stores the decoded image once and draws it at the
+-//! title bar's icon size.
+-
+-use craft::ui::display::Picture;
+-use egui::Color32;
+-use photocraft_codecs::{ChannelLayout, SampleType};
+-
+-/// 128 px: sharp at 20 pt on a 3× display.
+-const ICON_PNG: &[u8] = include_bytes!("../../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png");
+-
+-/// The key the picture store keeps the decoded icon under.
+-const KEY: u64 = 0x7068_6f74_6f63_7266;
+-
+-/// The icon's pixels (one transparent pixel if it couldn't be decoded, which a test rules out).
+-fn decode() -> egui::ColorImage {
+-    let rgba = photocraft_codecs::decode(ICON_PNG).ok().map(|img| img.convert(ChannelLayout::Rgba, SampleType::U8));
+-    match rgba {
+-        Some(img) if img.data().len() == img.width() as usize * img.height() as usize * 4 => {
+-            egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.data())
+-        }
+-        _ => egui::ColorImage::filled([1, 1], Color32::TRANSPARENT),
+-    }
+-}
+-
+-/// The brand mark as a decorative picture: the empty label keeps a screen reader from announcing it.
+-pub(crate) fn mark() -> Picture<'static> {
+-    Picture::new("", KEY, &decode)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn the_icon_decodes_to_a_rounded_128_px_tile() {
+-        let img = decode();
+-        assert_eq!(img.size, [128, 128]);
+-        // Rounded corners: the corner pixel is transparent, the centre opaque.
+-        assert_eq!(img.pixels[0].a(), 0);
+-        assert_eq!(img.pixels[64 * 128 + 64].a(), 255);
+-    }
+-}
+diff --git a/crates/ui-egui/src/panels/title_bar.rs b/crates/ui-egui/src/panels/title_bar.rs
+index e72d0cb..ab08aee 100644
+--- a/crates/ui-egui/src/panels/title_bar.rs
++++ b/crates/ui-egui/src/panels/title_bar.rs
+@@ -1,7 +1,6 @@
+-use craft::ui::contract::Show as _;
+ use craft::ui::shell::{Title, TitleBar};
+ 
+-use super::{PhotocraftApp, brand};
++use super::PhotocraftApp;
+ 
+ // ----------------------------------------------------------------------------- title bar
+ 
+@@ -16,7 +15,6 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+         ui,
+         Title::new(title),
+         |ui, _| {
+-            brand::mark().show(ui);
+             // With the macOS menu bar the menus are at the top of the screen instead.
+             if app.services.native_menu.is_none() {
+                 crate::menus::menu_bar(app, ui);
+diff --git a/crates/ui-egui/src/smart_svg_ui.rs b/crates/ui-egui/src/smart_svg_ui.rs
+index c96119e..d057741 100644
+--- a/crates/ui-egui/src/smart_svg_ui.rs
++++ b/crates/ui-egui/src/smart_svg_ui.rs
+@@ -228,7 +228,7 @@ const KEY: &str = "layer.smartObjects.editSvg";
+ 
+ /// Each choice with its id in the dialog's `editor` field and its label.
+ const CHOICES: [(Editor, &str, &str); 4] = [
+-    (Editor::VectorCraft, "vectorCraft", "VectorCraft"),
++    (Editor::VectorCraft, "vectorCraft", "Vector editor"),
+     (Editor::Illustrator, "illustrator", "Adobe Illustrator"),
+     (Editor::Program, "program", "Other application"),
+     (Editor::Internal, "internal", "PhotoCraft (internal editor)"),
+diff --git a/crates/ui-egui/src/text/served_fonts.rs b/crates/ui-egui/src/text/served_fonts.rs
+index 0f85380..0794da2 100644
+--- a/crates/ui-egui/src/text/served_fonts.rs
++++ b/crates/ui-egui/src/text/served_fonts.rs
+@@ -12,6 +12,7 @@ pub(crate) use loaded::append as append_loaded;
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ use craft::ui::fonts::{FontFetcher, ServedFace};
++pub use photocraft_text::webfonts;
+ 
+ use photocraft_doc::{LayerContent, TextLayer};
+ use photocraft_engine::TypeLayerRef;
+@@ -144,6 +145,33 @@ fn uses_family(t: &TextLayer, families: &[String]) -> bool {
+     })
+ }
+ 
++/// Whether a font menu was open since the last call.
++pub fn font_menu_opened() -> bool {
++    craft::font_manager::picker::take_opened()
++}
++
++/// Asks for the web fonts the open documents' text is set in, once per document: a PSD draws its
++/// saved pixels, so nothing else would ask before the text is edited.
++pub fn need_for_documents(app: &PhotocraftApp) {
++    static SEEN: Mutex<Vec<photocraft_doc::DocId>> = Mutex::new(Vec::new());
++    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
++    let open = app.session.documents();
++    if open.len() == seen.len() && open.iter().all(|st| seen.contains(&st.doc.id)) {
++        return;
++    }
++    for st in open.iter().filter(|st| !seen.contains(&st.doc.id)) {
++        for (_, _, l) in st.doc.walk() {
++            if let LayerContent::Text(t) = &l.content {
++                let mut engine = photocraft_text::shared().lock().unwrap_or_else(PoisonError::into_inner);
++                for run in t.char_runs().iter() {
++                    webfonts::need(&mut engine.fonts, &run.style);
++                }
++            }
++        }
++    }
++    *seen = open.iter().map(|st| st.doc.id).collect();
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/ui-egui/src/tools/place_action_bar.rs b/crates/ui-egui/src/tools/place_action_bar.rs
+index 027b7ed..db38b27 100644
+--- a/crates/ui-egui/src/tools/place_action_bar.rs
++++ b/crates/ui-egui/src/tools/place_action_bar.rs
+@@ -186,11 +186,19 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>,
+         // 1. Remove background (text button)
+         if Button::new(tl!("Remove background")).icon(IconSpec::svg(IconId::new("scissors"))).enabled(can_remove).show(ui).clicked() {
+             set_active(app);
+-            if let Err(e) = app.run("layer.removeBackground", layer_param) {
++            if let Err(e) = crate::menus::invoke(app, ctx, "layer.removeBackground", layer_param) {
+                 crate::notices::error(app, e);
+             }
+         }
+ 
++        // Morph.it's prompt editing, where the page offers it.
++        if crate::ai_tools::is_enabled(app, "ai.edit") == Some(true)
++            && IconButton::new(IconId::new("sparkles")).label(tl!("Edit with a Prompt")).tooltip(tl!("Edit with a Prompt")).show(ui).clicked()
++            && let Err(e) = crate::menus::invoke(app, ctx, "ai.edit", json!({}))
++        {
++            crate::notices::error(app, e);
++        }
++
+         // 2. Select Subject icon
+         if IconButton::new(IconId::new("quick_selection")).label(tl!("Select Subject")).tooltip(tl!("Select Subject")).enabled(can_cutout).show(ui).clicked() {
+             set_active(app);
+diff --git a/crates/ui-egui/src/tools/retouch_ui/bar/heal.rs b/crates/ui-egui/src/tools/retouch_ui/bar/heal.rs
+index b308add..2a3e5a9 100644
+--- a/crates/ui-egui/src/tools/retouch_ui/bar/heal.rs
++++ b/crates/ui-egui/src/tools/retouch_ui/bar/heal.rs
+@@ -101,7 +101,7 @@ pub(super) fn remove(ui: &mut egui::Ui, app: &mut PhotocraftApp) -> Option<Range
+ struct GenerativeOpen(bool);
+ 
+ /// Why Auto and Generative AI on are greyed: no generative fill is wired through craft-ai-integrations yet.
+-const NO_GENERATIVE_FILL: &str = "Generative fill is not available in PhotoCraft yet, so the Remove tool fills without generative AI";
++const NO_GENERATIVE_FILL: &str = "The Remove tool fills without generative AI. For AI removal, use AI › Remove Object";
+ 
+ /// The Remove tool's Generative AI mode button and its popup (#12558): Mode (Auto, Generative AI on,
+ /// Generative AI off) and Generative AI processing (Cloud, Device), the processing greyed while the mode
+diff --git a/crates/ui-egui/src/tools/type_font_preview.rs b/crates/ui-egui/src/tools/type_font_preview.rs
+index aa29b55..6834481 100644
+--- a/crates/ui-egui/src/tools/type_font_preview.rs
++++ b/crates/ui-egui/src/tools/type_font_preview.rs
+@@ -109,6 +109,7 @@ pub(crate) fn set(app: &mut PhotocraftApp, family: String) {
+         return;
+     }
+     photocraft_text::served::request(&family);
++    photocraft_text::webfonts::rest_on(&family);
+     if app.type_font_preview.as_ref().is_some_and(|p| {
+         p.family.as_deref() == Some(family.as_str()) && p.document == st.doc.id && p.revision == st.revision && p.layer == layer && p.range == range
+     }) {
+diff --git a/crates/ui-egui/src/tools/type_tool/fonts.rs b/crates/ui-egui/src/tools/type_tool/fonts.rs
+index 5be0fae..f7dfde6 100644
+--- a/crates/ui-egui/src/tools/type_tool/fonts.rs
++++ b/crates/ui-egui/src/tools/type_tool/fonts.rs
+@@ -45,6 +45,12 @@ pub fn styles(family: &str) -> Vec<String> {
+             names.push(face.style);
+         }
+     }
++    // The styles a web font has beyond the ones fetched so far.
++    let web = photocraft_text::webfonts::styles(family);
++    if !web.is_empty() {
++        names.retain(|n| !web.contains(n));
++        names.splice(0..0, web);
++    }
+     if names.is_empty() { vec!["Regular".into()] } else { names }
+ }
+ 
+diff --git a/crates/ui-egui/src/tools/type_tool/values.rs b/crates/ui-egui/src/tools/type_tool/values.rs
+index afb861e..0d687e3 100644
+--- a/crates/ui-egui/src/tools/type_tool/values.rs
++++ b/crates/ui-egui/src/tools/type_tool/values.rs
+@@ -566,6 +566,7 @@ fn run(app: &mut PhotocraftApp, pending: Vec<Pending>) {
+                 remember_defaults(app, &props);
+                 if let Some(family) = props.get("font").and_then(serde_json::Value::as_str) {
+                     photocraft_text::served::request(family);
++                    photocraft_text::webfonts::pick(family);
+                 }
+                 apply(app, props, key);
+             }

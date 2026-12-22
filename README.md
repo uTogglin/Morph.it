@@ -290,7 +290,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 
 <div align="center">
 
-**GPL-2.0-or-later** &nbsp;|&nbsp; **Morph.it** &nbsp;|&nbsp; Fork of [Convert](https://github.com/p2r3/convert) by [p2r3](https://github.com/p2r3) &nbsp;|&nbsp; Image editor powered by [miniPaint](https://github.com/viliusle/miniPaint) by [viliusle](https://github.com/viliusle)
+**GPL-2.0-or-later** &nbsp;|&nbsp; **Morph.it** &nbsp;|&nbsp; Fork of [Convert](https://github.com/p2r3/convert) by [p2r3](https://github.com/p2r3) &nbsp;|&nbsp; Image editors: a modified build of [PhotoCraft](https://github.com/storytold/photocraft) (MIT OR Apache-2.0, see [photocraft/](photocraft/README.md)) and [miniPaint](https://github.com/viliusle/miniPaint) by [viliusle](https://github.com/viliusle)
 
 <br>
 

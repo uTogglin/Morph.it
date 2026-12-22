@@ -1,0 +1,2 @@
+# Built files of the image editor: index.html checks their hashes, so keep every byte
+public/photocraft/** -text
