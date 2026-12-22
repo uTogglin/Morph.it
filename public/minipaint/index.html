@@ -5,6 +5,17 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1.0, user-scalable=0" />
 	<title>miniPaint - Image Editor</title>
 	<link rel="icon" sizes="192x192" href="images/favicon.png">
+	<script>
+	/* Show and export transparency unless the user turned it off; miniPaint fills it with white by default */
+	(function () {
+		var m = document.cookie.match(/(?:^|; )config=([^;]*)/), c = {};
+		try { c = JSON.parse(m[1]); } catch (e) { /* no saved settings yet */ }
+		if (c.transparency == null) {
+			c.transparency = 1;
+			document.cookie = "config=" + JSON.stringify(c) + "; max-age=15552000";
+		}
+	})();
+	</script>
 	<script src="dist/bundle.js"></script>
 </head>
 <body>
@@ -653,6 +664,24 @@ body {
 }
 .visibility.visible {
 	opacity: 0.9 !important;
+}
+/* Hidden layer: a line through the eye */
+.visibility:not(.visible) {
+	position: relative !important;
+	opacity: 0.75 !important;
+}
+.visibility:not(.visible)::before {
+	content: "";
+	position: absolute;
+	z-index: 1;
+	left: 50%;
+	top: 50%;
+	width: 18px;
+	height: 2px;
+	border-radius: 1px;
+	background: #e0e0e0;
+	transform: translate(-50%, -50%) rotate(-45deg);
+	pointer-events: none;
 }
 
 /* Layer delete button — trash icon */
