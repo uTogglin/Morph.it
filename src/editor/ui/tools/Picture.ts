@@ -230,7 +230,7 @@ function placeCrop(editor: Editor, clip: Clip): void {
   editor.stage.showRect({
     rect: toRect({ ...DEFAULT_FRAMING, ...clip.framing }, bounds), bounds, aspect: frameAspect(editor), shade: true, label: 'Crop frame',
     change: rect => { setCrop(clip, rect, bounds); editor.live(); },
-    done: () => editor.commit(),
+    done: () => { editor.commit(); editor.refresh(); },
   });
 }
 

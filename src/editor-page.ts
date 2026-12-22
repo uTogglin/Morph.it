@@ -325,6 +325,7 @@ export function initEditorPage(): Page {
     select: id => timeline.select([id]),
     commit: () => history.commit(project),
     live() { changed(true); panel.update(); },
+    typing(id) { engine.typing = id; engine.refresh(); },
     edited: () => changed(false),
   });
   const panel: Panel = new Panel(el('ve-rail'), el('ve-panel'), page, editor, () => { updateButtons(); text.update(); });

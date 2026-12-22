@@ -85,6 +85,8 @@ export class TextEditOverlay {
       { cssOnly: true },
     );
 
+    this.fabricCanvas.wrapperEl.style.display = '';
+
     // Create IText at clip position (clip x/y are in canvas-space px)
     const itext = new IText(clip.content, {
       left:       clip.x,
@@ -115,9 +117,16 @@ export class TextEditOverlay {
 
     let committed = false;
 
+    // A click anywhere else keeps the words, before it does its own job
+    const elsewhere = (e: PointerEvent) => {
+      if (!this.fabricCanvas?.wrapperEl.contains(e.target as Node)) commit();
+    };
+    addEventListener('pointerdown', elsewhere, true);
+
     const commit = () => {
       if (committed) return;
       committed = true;
+      removeEventListener('pointerdown', elsewhere, true);
       const newText = itext.text ?? clip.content;
       this.stopEdit();
       onCommit(newText);
@@ -144,6 +153,7 @@ export class TextEditOverlay {
     if (this.fabricCanvas) {
       this.fabricCanvas.clear();
       this.fabricCanvas.renderAll();
+      this.fabricCanvas.wrapperEl.style.display = 'none'; // Otherwise it keeps the clicks from the preview
     }
     this.overlayEl.style.pointerEvents = 'none';
   }

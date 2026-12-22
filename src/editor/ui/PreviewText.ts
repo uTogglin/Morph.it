@@ -14,6 +14,8 @@ interface Host {
   select(id: string): void;
   commit(): void;
   live(): void;
+  /** Typing started, or ended without an id. */
+  typing(id?: string): void;
   /** Typing ended. */
   edited(): void;
 }
@@ -116,11 +118,12 @@ export function initPreviewText(canvas: HTMLCanvasElement, overlay: TextEditOver
     const clip = find(e);
     if (!clip || clip.shape) return;
     void overlay.startEdit(clip, content => {
+      host.typing();
       host.commit();
       clip.content = content;
       host.commit();
       host.edited();
-    }).then(update);
+    }).then(() => { if (overlay.isEditing) host.typing(clip.id); update(); });
   });
   return { update };
 }
