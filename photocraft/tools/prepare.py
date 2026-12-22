@@ -90,6 +90,12 @@ def customise(out):
             subprocess.run(["patch", "-p1", "--no-backup-if-mismatch", "-F0", "-i", f"{HERE}/patches/{patch}"], cwd=tree, check=True)
     if os.path.isdir(f"{HERE}/overlay"):
         shutil.copytree(f"{HERE}/overlay", out, dirs_exist_ok=True)
+    # Readme files are not in the snapshot, but some crates include theirs as documentation.
+    for path in walk(out, ".rs"):
+        for name in re.findall(r'include_str!\("(\.\./README\.md)"\)', read(path)):
+            readme = os.path.join(os.path.dirname(path), name)
+            if not os.path.exists(readme):
+                write(readme, "Left out of the source snapshot.\n")
 
 
 # The desktop-only updater and the nightly launcher are not part of the browser build.
