@@ -1,5 +1,6 @@
 import { ConvertPathNode, type FileFormat, type FormatHandler } from "./FormatHandler.ts";
 import { PriorityQueue } from './PriorityQueue.ts';
+import { yieldToPage } from './utils/yield-to-page.ts';
 
 interface QueueNode {
     index: number;
@@ -37,10 +38,15 @@ const HANDLER_PRIORITY_COST : number = 0.02; // Cost multiplier for handler prio
 const FORMAT_PRIORITY_COST : number = 0.05; // Cost multiplier for format priority. Higher values will make the algorithm prefer formats with higher priority more strongly.
 
 const LOG_FREQUENCY = 5000;
-/** Yield to the browser event loop every this many iterations to stay responsive */
-const YIELD_EVERY = 4000;
+/** Let the page react (Cancel, repaint) after searching for this many milliseconds */
+const YIELD_AFTER_MS = 30;
+/** Check whether the target can still be reached first after this many iterations, so quick searches skip it */
+const FIRST_REACH_CHECK = 250;
 /** Hard cap on search iterations — avoids infinite hang when no route exists. */
 const MAX_SEARCH_ITERATIONS = 200_000;
+
+/** Takes the place of all steps that are known to fail in the queue, always last */
+const DEAD_NODE: QueueNode = {index: -1, cost: Infinity, gcost: Infinity, parent: null, edge: null, depth: 0, visitedBorder: 0};
 
 export interface Node {
     identifier: string;
@@ -60,14 +66,20 @@ export interface DeadRoute {
     to: string;
 }
 
+/** A step of the failed paths: whether the path up to here failed, and the steps after it */
+interface DeadEndStep {
+    failed: boolean;
+    next: Map<string, DeadEndStep>;
+}
+
 export class TraversionGraph {
     private handlers: FormatHandler[] = [];
     private nodes: Node[] = [];
     private edges: Edge[] = [];
     /** Set to true by abortSearch() to cancel an in-progress searchPath call */
     private _searchAborted: boolean = false;
-    // Keeps track of path segments that have failed when attempted during the last run
-    private temporaryDeadEnds: ConvertPathNode[][] = [];
+    // Path segments that have failed when attempted during the last run, as a tree of their steps
+    private deadEnds: DeadEndStep = { failed: false, next: new Map() };
 
     /** Call this to cancel an in-progress searchPath (e.g. user clicked Cancel) */
     public abortSearch(): void {
@@ -149,10 +161,61 @@ export class TraversionGraph {
     }
 
     public addDeadEndPath (pathFragment: ConvertPathNode[]) {
-        this.temporaryDeadEnds.push(pathFragment);
+        let step = this.deadEnds;
+        for (const node of pathFragment) {
+            const key = TraversionGraph.stepKey(node.handler.name, node.format);
+            let next = step.next.get(key);
+            if (!next) step.next.set(key, next = { failed: false, next: new Map() });
+            step = next;
+        }
+        step.failed = true;
     }
     public clearDeadEndPaths () {
-        this.temporaryDeadEnds.length = 0;
+        this.deadEnds = { failed: false, next: new Map() };
+    }
+
+    private static stepKey (handler: string, format: FileFormat): string {
+        return `${handler}\0${format.mime}\0${format.format}`;
+    }
+
+    /**
+     * Follows a path through the failed ones. Returns "failed" if it starts with one of them,
+     * the step it ends at if longer ones start with it, or null if they have nothing in common.
+     */
+    private findDeadEndStep (node: QueueNode): DeadEndStep | "failed" | null {
+        if (this.deadEnds.next.size === 0) return null;
+        let step: DeadEndStep | undefined = this.deadEnds;
+        for (const { handler, format } of TraversionGraph.reconstructPath(node)) {
+            step = step.next.get(TraversionGraph.stepKey(handler.name, format));
+            if (!step) return null;
+            if (step.failed) return "failed";
+        }
+        return step;
+    }
+
+    /**
+     * Marks the nodes that can still lead to the target. Closed nodes can't be visited
+     * again in this search, so no path goes through them anymore.
+     */
+    private findUsefulNodes (toIndex: number, isClosed: (index: number) => boolean): Uint8Array {
+        if (!this.reverseEdges) {
+            const sources = this.nodes.map(() => new Set<number>());
+            for (const e of this.edges) {
+                if (isFinite(e.cost)) sources[e.to.index].add(e.from.index);
+            }
+            this.reverseEdges = sources.map(set => [...set]);
+        }
+        const useful = new Uint8Array(this.nodes.length);
+        useful[toIndex] = 1;
+        const pending = [toIndex];
+        while (pending.length > 0) {
+            for (const index of this.reverseEdges[pending.pop()!]) {
+                if (useful[index] || isClosed(index)) continue;
+                useful[index] = 1;
+                pending.push(index);
+            }
+        }
+        return useful;
     }
 
     /**
@@ -197,6 +260,8 @@ export class TraversionGraph {
 
     /** Map from node identifier to index for O(1) lookup */
     private nodeIndexMap: Map<string, number> = new Map();
+    /** For each node, the nodes with a step to it. Built by the first search that needs it. */
+    private reverseEdges: number[][] | null = null;
 
     /**
      * Reconstructs the full path array from a QueueNode by walking parent pointers.
@@ -220,6 +285,7 @@ export class TraversionGraph {
         this.handlerMap.clear();
         this.nodeIndexMap.clear();
         this.handlerPairsCache = null;
+        this.reverseEdges = null;
         for (const h of handlers) this.handlerMap.set(h.name, h);
 
         console.log("Initializing traversion graph...");
@@ -432,14 +498,16 @@ export class TraversionGraph {
         return this.minEdgeCost + this.minCategoryChangeCost;
     }
 
-    public async* searchPath(from: ConvertPathNode, to: ConvertPathNode) : AsyncGenerator<ConvertPathNode[]> {
+    /**
+     * Finds the paths between two formats, best first.
+     * @param shouldStop Asked now and then during long searches. Ends the search by returning true.
+     */
+    public async* searchPath(from: ConvertPathNode, to: ConvertPathNode, shouldStop?: () => boolean) : AsyncGenerator<ConvertPathNode[]> {
         // A* multi-path: uses heuristic for efficiency + visitedBorder for yielding multiple paths
         let queue: PriorityQueue<QueueNode> = new PriorityQueue<QueueNode>(
             1000,
             (a: QueueNode, b: QueueNode) => a.cost - b.cost
         );
-        // Map from node index → position in visit order (allows re-visiting via visitedBorder)
-        let visitedMap = new Map<number, number>();
         let visitedCount = 0;
         const fromIdentifier = from.format.mime + `(${from.format.format})`;
         const toIdentifier = to.format.mime + `(${to.format.format})`;
@@ -451,17 +519,34 @@ export class TraversionGraph {
         const skipsPdfText = toFormat.mime === "application/pdf" || [toFormat.category ?? toFormat.mime.split("/")[0]].flat()
             .some(c => c === "image" || c === "video");
         const h0 = this.heuristic(from.format, toFormat);
+        // Position of each node in visit order, or -1. A visited node can only be visited
+        // again by paths that were queued before its last visit, counted in `revisits`.
+        const visitedAt = new Int32Array(this.nodes.length).fill(-1);
+        const queued = new Uint32Array(this.nodes.length);
+        const revisits = new Uint32Array(this.nodes.length);
+        const isClosed = (index: number) => visitedAt[index] >= 0 && revisits[index] === 0;
+        const pathNodes: ConvertPathNode[] = [];
+        let nextReachCheck = FIRST_REACH_CHECK;
+        // The estimate from each format to the target, and its categories as one string
+        const formatInfo = new Map<FileFormat, { hcost: number, categories: string }>();
         queue.add({index: fromIndex, cost: h0, gcost: 0, parent: null, edge: from, depth: 0, visitedBorder: 0});
+        queued[fromIndex]++;
         console.log(`Starting path search from ${from.format.mime}(${from.handler?.name}) to ${to.format.mime}(${to.handler?.name})`);
         let iterations = 0;
         let pathsFound = 0;
         this._searchAborted = false; // reset from any previous call
+        let lastYield = performance.now();
         while (queue.size() > 0) {
             iterations++;
 
-            // Keep the browser responsive: yield to the event loop every YIELD_EVERY steps
-            if (iterations % YIELD_EVERY === 0) {
-                await new Promise(r => setTimeout(r, 0));
+            // Keep the browser responsive
+            if (iterations % 64 === 0 && performance.now() - lastYield > YIELD_AFTER_MS) {
+                await yieldToPage();
+                lastYield = performance.now();
+                if (shouldStop?.()) {
+                    console.log(`Path search stopped after ${iterations} iterations.`);
+                    return;
+                }
             }
             // Hard stop to prevent infinite hang when no route exists
             if (iterations > MAX_SEARCH_ITERATIONS) {
@@ -473,28 +558,40 @@ export class TraversionGraph {
                 console.log(`Path search aborted by user after ${iterations} iterations.`);
                 return;
             }
+            // Stop when nothing in the queue can lead to the target (anymore)
+            if (iterations === nextReachCheck) {
+                nextReachCheck *= 2;
+                const useful = this.findUsefulNodes(toIndex, isClosed);
+                if (!useful.some((isUseful, index) => isUseful && queued[index] > 0)) break;
+            }
             // Get the node with the lowest cost
             let current = queue.poll()!;
-
-            // Skip nodes with Infinity cost (known dead-end descendants)
-            if (!isFinite(current.cost)) continue;
+            if (current === DEAD_NODE) break; // Only failed steps are left
+            queued[current.index]--;
 
             // --- Visited check: allow re-visiting if node was queued before it was first visited ---
-            const visitPos = visitedMap.get(current.index);
-            if (visitPos !== undefined && visitPos < current.visitedBorder) {
-                this.dispatchEvent("skipped", TraversionGraph.reconstructPath(current));
-                continue;
+            const visitPos = visitedAt[current.index];
+            if (visitPos >= 0) {
+                if (visitPos < current.visitedBorder) {
+                    if (this.listeners.length > 0) this.dispatchEvent("skipped", TraversionGraph.reconstructPath(current));
+                    continue;
+                }
+                revisits[current.index]--;
             }
+            // The path may have been queued before its first steps failed
+            const deadEndStep = this.findDeadEndStep(current);
 
             if (current.index === toIndex) {
+                if (deadEndStep === "failed") continue;
                 // Reconstruct the full path from parent pointers
                 const path = TraversionGraph.reconstructPath(current);
                 // Return the path of handlers and formats to get from the input format to the output format
                 const logString = `${iterations} with cost ${current.gcost.toFixed(3)}: ${path.map(p => p.handler.name + "(" + p.format.mime + ")").join(" → ")}`;
                 console.log(`Found path at iteration ${logString}`);
                 this.dispatchEvent("found", path);
-                yield path;
                 pathsFound++;
+                yield path;
+                lastYield = performance.now();
                 continue;
             }
 
@@ -504,9 +601,13 @@ export class TraversionGraph {
                 && /^(audio|video)\//.test(current.parent?.edge?.format.mime ?? "");
 
             // Mark current node as visited
-            if (!isPlayerPage) visitedMap.set(current.index, visitedCount++);
-            this.dispatchEvent("searching", TraversionGraph.reconstructPath(current));
+            if (!isPlayerPage) {
+                visitedAt[current.index] = visitedCount++;
+                revisits[current.index] = queued[current.index];
+            }
+            if (this.listeners.length > 0) this.dispatchEvent("searching", TraversionGraph.reconstructPath(current));
 
+            const adaptiveCosts = new Map<string, number>();
             this.nodes[current.index].edges.forEach(edgeIndex => {
                 let edge = this.edges[edgeIndex];
                 if (isPlayerPage && (edge.to.index !== toIndex || edge.handler === "pandoc")) return;
@@ -514,13 +615,23 @@ export class TraversionGraph {
                 if (skipsPdfText && edge.handler === "pdfToText") return;
 
                 // Multi-path: visited border check
-                const visitPos = visitedMap.get(edge.to.index);
-                if (visitPos !== undefined && visitPos < current.visitedBorder) return;
+                const visitPos = visitedAt[edge.to.index];
+                if (visitPos >= 0 && visitPos < current.visitedBorder) return;
 
-                const handler = this.handlerMap.get(edge.handler);
-                if (!handler) return; // If the handler for this edge is not found, skip it
-
-                const childEdge: ConvertPathNode = {handler: handler, format: edge.to.format};
+                // Paths share the node of a step, since long searches queue millions of them
+                let childEdge = pathNodes[edgeIndex];
+                if (!childEdge) {
+                    const handler = this.handlerMap.get(edge.handler);
+                    if (!handler) return; // If the handler for this edge is not found, skip it
+                    childEdge = pathNodes[edgeIndex] = {handler: handler, format: edge.to.format};
+                }
+                // Failed steps stay in the queue without their path: what is in there decides between
+                // paths of equal cost, and with that which paths come later
+                if (edge.cost === Infinity || deadEndStep === "failed"
+                    || deadEndStep?.next.get(TraversionGraph.stepKey(edge.handler, edge.to.format))?.failed) {
+                    queue.add(DEAD_NODE);
+                    return;
+                }
                 const childNode: QueueNode = {
                     index: edge.to.index,
                     cost: 0, // placeholder, set below
@@ -530,12 +641,23 @@ export class TraversionGraph {
                     depth: current.depth + 1,
                     visitedBorder: visitedCount
                 };
-                const adaptiveCost = this.calculateAdaptiveCostFromNode(childNode);
+                let info = formatInfo.get(edge.to.format);
+                if (!info) {
+                    const { category, mime } = edge.to.format;
+                    info = { hcost: this.heuristic(edge.to.format, toFormat), categories: String(category || mime.split("/")[0]) };
+                    formatInfo.set(edge.to.format, info);
+                }
+                // It depends only on the categories, which many steps from here share
+                let adaptiveCost = adaptiveCosts.get(info.categories);
+                if (adaptiveCost === undefined) {
+                    adaptiveCost = this.calculateAdaptiveCostFromNode(childNode);
+                    adaptiveCosts.set(info.categories, adaptiveCost);
+                }
                 const gcost = current.gcost + edge.cost + adaptiveCost;
-                const hcost = this.heuristic(edge.to.format, toFormat);
                 childNode.gcost = gcost;
-                childNode.cost = gcost + hcost;
+                childNode.cost = gcost + info.hcost;
                 queue.add(childNode);
+                queued[edge.to.index]++;
             });
             if (iterations % LOG_FREQUENCY === 0) {
                 console.log(`Still searching... Iterations: ${iterations}, Paths found: ${pathsFound}, Queue length: ${queue.size()}`);
@@ -546,43 +668,12 @@ export class TraversionGraph {
         console.log(`Path search completed. Total iterations: ${iterations}, Total paths found: ${pathsFound}`);
     }
 
-    private static pathNodesMatch(a: ConvertPathNode, b: ConvertPathNode): boolean {
-        return a === b
-            || (a.handler.name === b.handler.name
-                && a.format.mime === b.format.mime
-                && a.format.format === b.format.format);
-    }
-
     /**
      * Calculates adaptive cost by walking the parent-pointer chain of a QueueNode.
      * Avoids allocating a full path array on every edge expansion.
      */
     private calculateAdaptiveCostFromNode(node: QueueNode): number {
         const pathLength = node.depth + 1;
-
-        // --- Dead-end check: walk the parent chain and compare against each dead end ---
-        for (const deadEnd of this.temporaryDeadEnds) {
-            if (pathLength < deadEnd.length) continue; // path too short to match
-            // We need to compare the FIRST deadEnd.length nodes of the path.
-            // Collect them by walking back from node and taking the first deadEnd.length elements.
-            // Since we walk back from the end, build a small temporary array of just the prefix we need.
-            let isDeadEnd = true;
-            // Walk back to the start to get path in order for the prefix check
-            let current: QueueNode | null = node;
-            // Collect the full path into a reusable array (only the edges/ConvertPathNodes)
-            const pathNodes: ConvertPathNode[] = new Array(pathLength);
-            let idx = pathLength - 1;
-            while (current) {
-                pathNodes[idx--] = current.edge!;
-                current = current.parent;
-            }
-            for (let i = 0; i < deadEnd.length; i++) {
-                if (TraversionGraph.pathNodesMatch(pathNodes[i], deadEnd[i])) continue;
-                isDeadEnd = false;
-                break;
-            }
-            if (isDeadEnd) return Infinity;
-        }
 
         // --- Category adaptive cost: walk parent chain in reverse (already tail-first) ---
         // Build categories array in reverse order from parent chain for backward matching

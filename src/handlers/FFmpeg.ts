@@ -484,6 +484,11 @@ class FFmpegHandler implements FormatHandler {
       console.info(`[ffmpeg] ${inputFiles[0].name} → ${outputFormat.format}: ${copyArgs.join(" ")}`);
     }
 
+    // A file with nothing in it isn't a result, e.g. from a video that can't be decoded
+    if (stdout.includes("Output file is empty, nothing was encoded")) {
+      throw "Nothing was encoded.";
+    }
+
     if (stdout.includes("Conversion failed!\n")) {
 
       const oldArgs = args ? args : []

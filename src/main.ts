@@ -21,6 +21,9 @@ import { generateSubtitles } from "./subtitle-generator.js";
 import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
 import { FinalError, categoriesOf } from "./utils/final-error.ts";
+import { getBrokenFileReason, needsIntactFile } from "./utils/broken-file.ts";
+import { RouteAttempts } from "./utils/route-attempts.ts";
+import { yieldToPage } from "./utils/yield-to-page.ts";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
 import { refreshVoices, savedVoice, showVoice } from "./tts-voices.ts";
 import { createImageEditor } from "./photocraft-editor.ts";
@@ -2108,6 +2111,43 @@ if (ui.clearOutputBtn) {
 }
 
 let deadEndHashes: Set<string>;
+/** What the routes tried for the current conversion have shown */
+let _attempts = new RouteAttempts();
+
+/** Failed routes and time (see RouteAttempts) after which a search ends without a result */
+const MIN_FAILED_ROUTES = 20;
+const SEARCH_LIMIT_MS = 30_000;
+/** The same for files that no tool could read so far */
+const UNREAD_LIMIT_MS = 6_000;
+
+function isSearchOverLimit(): boolean {
+  return _attempts.failures >= MIN_FAILED_ROUTES
+    && _attempts.usedMs > (_attempts.inputWasRead ? SEARCH_LIMIT_MS : UNREAD_LIMIT_MS);
+}
+
+/** Least time between redraws while routes are tried, so that the buttons can be clicked */
+const POPUP_REDRAW_MS = 200;
+let _popupDrawnAt = 0;
+let _popupTimer: ReturnType<typeof setTimeout> | undefined;
+
+function drawProgressPopup(html: string) {
+  clearTimeout(_popupTimer);
+  const draw = () => {
+    _popupDrawnAt = performance.now();
+    ui.popupBox.innerHTML = html;
+  };
+  const wait = _popupDrawnAt + POPUP_REDRAW_MS - performance.now();
+  if (wait <= 0) draw();
+  else _popupTimer = setTimeout(draw, wait);
+}
+
+let _pageShownAt = 0;
+/** Waits until the page has been redrawn, or just handles clicks if that was a moment ago */
+async function letPageUpdate() {
+  if (document.hidden || performance.now() - _pageShownAt < 100) return yieldToPage();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  _pageShownAt = performance.now();
+}
 /** Number of routes tried in the last search — used for failure UI */
 let _lastSearchRoutesTried = 0;
 
@@ -2458,10 +2498,10 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
   const cancelButtons = _inBatchMode
     ? `<button onclick="window._skipCurrentFile()">Skip File</button> <button onclick="window._cancelActiveConversion()">Cancel All</button>`
     : `<button onclick="window._cancelActiveConversion()">Cancel</button>`;
-  ui.popupBox.innerHTML = `<h2>Converting...</h2>
+  drawProgressPopup(`<h2>Converting...</h2>
     <p>Trying <b>${pathString}</b>...</p>
     <p id="convert-elapsed" class="search-status"></p>
-    ${cancelButtons}`;
+    ${cancelButtons}`);
 
   const timerInterval = setInterval(() => {
     const el = document.getElementById("convert-elapsed");
@@ -2473,7 +2513,14 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
   }, 1000);
 
   setSvgTraceTarget(path[path.length - 1].format);
-  for (let i = 0; i < path.length - 1; i ++) {
+  _attempts.startAttempt();
+  // Start from the last step that an earlier route already did
+  let firstStep = 0;
+  for (let len = path.length - 1; len >= 2 && firstStep === 0; len--) {
+    const known = _attempts.resultOf(hashPath(path, len));
+    if (known) [files, firstStep] = [known, len - 1];
+  }
+  for (let i = firstStep; i < path.length - 1; i ++) {
     const handler = path[i + 1].handler;
     try {
       let supportedFormats = window.supportedFormatCache.get(handler.name);
@@ -2501,14 +2548,18 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
             })
           : handler.doConvert(files, inputFormat, path[i + 1].format),
         // Ensure that we wait long enough for the UI to update
-        new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        letPageUpdate()
       ]))[0];
       window._activeConversionHandler = null;
       if (!files.length) throw "No files produced.";
       if (files.some(c => !c.bytes.length)) throw "Output is empty.";
+      _attempts.stepDone(i, handler.name, path[i].format, path[i + 1].format);
+      if (i < path.length - 2) _attempts.keep(hashPath(path, i + 2), files);
     } catch (e) {
       window._activeConversionHandler = null;
       clearInterval(timerInterval);
+      clearTimeout(_popupTimer);
+      _attempts.endAttempt();
 
       // If the user cancelled, don't register as a dead end
       if (_conversionCancelled) return null;
@@ -2529,14 +2580,15 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
       const deadEndPath = path.slice(0, i + 2);
       deadEndHashes.add(hashPath(deadEndPath, deadEndPath.length));
       window.traversionGraph.addDeadEndPath(deadEndPath);
+      _attempts.failures++;
 
       const retryButtons = _inBatchMode
         ? `<button onclick="window._skipCurrentFile()">Skip File</button> <button onclick="window._cancelActiveConversion()">Cancel All</button>`
         : `<button onclick="window._cancelActiveConversion()">Cancel</button>`;
-      ui.popupBox.innerHTML = `<h2>Finding conversion route...</h2>
+      drawProgressPopup(`<h2>Finding conversion route...</h2>
         <p id="convert-search-status" class="search-status">Looking for a valid path...</p>
-        ${retryButtons}`;
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        ${retryButtons}`);
+      await letPageUpdate();
 
       return null;
 
@@ -2544,6 +2596,7 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
   }
 
   clearInterval(timerInterval);
+  clearTimeout(_popupTimer);
   return { files, path };
 
 }
@@ -2558,6 +2611,8 @@ window.tryConvertByTraversing = async function (
   _conversionCancelled = false;
   _finalFailure = null;
   _lastSearchRoutesTried = 0;
+  _attempts = new RouteAttempts();
+  _popupDrawnAt = 0;
 
   const impossible = getImpossibleReason(from.format, to.format);
   if (impossible) {
@@ -2601,7 +2656,10 @@ window.tryConvertByTraversing = async function (
   }
 
   // Live listener: update popup with the path currently being explored
+  let shownAt = 0;
   const searchListener = (state: string, path: ConvertPathNode[]) => {
+    if (performance.now() - shownAt < 100) return;
+    shownAt = performance.now();
     const pathEl = document.getElementById("convert-search-path");
     if (!pathEl) return;
     if (state === "searching") {
@@ -2614,7 +2672,9 @@ window.tryConvertByTraversing = async function (
 
   let result = null;
   _lastSearchRoutesTried = 0;
-  for await (const path of window.traversionGraph.searchPath(from, to)) {
+  let firstPath: ConvertPathNode[] | null = null;
+  const shouldStop = () => _conversionCancelled || isSearchOverLimit();
+  for await (const path of window.traversionGraph.searchPath(from, to, shouldStop)) {
     // In advanced mode, skip paths whose final handler doesn't match the
     // user's selected output handler.
     if (!simpleMode && to.handler && path.at(-1)?.handler.name !== to.handler.name) continue;
@@ -2623,17 +2683,39 @@ window.tryConvertByTraversing = async function (
     if (path.at(-1)?.handler === to.handler) {
       path[path.length - 1] = to;
     }
+    firstPath ??= path;
     const convertResult = await attemptConvertPath(files, path);
     if (_conversionCancelled || _finalFailure) break; // user cancelled, or no route can work
     if (convertResult) {
       result = convertResult;
       break;
     }
+    if (_attempts.failures >= 3 && !_attempts.inputWasRead && needsIntactFile(from.format)) {
+      const reason = getBrokenFileReason(files, from.format);
+      if (reason) {
+        // The first route is fine for other files
+        _finalFailure = { message: reason, path: firstPath };
+        break;
+      }
+    }
+    if (isSearchOverLimit()) break;
     // Path failed — dead end is already registered by attemptConvertPath,
     // the running generator will respect it on subsequent expansions.
   }
 
   window.traversionGraph.removePathEventListener(searchListener);
+  clearTimeout(_popupTimer);
+  if (!result && !_conversionCancelled && !_finalFailure && _attempts.failures > 0 && !_attempts.inputWasRead) {
+    let message = getBrokenFileReason(files, from.format);
+    if (!message && _attempts.failures >= MIN_FAILED_ROUTES && needsIntactFile(from.format)) {
+      message = files.length === 1
+        ? `No tool could read ${files[0].name}. It may be damaged or protected with a password.`
+        : "No tool could read these files. One of them may be damaged or protected with a password.";
+    }
+    if (message) _finalFailure = { message, path: firstPath };
+  }
+  if (_finalFailure) _failureReasons.add(_finalFailure.message);
+  _attempts = new RouteAttempts(); // frees the kept files
   return result;
 }
 

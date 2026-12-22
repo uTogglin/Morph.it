@@ -54,6 +54,9 @@ jobs:
       - name: Test common conversion routes
         run: bun test test/commonFormats.test.ts
 
+      - name: Test failed routes
+        run: bun test test/failedRoutes.test.ts
+
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v4

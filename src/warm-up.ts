@@ -14,7 +14,6 @@ const SEARCH_MS = 200;
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** The current plan. Older ones stop at their next step. */
 let current: symbol | null = null;
-let searching = false;
 /** Handlers that were started here. Each gets one go. */
 const started = new Set<FormatHandler>();
 
@@ -44,15 +43,10 @@ async function findHandlers(
   if (await canTryWebCodecs(from, to)) return needsFFmpeg(from.format, to.format) ? handlers.filter(h => h.name === "FFmpeg") : [];
 
   const graph = window.traversionGraph;
-  const limit = setTimeout(() => graph.abortSearch(), SEARCH_MS);
-  searching = true;
-  try {
-    for await (const path of graph.searchPath(from, to)) {
-      if (simpleMode || path.at(-1)?.handler.name === to.handler.name) return path.slice(1).map(node => node.handler);
-    }
-  } finally {
-    clearTimeout(limit);
-    searching = false;
+  // Not with abortSearch(), which would also end the search of a conversion that started meanwhile
+  const plan = current, end = performance.now() + SEARCH_MS;
+  for await (const path of graph.searchPath(from, to, () => current !== plan || performance.now() > end)) {
+    if (simpleMode || path.at(-1)?.handler.name === to.handler.name) return path.slice(1).map(node => node.handler);
   }
   return [];
 }
@@ -70,7 +64,6 @@ export const isWarmingUp = () => current !== null;
 export function cancelWarmUp() {
   clearTimeout(timer);
   current = null;
-  if (searching) window.traversionGraph.abortSearch();
 }
 
 export function planWarmUp(...[from, to, ...rest]: Parameters<typeof findHandlers>) {
