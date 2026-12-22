@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import { viteStaticCopy } from "vite-plugin-static-copy";
 import tsconfigPaths from "vite-tsconfig-paths";
+import pages from "./buildPages.js";
 
 // Everything that decides FFmpeg's format list, so that an older cache.json isn't used (see ffmpeg-cache.ts)
 const ffmpegFormatsKey = createHash("sha256");
@@ -29,6 +30,7 @@ export default defineConfig({
     format: "es",
   },
   plugins: [
+    pages(),
     viteStaticCopy({
       targets: [
         {

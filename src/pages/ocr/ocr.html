@@ -1,0 +1,140 @@
+  <section id="ocr-page" class="tool-page hidden">
+    <div class="tool-page-header">
+      <h2>OCR</h2>
+    </div>
+    <div id="ocr-layout">
+      <!-- Toolbar: file input + language + extract -->
+      <div class="ocr-toolbar">
+        <div id="ocr-drop-area" class="ocr-file-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          <span id="ocr-drop-text">Choose file or drop here</span>
+        </div>
+        <select id="ocr-lang" class="sm-select ocr-lang-select">
+          <option value="eng" selected>English</option>
+          <option value="spa">Spanish</option>
+          <option value="fra">French</option>
+          <option value="deu">German</option>
+          <option value="ita">Italian</option>
+          <option value="por">Portuguese</option>
+          <option value="rus">Russian</option>
+          <option value="jpn">Japanese</option>
+          <option value="kor">Korean</option>
+          <option value="chi_sim">Chinese (Simplified)</option>
+          <option value="chi_tra">Chinese (Traditional)</option>
+          <option value="ara">Arabic</option>
+          <option value="hin">Hindi</option>
+          <option value="pol">Polish</option>
+        </select>
+        <button id="ocr-extract-btn" class="ocr-extract-btn disabled">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect><circle cx="17.5" cy="17.5" r="3.5"></circle></svg>
+          Extract Text
+        </button>
+        <button class="ocr-settings-btn tool-page-settings-link" data-open-panel="ocr" title="Settings">
+          <svg width="18" height="18"><use href="#icon-gear"/></svg>
+        </button>
+      </div>
+
+      <!-- Progress bar (spans full width) -->
+      <div id="ocr-progress" class="ocr-progress-bar hidden">
+        <div class="speech-progress-bar"><div class="speech-progress-fill"></div></div>
+        <span class="speech-progress-text">Processing...</span>
+      </div>
+
+      <!-- Main content: two panes -->
+      <div class="ocr-panes">
+        <!-- Left pane: source preview -->
+        <div class="ocr-source-pane">
+          <div id="ocr-empty-state" class="ocr-empty-state">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.3">
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+              <circle cx="8.5" cy="8.5" r="1.5"></circle>
+              <polyline points="21 15 16 10 5 21"></polyline>
+            </svg>
+            <span>Upload an image or PDF to preview</span>
+          </div>
+          <div id="ocr-preview" class="ocr-preview hidden">
+            <img id="ocr-preview-img" alt="Uploaded file preview">
+          </div>
+          <div id="ocr-pdf-preview" class="ocr-pdf-preview hidden"></div>
+        </div>
+
+        <!-- Right pane: output -->
+        <div class="ocr-result-pane">
+          <div class="ocr-result-header">
+            <span class="speech-stt-output-label">Extracted Text</span>
+            <div class="sum-output-actions">
+              <button id="ocr-copy-btn" class="speech-copy-btn">
+                <svg width="14" height="14"><use href="#icon-copy"/></svg>
+                Copy
+              </button>
+              <button id="ocr-download-btn" class="speech-copy-btn">
+                <svg width="14" height="14"><use href="#icon-download"/></svg>
+                Download
+              </button>
+              <button id="ocr-read-aloud-btn" class="speech-copy-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                Read Aloud
+              </button>
+            </div>
+          </div>
+          <textarea id="ocr-result" class="speech-textarea ocr-result-textarea" placeholder="Extracted text will appear here..." readonly></textarea>
+
+          <!-- Read Aloud: TTS progress (inline) -->
+          <div id="ocr-tts-progress" class="speech-progress hidden">
+            <div class="speech-progress-bar"><div class="speech-progress-fill"></div></div>
+            <span class="speech-progress-text">Loading TTS model...</span>
+            <p class="speech-freeze-warning hidden">The page may become unresponsive while generating — this is normal.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Read Aloud fullscreen overlay -->
+    <div id="ocr-tts-overlay" class="ocr-tts-overlay hidden">
+      <!-- Main scrollable text body -->
+      <div class="ocr-tts-body">
+        <div id="ocr-word-display" class="speech-word-display ocr-tts-word-display"></div>
+      </div>
+
+      <!-- Bottom bar: current sentence + controls -->
+      <div class="ocr-tts-bottom">
+        <div id="ocr-tts-sentence" class="ocr-tts-sentence"></div>
+        <div class="ocr-tts-controls">
+          <button id="ocr-tts-close" class="ocr-tts-close-btn" title="Try Another">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+            Try Another
+          </button>
+          <div class="ocr-tts-transport">
+            <button id="ocr-skip-back" class="speech-player-btn" title="Back 10s">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+              <span class="speech-skip-label">10</span>
+            </button>
+            <button id="ocr-play-btn" class="speech-play-btn" title="Play/Pause"></button>
+            <button id="ocr-skip-forward" class="speech-player-btn" title="Forward 10s">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+              <span class="speech-skip-label">10</span>
+            </button>
+          </div>
+          <button id="ocr-download-audio-btn" class="ocr-download-audio-btn" title="Download Audio">
+            <svg width="16" height="16"><use href="#icon-download"/></svg>
+            Download Audio
+          </button>
+        </div>
+        <div class="speech-player-seek-row ocr-tts-seek">
+          <span id="ocr-time-current" class="speech-time-label">0:00</span>
+          <div id="ocr-seek-bar" class="speech-seek-bar">
+            <div id="ocr-seek-fill" class="speech-seek-fill"></div>
+            <div id="ocr-seek-thumb" class="speech-seek-thumb"></div>
+          </div>
+          <span id="ocr-time-duration" class="speech-time-label">0:00</span>
+        </div>
+      </div>
+      <audio id="ocr-tts-audio" preload="auto"></audio>
+    </div>
+
+    <input id="ocr-file-input" type="file" accept="image/*,.pdf" style="display:none">
+  </section>

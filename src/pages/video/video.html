@@ -1,0 +1,140 @@
+  <section id="editor-page" class="page hidden" style="visibility:hidden" aria-label="Video editor">
+    <nav id="ve-rail" class="ve-rail" aria-label="Tools">
+      <div class="ve-rail-end">
+        <button id="ve-menu-btn" class="ve-rail-button" data-icon="menu" title="Project menu" aria-label="Project menu" aria-haspopup="menu"></button>
+        <button id="ve-back-btn" class="ve-back" data-icon="back" title="Back to Morph.it">Morph.it</button>
+      </div>
+    </nav>
+    <div id="ve-list" class="ve-list" role="navigation" aria-label="Categories"></div>
+    <section id="ve-panel" class="ve-panel">
+      <h2 id="ve-panel-title"></h2>
+      <div id="ve-panel-tabs" class="ve-tabs" role="tablist"></div>
+      <div id="editor-inspector-body" class="ve-panel-body"></div>
+    </section>
+
+    <section class="ve-preview" aria-label="Preview">
+      <div class="editor-preview-canvas-area">
+        <div id="ve-stage" class="ve-stage"><canvas id="editor-preview-canvas"></canvas></div>
+        <div id="editor-drop-hint" class="editor-drop-hint">
+          <p>Open media to start editing</p>
+          <button class="ve-button ve-button-primary" id="editor-drop-hint-open">Browse files</button>
+        </div>
+      </div>
+      <input id="ve-scrub" class="ve-scrub" type="range" min="0" max="1" step="any" value="0" aria-label="Position">
+      <div class="ve-controls">
+        <span id="editor-current-time" class="ve-time">00:00:00<small>.000</small></span>
+        <div class="ve-transport">
+          <button id="ve-prev-btn" data-icon="previous" title="Previous frame (←)"></button>
+          <button id="editor-play-btn" data-icon="play" title="Play (Space)"></button>
+          <button id="editor-pause-btn" data-icon="pause" title="Pause (Space)"></button>
+          <button id="ve-next-btn" data-icon="next" title="Next frame (→)"></button>
+        </div>
+        <div class="ve-controls-end">
+          <button id="ve-aspect-btn" class="ve-aspect" data-icon="chevron" title="Aspect ratio" aria-haspopup="menu"><span>16:9</span></button>
+          <button id="ve-volume-btn" data-icon="volume" title="Preview volume" aria-haspopup="true"></button>
+          <button id="editor-video-fs-btn" data-icon="expand" title="Preview in full screen"></button>
+          <button id="ve-popout-btn" data-icon="popOut" title="Preview in its own window"></button>
+        </div>
+      </div>
+    </section>
+
+    <div class="ve-toolbar" role="toolbar" aria-label="Edit">
+      <button id="ve-undo-btn" data-icon="undo" title="Undo (Ctrl+Z)"></button>
+      <button id="ve-redo-btn" data-icon="redo" title="Redo (Ctrl+Y)"></button>
+      <button id="ve-delete-btn" data-icon="trash" title="Delete (Del)"></button>
+      <span class="ve-gap"></span>
+      <button id="ve-split-btn" data-icon="cut" title="Split at the playhead (S)"></button>
+      <button id="ve-rotate-btn" data-icon="rotate" title="Rotate clip"></button>
+      <button id="ve-crop-btn" data-icon="crop" title="Crop"></button>
+      <button id="ve-color-btn" data-icon="color" title="Color adjustments"></button>
+      <button id="ve-properties-btn" data-icon="properties" title="Clip properties"></button>
+      <span class="ve-gap"></span>
+      <button id="ve-wizard-btn" data-icon="wizard" title="Add transitions to all cuts"></button>
+      <button id="ve-marker-btn" data-icon="marker" title="Add or remove a marker (M)"></button>
+      <button id="editor-export-btn" class="ve-export">Export</button>
+    </div>
+
+    <section class="ve-timeline" aria-label="Timeline">
+      <canvas id="editor-timeline-canvas" tabindex="0" aria-label="Timeline. Up and down select clips, left and right move the playhead."></canvas>
+      <div id="ve-track-headers" class="ve-track-headers"></div>
+      <button id="ve-add-track-btn" class="ve-add-track" data-icon="addTrack" title="Add track" aria-haspopup="menu"></button>
+      <div id="editor-empty-timeline" class="editor-empty-timeline">Add videos and sounds, or drop them here.</div>
+    </section>
+
+    <footer class="ve-bottom">
+      <div class="ve-scale">
+        <span>Scale:</span>
+        <button id="editor-zoom-out-btn" data-icon="hillsSmall" title="Zoom out (Ctrl+wheel)"></button>
+        <input id="ve-scale" type="range" min="0" max="1" step="0.001" aria-label="Scale of the timeline">
+        <button id="editor-zoom-in-btn" data-icon="hillsLarge" title="Zoom in (Ctrl+wheel)"></button>
+      </div>
+      <span class="ve-length">Project length: <span id="editor-duration">00:00</span></span>
+      <button id="ve-notices-btn" class="ve-notices" data-icon="bell" aria-haspopup="true"><span>Notices</span></button>
+    </footer>
+    <button id="ve-sheet-close" class="ve-sheet-close" data-icon="close" title="Close panel"></button>
+    <div id="ve-status" class="ve-hidden-text" role="status"></div>
+
+    <!-- Keybindings modal -->
+    <div id="editor-keybinds-modal" class="editor-modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="editor-modal">
+        <div class="editor-modal-header">
+          <span class="editor-modal-title">Keyboard Shortcuts</span>
+          <button id="editor-keybinds-close" class="editor-modal-close" title="Close">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="editor-modal-body">
+          <table class="editor-keybinds-table">
+            <thead><tr><th>Action</th><th>Key</th></tr></thead>
+            <tbody>
+              <tr><td>Play / Pause</td><td><kbd>Space</kbd></td></tr>
+              <tr><td>Split clip at playhead</td><td><kbd>S</kbd></td></tr>
+              <tr><td>Delete selected clip(s)</td><td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td></tr>
+              <tr><td>Step back 1 frame</td><td><kbd>←</kbd></td></tr>
+              <tr><td>Step forward 1 frame</td><td><kbd>→</kbd></td></tr>
+              <tr><td>Step back 10 frames</td><td><kbd>Shift</kbd> + <kbd>←</kbd></td></tr>
+              <tr><td>Step forward 10 frames</td><td><kbd>Shift</kbd> + <kbd>→</kbd></td></tr>
+              <tr><td>Undo</td><td><kbd>Ctrl</kbd> + <kbd>Z</kbd></td></tr>
+              <tr><td>Redo</td><td><kbd>Ctrl</kbd> + <kbd>Y</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd></td></tr>
+              <tr><td>Add or remove a marker</td><td><kbd>M</kbd></td></tr>
+              <tr><td>Duplicate selected clip</td><td><kbd>Ctrl</kbd> + <kbd>D</kbd></td></tr>
+              <tr><td>Go to start / end</td><td><kbd>Home</kbd> / <kbd>End</kbd></td></tr>
+              <tr><td>Select previous / next clip</td><td><kbd>↑</kbd> / <kbd>↓</kbd></td></tr>
+              <tr><td>Show shortcuts</td><td><kbd>?</kbd></td></tr>
+            </tbody>
+          </table>
+          <div class="editor-keybinds-section">Timeline</div>
+          <table class="editor-keybinds-table">
+            <tbody>
+              <tr><td>Seek to position</td><td>Click anywhere on timeline</td></tr>
+              <tr><td>Zoom in / out</td><td><kbd>Ctrl</kbd> + Scroll</td></tr>
+              <tr><td>Scroll horizontally</td><td>Scroll wheel</td></tr>
+              <tr><td>Scroll vertically</td><td><kbd>Shift</kbd> + Scroll</td></tr>
+              <tr><td>Trim clip start / end</td><td>Drag clip edge handles</td></tr>
+              <tr><td>Move clip</td><td>Drag it, also to another track</td></tr>
+              <tr><td>New track</td><td>Drag a clip past the last track of its kind</td></tr>
+              <tr><td>Clip options</td><td>Right-click the clip</td></tr>
+              <tr><td>Select several clips</td><td><kbd>Shift</kbd> + Click</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Export progress overlay (hidden until export starts) -->
+    <div id="editor-export-progress" class="editor-export-overlay hidden">
+      <div class="editor-export-dialog">
+        <div class="editor-export-title">Exporting…</div>
+        <div class="editor-export-track">
+          <div id="editor-export-bar" class="editor-export-bar" style="width:0%"></div>
+        </div>
+        <div class="editor-export-footer">
+          <span id="editor-export-pct">0%</span>
+          <button id="editor-export-cancel-btn" class="editor-btn">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hidden file input for opening media -->
+    <input id="editor-file-input" type="file" accept="video/*,audio/*,.mkv,.ts,.mts,.m2ts,.flac,.opus" multiple style="display:none">
+  </section>

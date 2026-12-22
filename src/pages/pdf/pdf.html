@@ -1,0 +1,281 @@
+  <section id="pdf-editor-page" class="tool-page hidden">
+    <div class="tool-page-header">
+      <h2>PDF Editor</h2>
+    </div>
+
+    <p id="pde-error" class="pde-error" role="alert" hidden></p>
+
+    <!-- Upload state -->
+    <div id="pde-upload" class="pde-upload-card">
+      <div id="pde-drop-area" class="pde-drop-zone">
+        <div class="pde-drop-icon">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+          </svg>
+        </div>
+        <span id="pde-drop-text" class="pde-drop-title">Drop one or more PDFs here, or click to browse</span>
+        <span class="pde-drop-formats">Edit, sign, redact, merge, and organize pages</span>
+      </div>
+    </div>
+
+    <!-- Editor (hidden until PDF loaded) -->
+    <div id="pde-editor" class="hidden">
+      <!-- Toolbar -->
+      <div class="pde-toolbar">
+        <div class="pde-toolbar-group">
+          <button class="pde-tool-btn active" data-pde-tool="select" title="Select">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
+            <span>Select</span>
+          </button>
+          <button class="pde-tool-btn" data-pde-tool="text" title="Add Text">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"></polyline><line x1="9" y1="20" x2="15" y2="20"></line><line x1="12" y1="4" x2="12" y2="20"></line></svg>
+            <span>Text</span>
+          </button>
+          <button class="pde-tool-btn" data-pde-tool="draw" title="Draw / Sign">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"></path><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"></path><path d="M2 2l7.586 7.586"></path><circle cx="11" cy="11" r="2"></circle></svg>
+            <span>Draw</span>
+          </button>
+          <button class="pde-tool-btn" data-pde-tool="highlight" title="Highlight">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.37 2.63a1 1 0 0 1 1.41 0l1.59 1.59a1 1 0 0 1 0 1.41L9.41 17.59 4 22l4.41-5.41L18.37 2.63z"/><path d="M14 6l4 4"/></svg>
+            <span>Highlight</span>
+          </button>
+          <button class="pde-tool-btn" data-pde-tool="redact" title="Redact">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" fill="currentColor" stroke="currentColor"/><line x1="7" y1="12" x2="17" y2="12" stroke="var(--bg)" stroke-width="3"/></svg>
+            <span>Redact</span>
+          </button>
+          <button class="pde-tool-btn" data-pde-tool="image" title="Add Image">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+            <span>Image</span>
+          </button>
+        </div>
+        <div class="pde-toolbar-sep"></div>
+        <div class="pde-toolbar-group">
+          <button id="pde-undo" class="pde-tool-btn" title="Undo" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+          </button>
+          <button id="pde-redo" class="pde-tool-btn" title="Redo" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+          </button>
+          <button id="pde-delete-obj" class="pde-tool-btn" title="Delete selected" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+          </button>
+        </div>
+        <div class="pde-toolbar-spacer"></div>
+        <button id="pde-fullscreen" class="pde-tool-btn" title="Fullscreen">
+          <svg id="pde-fs-enter-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+          <svg id="pde-fs-exit-icon" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3"></path><path d="M21 8h-3a2 2 0 0 1-2-2V3"></path><path d="M3 16h3a2 2 0 0 1 2 2v3"></path><path d="M16 21v-3a2 2 0 0 1 2-2h3"></path></svg>
+        </button>
+        <button id="pde-export-images" class="pde-download-btn pde-export-images-btn" title="Export all images from PDF">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+          <span>Export Images</span>
+        </button>
+        <button id="pde-download" class="pde-download-btn" title="Download PDF">
+          <svg width="16" height="16"><use href="#icon-download"/></svg>
+          <span>Download</span>
+        </button>
+      </div>
+
+      <!-- Workspace: 3-column layout -->
+      <div class="pde-workspace">
+        <!-- Left sidebar: Page thumbnails -->
+        <aside id="pde-pages-panel" class="pde-sidebar pde-sidebar-left" aria-label="Pages">
+          <div class="pde-pages-head">
+            <span id="pde-pages-count" role="status">Pages</span>
+            <button id="pde-pages-add" class="pde-icon-btn" title="Add pages" aria-label="Add pages" aria-haspopup="true" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button id="pde-pages-more" class="pde-icon-btn" title="More page actions" aria-label="More page actions" aria-haspopup="true" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></svg></button>
+            <button id="pde-pages-close" class="pde-icon-btn" title="Close" aria-label="Close page list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          </div>
+          <div id="pde-add-menu" class="pde-menu" hidden>
+            <label>Add
+              <select id="pde-add-where">
+                <option value="end">at the end</option>
+                <option value="after">after this page</option>
+                <option value="start">at the start</option>
+              </select>
+            </label>
+            <button data-page-act="files">PDF files…</button>
+            <button data-page-act="images">Images as pages…</button>
+            <button data-page-act="blank">Blank page</button>
+          </div>
+          <div id="pde-more-menu" class="pde-menu" hidden>
+            <form id="pde-range-form"><input id="pde-range" type="text" placeholder="1-3, 7, 10-" aria-label="Pages to select" autocomplete="off"><button>Select</button></form>
+            <button data-page-act="all">Select all pages</button>
+            <hr>
+            <button data-page-act="up">Move up</button>
+            <button data-page-act="down">Move down</button>
+            <button data-page-act="extract">Extract selected…</button>
+            <hr>
+            <button data-page-act="watermark">Watermark…</button>
+            <button data-page-act="close">Close PDF</button>
+          </div>
+          <div class="pde-pages-bar" role="toolbar" aria-label="Selected pages">
+            <button class="pde-icon-btn" data-page-act="left" title="Rotate left" aria-label="Rotate selected pages left"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4v6h6"/><path d="M3.5 10a9 9 0 1 1-.4 5"/></svg></button>
+            <button class="pde-icon-btn" data-page-act="right" title="Rotate right" aria-label="Rotate selected pages right"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4v6h-6"/><path d="M20.5 10a9 9 0 1 0 .4 5"/></svg></button>
+            <button class="pde-icon-btn" data-page-act="delete" title="Delete pages" aria-label="Delete selected pages"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
+          </div>
+          <div class="pde-thumb-list" id="pde-thumbnails" role="listbox" aria-multiselectable="true" aria-label="Pages"></div>
+          <div id="pde-merge-list" class="pde-merge-list" role="group" aria-label="Files" hidden></div>
+        </aside>
+
+        <!-- Watermark settings, floating over the page -->
+        <div id="pde-mark" class="pde-mark" role="group" aria-label="Watermark" hidden>
+          <label>Watermark text<input id="pde-mark-text" type="text" maxlength="120" value="CONFIDENTIAL"></label>
+          <label>Pages<input id="pde-mark-pages" type="text" placeholder="All pages" autocomplete="off"></label>
+          <p id="pde-mark-error" class="pde-error" role="alert" hidden></p>
+          <label class="pde-mark-row">Color<input id="pde-mark-color" type="color" value="#e53935"></label>
+          <label class="pde-mark-row">Size<input id="pde-mark-size" type="range" min="15" max="85" value="70"></label>
+          <label class="pde-mark-row">Opacity<input id="pde-mark-opacity" type="range" min="5" max="100" step="5" value="25"></label>
+          <label class="pde-mark-row">Diagonal<input id="pde-mark-diagonal" type="checkbox" checked></label>
+          <div class="pde-mark-row"><button id="pde-mark-remove" class="pde-match-btn">Remove</button><button id="pde-mark-done" class="pde-match-btn">Done</button></div>
+        </div>
+
+        <!-- Center: Canvas -->
+        <main class="pde-main">
+          <div id="pde-canvas-wrap">
+            <div id="pde-canvas-inner">
+              <canvas id="pde-bg-canvas"></canvas>
+              <canvas id="pde-fabric-canvas"></canvas>
+              <div class="pde-stamp-layer" aria-hidden="true"><span id="pde-stamp" class="pde-stamp" hidden></span></div>
+              <div id="pde-ocr-overlay" class="pde-ocr-overlay hidden">
+                <div class="pde-ocr-spinner"></div>
+                <span id="pde-ocr-status">Scanning page for text...</span>
+              </div>
+            </div>
+          </div>
+          <!-- Bottom bar: page nav + zoom -->
+          <div class="pde-bottom-bar">
+            <button id="pde-pages-toggle" class="pde-nav-btn" aria-controls="pde-pages-panel" aria-expanded="false">Pages</button>
+            <button id="pde-prev" class="pde-nav-btn" title="Previous page" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+            </button>
+            <span id="pde-page-info">Page 1 / 1</span>
+            <button id="pde-next" class="pde-nav-btn" title="Next page" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </button>
+            <div class="pde-toolbar-sep"></div>
+            <button id="pde-zoom-out" class="pde-nav-btn" title="Zoom out">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            </button>
+            <span id="pde-zoom-label">100%</span>
+            <button id="pde-zoom-in" class="pde-nav-btn" title="Zoom in">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            </button>
+          </div>
+        </main>
+
+        <!-- Right sidebar: Properties -->
+        <aside class="pde-sidebar pde-sidebar-right">
+          <div class="pde-sidebar-header"><span>Properties</span></div>
+          <div class="pde-props-body">
+            <!-- Color -->
+            <div class="pde-prop-group">
+              <label class="pde-prop-label">Color</label>
+              <div class="pde-prop-row">
+                <input type="color" id="pde-color" value="#000000">
+                <span id="pde-color-hex" class="pde-color-hex">#000000</span>
+              </div>
+            </div>
+            <!-- Text properties -->
+            <div id="pde-text-props" class="pde-prop-group">
+              <label class="pde-prop-label">Font</label>
+              <div id="pde-font-picker" class="pde-font-picker">
+                <input type="text" id="pde-font-search" class="pde-font-search" placeholder="Search fonts..." autocomplete="off" value="Arial">
+                <div id="pde-font-list" class="pde-font-list"></div>
+              </div>
+              <div class="pde-prop-row">
+                <input type="number" id="pde-font-size" min="8" max="120" value="16" class="pde-size-input">
+                <span class="pde-prop-unit">px</span>
+              </div>
+              <div class="pde-style-row">
+                <button id="pde-bold" class="pde-style-btn" title="Bold"><strong>B</strong></button>
+                <button id="pde-italic" class="pde-style-btn" title="Italic"><em>I</em></button>
+                <button id="pde-underline" class="pde-style-btn" title="Underline"><span style="text-decoration:underline">U</span></button>
+                <button id="pde-strikethrough" class="pde-style-btn" title="Strikethrough"><span style="text-decoration:line-through">S</span></button>
+                <button id="pde-bullet" class="pde-style-btn" title="Bullet List">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="9" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="9" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>
+                </button>
+              </div>
+              <label class="pde-prop-label">Align</label>
+              <div class="pde-align-row">
+                <button class="pde-style-btn active" data-pde-align="left" title="Align left">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>
+                </button>
+                <button class="pde-style-btn" data-pde-align="center" title="Center">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+                </button>
+                <button class="pde-style-btn" data-pde-align="right" title="Align right">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>
+                </button>
+              </div>
+              <button id="pde-match-text" class="pde-match-btn" title="Match font, size and color from nearby PDF text">Match Surrounding Text</button>
+              <button id="pde-change-doc-font" class="pde-match-btn" title="Change the font of all text across the entire document">Change Document Font</button>
+              <span id="pde-doc-font-status" class="pde-prop-hint" style="display:none"></span>
+            </div>
+            <!-- Draw properties -->
+            <div id="pde-draw-props" class="pde-prop-group" style="display:none">
+              <label class="pde-prop-label">Brush Size</label>
+              <div class="pde-prop-row">
+                <input type="range" id="pde-brush-size" min="1" max="20" value="3" class="pde-range">
+                <span id="pde-brush-label" class="pde-range-label">3px</span>
+              </div>
+            </div>
+            <!-- Redact properties -->
+            <div id="pde-redact-props" class="pde-prop-group" style="display:none">
+              <label class="pde-prop-label">Redaction Color</label>
+              <div class="pde-prop-row">
+                <input type="color" id="pde-redact-color" value="#000000">
+                <span id="pde-redact-color-hex" class="pde-color-hex">#000000</span>
+              </div>
+              <p class="pde-prop-hint">Click &amp; drag to redact content. Text under redaction areas is permanently removed from the PDF on export.</p>
+            </div>
+            <!-- Highlight properties -->
+            <div id="pde-highlight-props" class="pde-prop-group" style="display:none">
+              <label class="pde-prop-label">Mode</label>
+              <div class="pde-style-row">
+                <button id="pde-hl-mode-pen" class="pde-style-btn active" title="Highlighter Pen">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.37 2.63a1 1 0 0 1 1.41 0l1.59 1.59a1 1 0 0 1 0 1.41L9.41 17.59 4 22l4.41-5.41L18.37 2.63z"/><path d="M14 6l4 4"/></svg>
+                  Pen
+                </button>
+                <button id="pde-hl-mode-box" class="pde-style-btn" title="Highlight Box">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="8" rx="1"></rect></svg>
+                  Box
+                </button>
+              </div>
+              <label class="pde-prop-label">Highlight Color</label>
+              <div class="pde-prop-row">
+                <input type="color" id="pde-hl-color" value="#ffff00">
+                <span id="pde-hl-color-hex" class="pde-color-hex">#ffff00</span>
+              </div>
+              <label class="pde-prop-label">Strength</label>
+              <div class="pde-prop-row">
+                <input type="range" id="pde-hl-strength" min="5" max="80" value="20" class="pde-range">
+                <span id="pde-hl-strength-label" class="pde-range-label">20%</span>
+              </div>
+              <div id="pde-hl-pen-size-group" style="display:none">
+                <label class="pde-prop-label">Pen Size</label>
+                <div class="pde-prop-row">
+                  <input type="range" id="pde-hl-pen-size" min="5" max="40" value="16" class="pde-range">
+                  <span id="pde-hl-pen-size-label" class="pde-range-label">16px</span>
+                </div>
+              </div>
+            </div>
+            <!-- Opacity -->
+            <div class="pde-prop-group" id="pde-opacity-group">
+              <label class="pde-prop-label">Opacity</label>
+              <div class="pde-prop-row">
+                <input type="range" id="pde-opacity" min="0" max="100" value="100" class="pde-range">
+                <span id="pde-opacity-label" class="pde-range-label">100%</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <p id="pde-status" class="pde-status" role="status"></p>
+    <input id="pde-file-input" type="file" accept=".pdf,application/pdf" multiple style="display:none">
+    <input id="pde-page-img-input" type="file" accept="image/*" multiple style="display:none">
+    <input id="pde-img-input" type="file" accept="image/*" style="display:none">
+    <input id="pde-merge-file-input" type="file" accept=".pdf" multiple style="display:none">
+  </section>
