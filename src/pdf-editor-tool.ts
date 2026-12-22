@@ -842,7 +842,8 @@ export function initPdfEditor(): ShellPage {
     closeMenu();
     comments.close();
     doc.commitAll();
-    if (!same || next === "text") { tool = next; unselect(); }
+    tool = next;
+    if (!same || !phone.matches || next === "text") unselect();
     if (panel.several()) panel.clear();
     fontNote = { text: "" };
     equipAll();
@@ -970,6 +971,7 @@ export function initPdfEditor(): ShellPage {
     });
     fontList = { ...list, done, fresh: !it };
     layout();
+    list.focus();
   }
   function leaveFonts(keep: boolean) { fontList?.done(keep); }
 

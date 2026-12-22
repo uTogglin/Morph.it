@@ -62,7 +62,7 @@ export function keepFocus(root: HTMLElement, draw: () => void) {
   const scope = group ? root.querySelector(`[data-dots="${group}"]`) : root;
   const next = (find && scope?.querySelector<HTMLElement>(find)) || scope?.querySelector<HTMLElement>("[aria-checked=true]") || null;
   next?.focus({ preventScroll: true });
-  if (next && from !== undefined && from !== null) (next as HTMLInputElement).setSelectionRange(from, to);
+  if (from !== undefined && from !== null && (next instanceof HTMLTextAreaElement || next instanceof HTMLInputElement && next.type === "text")) next.setSelectionRange(from, to);
 }
 
 /** Arrow keys inside groups of radio buttons, for html that is drawn again and again */

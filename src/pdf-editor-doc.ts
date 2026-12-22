@@ -111,8 +111,8 @@ export function initDoc(host: DocHost) {
     const room = root.clientWidth - (phone.matches ? 24 : 12);
     const widest = Math.max(...host.pages().slice(0, 60).map(p => pageSize(host.sources()[p.source], p).width), 1);
     const typical = pageSize(host.sources()[host.pages()[0].source], host.pages()[0]).width;
-    // One very wide page doesn't make all others tiny
-    return Math.min(phone.matches ? 1.5 : 0.85, room / (Math.min(widest, typical * 1.3) * FULL_SIZE));
+    // Pages on their side fit too, but one very wide page doesn't make all others tiny
+    return Math.min(phone.matches ? 1.5 : 0.85, room / (Math.min(widest, typical * 1.45) * FULL_SIZE));
   }
 
   function size(sheet: Sheet) {

@@ -20,25 +20,22 @@ export function addNotes(page: PDFPage, notes: Note[]) {
   const { node, doc: { context } } = page;
   const old = context.lookup(node.get(N("Annots")));
   const list: PDFObject[] = old instanceof PDFArray ? [...old.asArray()] : [];
-  // The mark stays upright on a turned page: right and up on screen, in the page's coordinates
-  const angle = quarterTurns(page.getRotation().angle) * Math.PI / 2, cos = Math.round(Math.cos(angle)), sin = Math.round(Math.sin(angle));
-  const box = (x: number, y: number, right: number, up: number, w: number, h: number) => {
-    const at = (r: number, u: number) => [x + r * cos - u * sin, y + r * sin + u * cos];
-    const [a, b] = at(right, up), [c, d] = at(right + w, up + h);
-    return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
-  };
+  // Programs show the mark upright on a turned page too, and keep the upper left corner of its box (as the page is
+  // written, not as it is turned) in place. That corner goes above the tip on screen.
+  const angle = quarterTurns(page.getRotation().angle) * Math.PI / 2, up = [-Math.round(Math.sin(angle)), Math.round(Math.cos(angle))];
   const look = context.register(context.flateStream(LOOK, {
-    Type: "XObject", Subtype: "Form", BBox: [0, 0, SIZE, SIZE], Matrix: [cos, sin, -sin, cos, 0, 0], Resources: {},
+    Type: "XObject", Subtype: "Form", BBox: [0, 0, SIZE, SIZE], Resources: {},
   }));
   for (const { x, y, text } of notes) {
     if (!text.trim()) continue;
+    const left = x + up[0] * SIZE, top = y + up[1] * SIZE;
     const ref = context.nextRef(), popup = context.nextRef();
     context.assign(ref, context.obj({
-      Type: "Annot", Subtype: "Text", Rect: box(x, y, 0, 0, SIZE, SIZE), Contents: PDFHexString.fromText(text.trim()),
-      Name: "Comment", C: COLOR, F: 4, Open: false, P: page.ref, Popup: popup, AP: { N: look },
+      Type: "Annot", Subtype: "Text", Rect: [left, top - SIZE, left + SIZE, top], Contents: PDFHexString.fromText(text.trim()),
+      Name: "Comment", C: COLOR, F: 28, Open: false, P: page.ref, Popup: popup, AP: { N: look },
     }));
     context.assign(popup, context.obj({
-      Type: "Annot", Subtype: "Popup", Rect: box(x, y, SIZE + 6, -80, 180, 100), Parent: ref, P: page.ref, Open: false, F: 4,
+      Type: "Annot", Subtype: "Popup", Rect: [left + SIZE + 6, top - 100, left + SIZE + 186, top], Parent: ref, P: page.ref, Open: false, F: 4,
     }));
     list.push(ref, popup);
   }

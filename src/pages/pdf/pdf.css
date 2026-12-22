@@ -193,6 +193,7 @@
   .rpl .i:last-child { width: 18px; height: 18px; }
   .rpl:hover { color: var(--r); }
   .mn.small { right: 40px; width: 252px; padding: 14px; }
+  .mn.small .scale:focus-visible { outline-offset: -2px; }
   .mn.weights { right: 40px; width: 248px; min-width: 0; }
   .weights .r { justify-content: space-between; min-height: 38px; }
   .weights hr { margin: 6px 4px; }

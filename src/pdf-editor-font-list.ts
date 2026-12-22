@@ -44,7 +44,7 @@ export interface ListOptions {
 /** Fonts of this computer, once the browser was allowed to list them. Only a chosen one is read. */
 let local: { family: string; fonts: any[] }[] | null = null;
 
-export interface FontList { close: () => void; refresh: () => void; }
+export interface FontList { close: () => void; refresh: () => void; /** To the search field, once the list is visible */ focus: () => void; }
 
 export function openFontList(place: HTMLElement, options: ListOptions): FontList {
   let query = "", kind = "", more = false, failed = "", problem = "", wanted: string | null = null;
@@ -310,10 +310,11 @@ export function openFontList(place: HTMLElement, options: ListOptions): FontList
   draw();
   void load();
   reveal();
-  if (!phone.matches) input.focus({ preventScroll: true });
+  const focus = () => { reveal(); if (!phone.matches) input.focus({ preventScroll: true }); };
+  focus();
 
   return {
-    refresh: draw,
+    refresh: draw, focus,
     close() {
       open = false;
       clearTimeout(pause);
