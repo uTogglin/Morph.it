@@ -95,7 +95,7 @@
         </div>
         <div class="home-stat-divider"></div>
         <div class="home-stat">
-          <span class="home-stat-number">9</span>
+          <span class="home-stat-number">8</span>
           <span class="home-stat-label">Tools</span>
         </div>
         <div class="home-stat-divider"></div>
@@ -229,22 +229,9 @@
         </div>
         <div class="home-card-content">
           <h3>PDF Editor</h3>
-          <p>Annotate, sign, and edit PDFs in your browser.</p>
+          <p>Edit, sign, and redact PDFs. Merge files and organize pages.</p>
         </div>
-        <span class="home-card-tag">Sign & annotate</span>
-        <span class="home-card-arrow">
-          <svg width="20" height="20"><use href="#icon-arrow-right"/></svg>
-        </span>
-      </button>
-      <button class="home-card" data-tool="pdf-pages">
-        <div class="home-card-icon">
-          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="13" height="16" rx="2"></rect><path d="M16 18v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3"></path></svg>
-        </div>
-        <div class="home-card-content">
-          <h3>PDF Pages</h3>
-          <p>Merge PDFs, rearrange or extract pages, and add a watermark.</p>
-        </div>
-        <span class="home-card-tag">Merge & organize</span>
+        <span class="home-card-tag">Edit & merge</span>
         <span class="home-card-arrow">
           <svg width="20" height="20"><use href="#icon-arrow-right"/></svg>
         </span>
@@ -1502,6 +1489,8 @@
       <h2>PDF Editor</h2>
     </div>
 
+    <p id="pde-error" class="pde-error" role="alert" hidden></p>
+
     <!-- Upload state -->
     <div id="pde-upload" class="pde-upload-card">
       <div id="pde-drop-area" class="pde-drop-zone">
@@ -1511,8 +1500,8 @@
             <polyline points="14 2 14 8 20 8"></polyline>
           </svg>
         </div>
-        <span id="pde-drop-text" class="pde-drop-title">Drop a PDF here, or click to browse</span>
-        <span class="pde-drop-formats">Annotate, sign, and edit — PDF files supported</span>
+        <span id="pde-drop-text" class="pde-drop-title">Drop one or more PDFs here, or click to browse</span>
+        <span class="pde-drop-formats">Edit, sign, redact, merge, and organize pages</span>
       </div>
     </div>
 
@@ -1576,15 +1565,56 @@
       <!-- Workspace: 3-column layout -->
       <div class="pde-workspace">
         <!-- Left sidebar: Page thumbnails -->
-        <aside class="pde-sidebar pde-sidebar-left">
-          <div class="pde-sidebar-header"><span>Pages</span></div>
-          <div class="pde-thumb-list" id="pde-thumbnails"></div>
-          <div class="pde-sidebar-header pde-merge-header">
-            <span>Merge PDFs</span>
-            <button id="pde-merge-add" class="pde-merge-add-btn" title="Add PDFs">+</button>
+        <aside id="pde-pages-panel" class="pde-sidebar pde-sidebar-left" aria-label="Pages">
+          <div class="pde-pages-head">
+            <span id="pde-pages-count" role="status">Pages</span>
+            <button id="pde-pages-add" class="pde-icon-btn" title="Add pages" aria-label="Add pages" aria-haspopup="true" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+            <button id="pde-pages-more" class="pde-icon-btn" title="More page actions" aria-label="More page actions" aria-haspopup="true" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></svg></button>
+            <button id="pde-pages-close" class="pde-icon-btn" title="Close" aria-label="Close page list"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
           </div>
-          <div id="pde-merge-list" class="pde-merge-list"></div>
+          <div id="pde-add-menu" class="pde-menu" hidden>
+            <label>Add
+              <select id="pde-add-where">
+                <option value="end">at the end</option>
+                <option value="after">after this page</option>
+                <option value="start">at the start</option>
+              </select>
+            </label>
+            <button data-page-act="files">PDF files…</button>
+            <button data-page-act="images">Images as pages…</button>
+            <button data-page-act="blank">Blank page</button>
+          </div>
+          <div id="pde-more-menu" class="pde-menu" hidden>
+            <form id="pde-range-form"><input id="pde-range" type="text" placeholder="1-3, 7, 10-" aria-label="Pages to select" autocomplete="off"><button>Select</button></form>
+            <button data-page-act="all">Select all pages</button>
+            <hr>
+            <button data-page-act="up">Move up</button>
+            <button data-page-act="down">Move down</button>
+            <button data-page-act="extract">Extract selected…</button>
+            <hr>
+            <button data-page-act="watermark">Watermark…</button>
+            <button data-page-act="close">Close PDF</button>
+          </div>
+          <div class="pde-pages-bar" role="toolbar" aria-label="Selected pages">
+            <button class="pde-icon-btn" data-page-act="left" title="Rotate left" aria-label="Rotate selected pages left"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4v6h6"/><path d="M3.5 10a9 9 0 1 1-.4 5"/></svg></button>
+            <button class="pde-icon-btn" data-page-act="right" title="Rotate right" aria-label="Rotate selected pages right"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4v6h-6"/><path d="M20.5 10a9 9 0 1 0 .4 5"/></svg></button>
+            <button class="pde-icon-btn" data-page-act="delete" title="Delete pages" aria-label="Delete selected pages"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
+          </div>
+          <div class="pde-thumb-list" id="pde-thumbnails" role="listbox" aria-multiselectable="true" aria-label="Pages"></div>
+          <div id="pde-merge-list" class="pde-merge-list" role="group" aria-label="Files" hidden></div>
         </aside>
+
+        <!-- Watermark settings, floating over the page -->
+        <div id="pde-mark" class="pde-mark" role="group" aria-label="Watermark" hidden>
+          <label>Watermark text<input id="pde-mark-text" type="text" maxlength="120" value="CONFIDENTIAL"></label>
+          <label>Pages<input id="pde-mark-pages" type="text" placeholder="All pages" autocomplete="off"></label>
+          <p id="pde-mark-error" class="pde-error" role="alert" hidden></p>
+          <label class="pde-mark-row">Color<input id="pde-mark-color" type="color" value="#e53935"></label>
+          <label class="pde-mark-row">Size<input id="pde-mark-size" type="range" min="15" max="85" value="70"></label>
+          <label class="pde-mark-row">Opacity<input id="pde-mark-opacity" type="range" min="5" max="100" step="5" value="25"></label>
+          <label class="pde-mark-row">Diagonal<input id="pde-mark-diagonal" type="checkbox" checked></label>
+          <div class="pde-mark-row"><button id="pde-mark-remove" class="pde-match-btn">Remove</button><button id="pde-mark-done" class="pde-match-btn">Done</button></div>
+        </div>
 
         <!-- Center: Canvas -->
         <main class="pde-main">
@@ -1592,6 +1622,7 @@
             <div id="pde-canvas-inner">
               <canvas id="pde-bg-canvas"></canvas>
               <canvas id="pde-fabric-canvas"></canvas>
+              <div class="pde-stamp-layer" aria-hidden="true"><span id="pde-stamp" class="pde-stamp" hidden></span></div>
               <div id="pde-ocr-overlay" class="pde-ocr-overlay hidden">
                 <div class="pde-ocr-spinner"></div>
                 <span id="pde-ocr-status">Scanning page for text...</span>
@@ -1600,6 +1631,7 @@
           </div>
           <!-- Bottom bar: page nav + zoom -->
           <div class="pde-bottom-bar">
+            <button id="pde-pages-toggle" class="pde-nav-btn" aria-controls="pde-pages-panel" aria-expanded="false">Pages</button>
             <button id="pde-prev" class="pde-nav-btn" title="Previous page" disabled>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
             </button>
@@ -1727,61 +1759,11 @@
       </div>
     </div>
 
-    <input id="pde-file-input" type="file" accept=".pdf" style="display:none">
+    <p id="pde-status" class="pde-status" role="status"></p>
+    <input id="pde-file-input" type="file" accept=".pdf,application/pdf" multiple style="display:none">
+    <input id="pde-page-img-input" type="file" accept="image/*" multiple style="display:none">
     <input id="pde-img-input" type="file" accept="image/*" style="display:none">
     <input id="pde-merge-file-input" type="file" accept=".pdf" multiple style="display:none">
-  </section>
-
-  <!-- PDF Pages tool page (src/pdf-pages-tool.ts) -->
-  <section id="pdf-pages-page" class="tool-page hidden" aria-label="PDF Pages" style="padding-top:0;min-height:calc(100vh - 100px)">
-    <p id="pdp-error" class="pdp-error" role="alert" hidden></p>
-    <div id="pdp-upload" class="pde-upload-card">
-      <button id="pdp-drop-area" class="pde-drop-zone">
-        <span class="pde-drop-icon"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="13" height="16" rx="2"></rect><path d="M16 18v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3"></path></svg></span>
-        <span class="pde-drop-title">Drop one or more PDFs here, or click to browse</span>
-        <span class="pde-drop-formats">Merge, reorder, rotate, delete or extract pages, and add a watermark</span>
-      </button>
-    </div>
-
-    <div id="pdp-workspace" hidden>
-      <div class="pde-toolbar pdp-bar">
-        <button id="pdp-add" class="pde-tool-btn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg><span>Add PDFs</span></button>
-        <button id="pdp-undo" class="pde-tool-btn" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg><span>Undo</span></button>
-        <button id="pdp-clear" class="pde-tool-btn"><span>Clear all</span></button>
-        <div class="pde-toolbar-spacer"></div>
-        <button id="pdp-mark-toggle" class="pde-tool-btn" aria-expanded="false" aria-controls="pdp-mark"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.7l5.66 5.66a8 8 0 1 1-11.31 0z"></path></svg><span>Watermark</span></button>
-        <button id="pdp-extract" class="pde-download-btn pde-export-images-btn" title="Save only the selected pages as a new PDF" disabled><span>Extract selected</span></button>
-        <button id="pdp-save" class="pde-download-btn"><svg width="16" height="16"><use href="#icon-download"/></svg><span>Save PDF</span></button>
-      </div>
-      <div id="pdp-mark" class="pde-toolbar pdp-bar" hidden>
-        <label>Watermark text<input id="pdp-mark-text" class="pdp-input" type="text" maxlength="120" value="CONFIDENTIAL"></label>
-        <label>Pages<input id="pdp-mark-pages" class="pdp-input" type="text" placeholder="All pages" autocomplete="off"></label>
-        <label>Color<input id="pdp-mark-color" type="color" value="#e53935"></label>
-        <label><span>Size <span id="pdp-mark-size-label">70%</span></span><input id="pdp-mark-size" type="range" min="15" max="85" value="70"></label>
-        <label><span>Opacity <span id="pdp-mark-opacity-label">25%</span></span><input id="pdp-mark-opacity" type="range" min="5" max="100" step="5" value="25"></label>
-        <label class="pdp-check"><input id="pdp-mark-diagonal" type="checkbox" checked>Diagonal</label>
-        <p id="pdp-mark-error" class="pdp-error" role="alert" hidden></p>
-      </div>
-      <div id="pdp-files" class="pde-toolbar pdp-bar" role="group" aria-label="Files" hidden></div>
-      <div class="pde-toolbar pdp-bar pdp-actions">
-        <button id="pdp-select-all" class="pde-tool-btn">Select all</button>
-        <form id="pdp-range-form"><input id="pdp-range" class="pdp-input" type="text" placeholder="1-3, 7, 10-" aria-label="Pages to select" autocomplete="off"><button class="pde-tool-btn">Select</button></form>
-        <span id="pdp-count"></span>
-        <div class="pde-toolbar-spacer"></div>
-        <button class="pde-tool-btn" data-pdp="left" title="Rotate left" aria-label="Rotate left" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg><span>Rotate left</span></button>
-        <button class="pde-tool-btn" data-pdp="right" title="Rotate right" aria-label="Rotate right" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg><span>Rotate right</span></button>
-        <button class="pde-tool-btn" data-pdp="earlier" title="Move earlier" aria-label="Move earlier" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span>Move earlier</span></button>
-        <button class="pde-tool-btn" data-pdp="later" title="Move later" aria-label="Move later" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg><span>Move later</span></button>
-        <button class="pde-tool-btn" data-pdp="delete" title="Delete" aria-label="Delete" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg><span>Delete</span></button>
-      </div>
-      <div id="pdp-scroll" class="pdp-scroll">
-        <div id="pdp-grid" role="listbox" aria-multiselectable="true" aria-label="Pages"></div>
-      </div>
-    </div>
-    <p id="pdp-status" role="status"></p>
-    <p class="pdp-hint pdp-keys">Drag to reorder. Keyboard: arrows move between pages, Shift+arrows move the page, Space selects, R rotates, Delete removes.</p>
-    <p class="pdp-hint">Bookmarks, links and form fields are kept. File attachments, scripts, accessibility tags and digital signatures are not.</p>
-    <input id="pdp-file-input" type="file" accept=".pdf,application/pdf" multiple style="display:none">
   </section>
 
   <!-- ── Timeline Editor page ───────────────────────────────────────────── -->

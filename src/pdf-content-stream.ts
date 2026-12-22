@@ -11,10 +11,12 @@ interface HexStringToken { type: "hexstring"; value: string; raw: string }
 interface ArrayOpenToken { type: "arrayOpen"; raw: string }
 interface ArrayCloseToken { type: "arrayClose"; raw: string }
 interface OperatorToken { type: "operator"; value: string; raw: string }
+interface DictToken { type: "dict"; raw: string }
 
-type Token =
+/** `start` is where the token begins in the stream. */
+type Token = { start: number } & (
   | NumberToken | NameToken | LiteralStringToken | HexStringToken
-  | ArrayOpenToken | ArrayCloseToken | OperatorToken;
+  | ArrayOpenToken | ArrayCloseToken | OperatorToken | DictToken);
 
 /* ── Instruction = operands + operator ── */
 
@@ -33,8 +35,10 @@ export interface TextEditPosition {
   pdfY: number;
   /** Tolerance in PDF user-space units for coordinate matching */
   tolerance?: number;
-  /** If true, zero out the matched text. If replacement provided, it's handled externally. */
-  delete: boolean;
+  /** Length of the text along its baseline: text that starts within it is matched too. */
+  width?: number;
+  /** Baseline direction as a unit vector; left to right when omitted. */
+  direction?: [number, number];
 }
 
 /* ── Tokenizer ── */
@@ -103,7 +107,14 @@ export function tokenize(stream: string): Token[] {
         }
         i++;
       }
-      tokens.push({ type: "string", value, raw: stream.slice(start, i) });
+      tokens.push({ type: "string", value, raw: stream.slice(start, i), start });
+      continue;
+    }
+
+    // Dictionary delimiters, as in "/Span <</MCID 0>> BDC"
+    if ((ch === "<" || ch === ">") && stream[i + 1] === ch) {
+      tokens.push({ type: "dict", raw: ch + ch, start: i });
+      i += 2;
       continue;
     }
 
@@ -119,18 +130,18 @@ export function tokenize(stream: string): Token[] {
         i++;
       }
       if (i < len) i++; // skip >
-      tokens.push({ type: "hexstring", value: hex, raw: stream.slice(start, i) });
+      tokens.push({ type: "hexstring", value: hex, raw: stream.slice(start, i), start });
       continue;
     }
 
     // Array delimiters
     if (ch === "[") {
-      tokens.push({ type: "arrayOpen", raw: "[" });
+      tokens.push({ type: "arrayOpen", raw: "[", start: i });
       i++;
       continue;
     }
     if (ch === "]") {
-      tokens.push({ type: "arrayClose", raw: "]" });
+      tokens.push({ type: "arrayClose", raw: "]", start: i });
       i++;
       continue;
     }
@@ -141,7 +152,7 @@ export function tokenize(stream: string): Token[] {
       i++; // skip /
       while (i < len && !isDelimiterOrWhitespace(stream[i])) i++;
       const name = stream.slice(start + 1, i);
-      tokens.push({ type: "name", value: name, raw: stream.slice(start, i) });
+      tokens.push({ type: "name", value: name, raw: stream.slice(start, i), start });
       continue;
     }
 
@@ -159,7 +170,7 @@ export function tokenize(stream: string): Token[] {
       }
       const raw = stream.slice(start, i);
       if (hasDigit) {
-        tokens.push({ type: "number", value: parseFloat(raw), raw });
+        tokens.push({ type: "number", value: parseFloat(raw), raw, start });
         continue;
       }
       // Not a valid number — treat as operator
@@ -178,7 +189,13 @@ export function tokenize(stream: string): Token[] {
         i++;
       }
       const raw = stream.slice(start, i);
-      tokens.push({ type: "operator", value: raw, raw });
+      tokens.push({ type: "operator", value: raw, raw, start });
+      // The bytes of an inline image are not PDF syntax.
+      if (raw === "ID") {
+        const end = /[\s\0]EI(?=[\s\0]+(?:[\w/[(<'"%.+-]|$)|$)/g;
+        end.lastIndex = i;
+        i = end.exec(stream)?.index ?? len;
+      }
     }
   }
 
@@ -214,7 +231,7 @@ const PDF_OPERATORS = new Set([
   // Color
   "CS", "cs", "SC", "SCN", "sc", "scn", "G", "g", "RG", "rg", "K", "k",
   // XObject
-  "Do",
+  "Do", "sh",
   // Inline image
   "BI", "ID", "EI",
   // Marked content
@@ -290,6 +307,7 @@ export function resolveTextPositions(instructions: Instruction[]): ResolvedTextI
   // Text matrix: [a, b, c, d, e, f] — identity initially
   let tm = [1, 0, 0, 1, 0, 0];
   let tlm = [1, 0, 0, 1, 0, 0]; // text line matrix
+  let leading = 0;
   let fontSize = 12;
   let fontName = "";
   let inBT = false;
@@ -329,6 +347,11 @@ export function resolveTextPositions(instructions: Instruction[]): ResolvedTextI
       continue;
     }
 
+    if (op === "TL" && ops[0]?.type === "number") {
+      leading = ops[0].value;
+      continue;
+    }
+
     if (!inBT) continue;
 
     if (op === "Tf" && ops.length >= 2) {
@@ -352,17 +375,15 @@ export function resolveTextPositions(instructions: Instruction[]): ResolvedTextI
       // Translate the text line matrix
       tlm = [tlm[0], tlm[1], tlm[2], tlm[3], tlm[0] * tx + tlm[2] * ty + tlm[4], tlm[1] * tx + tlm[3] * ty + tlm[5]];
       tm = [...tlm];
-      if (op === "TD") {
-        // TD also sets TL = -ty (we don't track TL but note for completeness)
-      }
+      if (op === "TD") leading = -ty;
       continue;
     }
 
-    if (op === "T*") {
-      // Move to start of next line (equivalent to Td with 0, -TL)
-      // Since we don't track TL precisely, just note position stays at tlm
-      // This is an approximation
-      continue;
+    if (op === "T*" || op === "'" || op === '"') {
+      // Move to the start of the next line
+      tlm = [tlm[0], tlm[1], tlm[2], tlm[3], tlm[4] - tlm[2] * leading, tlm[5] - tlm[3] * leading];
+      tm = [...tlm];
+      if (op === "T*") continue;
     }
 
     // Text showing operators — transform text position through CTM to get page-space coords
@@ -386,70 +407,50 @@ export function resolveTextPositions(instructions: Instruction[]): ResolvedTextI
 /* ── Text removal ── */
 
 /**
- * Removes text from a content stream by zeroing out matched Tj/TJ operators.
- * Returns the modified stream text.
+ * Empties the text operators that start on the given stretches of text. Everything
+ * else in the stream stays as it was. `found` holds the edits that matched something.
  */
-export function removeTextFromStream(streamText: string, edits: TextEditPosition[]): string {
-  if (edits.length === 0) return streamText;
+export function removeTextFromStream(streamText: string, edits: TextEditPosition[]): { text: string; found: Set<TextEditPosition> } {
+  const found = new Set<TextEditPosition>();
+  if (edits.length === 0) return { text: streamText, found };
 
-  const tokens = tokenize(streamText);
-  const instructions = parse(tokens);
-  const textItems = resolveTextPositions(instructions);
-
-  // Find instructions to zero out
-  const toZero = new Set<number>();
-
-  for (const edit of edits) {
-    const tolerance = edit.tolerance ?? 2.0;
-    for (const item of textItems) {
-      if (Math.abs(item.x - edit.pdfX) < tolerance && Math.abs(item.y - edit.pdfY) < tolerance) {
-        if (edit.delete) {
-          toZero.add(item.instructionIndex);
-        }
+  const instructions = parse(tokenize(streamText));
+  const strings = new Set<Token>();
+  for (const item of resolveTextPositions(instructions)) {
+    for (const edit of edits) {
+      const tolerance = edit.tolerance ?? 2.0;
+      const [ux, uy] = edit.direction ?? [1, 0];
+      const dx = item.x - edit.pdfX, dy = item.y - edit.pdfY;
+      const along = dx * ux + dy * uy, across = dy * ux - dx * uy;
+      if (Math.abs(across) >= tolerance || along <= -tolerance) continue;
+      if (along >= Math.max(tolerance, (edit.width ?? 0) - 0.5)) continue;
+      found.add(edit);
+      for (const op of instructions[item.instructionIndex].operands) {
+        if (op.type === "string" || op.type === "hexstring") strings.add(op);
       }
     }
   }
 
-  if (toZero.size === 0) return streamText;
-
-  // Rebuild the stream, replacing matched text operators with zeroed versions
-  // We work on the raw token array, replacing string/hexstring/array content
-  const modifiedTokens = tokens.map(t => t.raw);
-
-  for (const instrIdx of toZero) {
-    const instr = instructions[instrIdx];
-    if (instr.operator === "Tj") {
-      // Zero out the single string operand → ()
-      for (const op of instr.operands) {
-        if (op.type === "string" || op.type === "hexstring") {
-          const tokIdx = tokens.indexOf(op);
-          if (tokIdx >= 0) {
-            modifiedTokens[tokIdx] = op.type === "string" ? "()" : "<>";
-          }
-        }
-      }
-    } else if (instr.operator === "TJ") {
-      // Zero out all strings in the TJ array
-      for (const op of instr.operands) {
-        if (op.type === "string" || op.type === "hexstring") {
-          const tokIdx = tokens.indexOf(op);
-          if (tokIdx >= 0) {
-            modifiedTokens[tokIdx] = op.type === "string" ? "()" : "<>";
-          }
-        }
-      }
-    } else if (instr.operator === "'" || instr.operator === '"') {
-      // ' takes a string, " takes aw ac string
-      for (const op of instr.operands) {
-        if (op.type === "string" || op.type === "hexstring") {
-          const tokIdx = tokens.indexOf(op);
-          if (tokIdx >= 0) {
-            modifiedTokens[tokIdx] = op.type === "string" ? "()" : "<>";
-          }
-        }
-      }
-    }
+  let text = "", at = 0;
+  for (const token of [...strings].sort((a, b) => a.start - b.start)) {
+    text += streamText.slice(at, token.start) + "()";
+    at = token.start + token.raw.length;
   }
+  return { text: text + streamText.slice(at), found };
+}
 
-  return modifiedTokens.join(" ");
+/** How far a stream's q and Q operators are from balancing: the deepest dip below zero, and the end depth. */
+export function saveDepth(streamText: string): { lowest: number; end: number } {
+  let end = 0, lowest = 0;
+  for (const token of tokenize(streamText)) {
+    if (token.type !== "operator") continue;
+    if (token.value === "q") end++;
+    else if (token.value === "Q") lowest = Math.min(lowest, --end);
+  }
+  return { lowest, end };
+}
+
+/** Every name a stream mentions, so also every resource it can use. */
+export function namesInStream(streamText: string): Set<string> {
+  return new Set(tokenize(streamText).flatMap(token => token.type === "name" ? [token.value] : []));
 }

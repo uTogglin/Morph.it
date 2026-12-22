@@ -1,5 +1,5 @@
 /**
- * Whole-page PDF assembly for the PDF Pages tool: takes pages from one or more
+ * Whole-page PDF assembly for the PDF editor: takes pages from one or more
  * PDFs, in any order, and writes a new PDF.
  *
  * pdf-lib's own copyPages() is not used because it follows links: a page that
@@ -53,7 +53,8 @@ export function parsePageRange(text: string, total: number): number[] {
 
 /* ── Loading ── */
 
-export async function loadSource(bytes: Uint8Array, name: string): Promise<PDFDocument> {
+/** Pages whose content is missing from the file become empty pages; their numbers are added to `missing`. */
+export async function loadSource(bytes: Uint8Array, name: string, missing: number[] = []): Promise<PDFDocument> {
   let doc: PDFDocument;
   try {
     doc = await PDFDocument.load(bytes, { updateMetadata: false, parseSpeed: ParseSpeeds.Fast });
@@ -62,32 +63,42 @@ export async function loadSource(bytes: Uint8Array, name: string): Promise<PDFDo
     if (/encrypted/i.test(err?.message ?? "")) throw new PdfFileError(lockedMessage(name));
     throw new PdfFileError(`"${name}" ${DAMAGED}`);
   }
+  doc.getPages().forEach((page, i) => { if (dropMissingContent(page)) missing.push(i + 1); });
   return doc;
+}
+
+/** Remove references to content that isn't in the file, keeping any that is. */
+function dropMissingContent({ node, doc: { context } }: PDFPage): boolean {
+  const exists = (obj: PDFObject | undefined) => (obj = context.lookup(obj)) !== undefined && obj !== PDFNull;
+  const contents = node.get(N("Contents"));
+  if (!contents) return false;
+  const list = context.lookup(contents);
+  if (!(list instanceof PDFArray)) return !exists(contents) && node.delete(N("Contents"));
+  const found = list.asArray().filter(exists);
+  if (found.length === list.size()) return false;
+  if (found.length) node.set(N("Contents"), context.obj(found)); else node.delete(N("Contents"));
+  return true;
 }
 
 export const lockedMessage = (name: string) =>
   `"${name}" is locked with a password or editing restrictions. Save an unlocked copy of it first, then add that copy.`;
 
 /** Check that a PDF can be copied, and report what the page grid needs to know. */
-export async function inspectPdf(bytes: Uint8Array, name: string): Promise<{ pages: PageInfo[]; signed: boolean }> {
-  const doc = await loadSource(bytes, name);
-  const { context } = doc;
+export async function inspectPdf(bytes: Uint8Array, name: string): Promise<{ pages: PageInfo[]; signed: boolean; missing: number[] }> {
+  const missing: number[] = [];
+  const doc = await loadSource(bytes, name, missing);
   const pages = doc.getPages().map(page => {
-    const contents = page.node.get(N("Contents"));
-    const list = context.lookup(contents);
-    const refs = list instanceof PDFArray ? list.asArray() : contents ? [contents] : [];
-    // A missing content stream would otherwise become a silently blank page.
-    if (refs.some(ref => context.lookup(ref) === undefined)) throw new PdfFileError(`"${name}" ${DAMAGED}`);
     const box = visibleBox(page);
     const sideways = quarterTurns(page.getRotation().angle) % 2 === 1;
     return sideways ? { width: box.height, height: box.width } : { width: box.width, height: box.height };
   });
-  const signed = context.enumerateIndirectObjects().some(([, obj]) =>
-    obj instanceof PDFDict && obj.get(N("FT")) === N("Sig") && obj.has(N("V")));
-  return { pages, signed };
+  return { pages, signed: signatureFields(doc).length > 0, missing };
 }
 
-const quarterTurns = (angle: number) => ((Math.round(angle / 90) % 4) + 4) % 4;
+export const signatureFields = (doc: PDFDocument) => doc.context.enumerateIndirectObjects()
+  .flatMap(([, obj]) => obj instanceof PDFDict && obj.get(N("FT")) === N("Sig") && obj.has(N("V")) ? [obj] : []);
+
+export const quarterTurns = (angle: number) => ((Math.round(angle / 90) % 4) + 4) % 4;
 
 function visibleBox(page: PDFPage) {
   const media = page.getMediaBox();
@@ -445,29 +456,50 @@ async function makeWatermark(doc: PDFDocument, mark: Watermark) {
 
 /* ── Assembly ── */
 
+/** One input file: its bytes, or a document that was already loaded and changed. */
+export interface BuildSource {
+  name: string;
+  bytes?: Uint8Array;
+  doc?: PDFDocument;
+  /** Objects that must not reach the output. */
+  hidden?: Iterable<PDFRef>;
+  /** Made by the app (a blank page or a picture), so it gets no bookmark of its own. */
+  made?: boolean;
+}
+
 export interface BuildOptions {
   /** `marked` holds positions in `pages`. */
   watermark?: Watermark & { marked: Set<number> };
   /** Leave out title, author, dates and embedded XMP metadata. */
   stripMetadata?: boolean;
+  /** Called with the assembled document, before the watermark goes on top. */
+  finish?: (doc: PDFDocument) => Promise<void>;
   onProgress?: (message: string) => void;
 }
 
+export async function addWatermark(doc: PDFDocument, { watermark: mark, onProgress }: BuildOptions) {
+  if (!mark?.marked.size || !cleanWatermarkText(mark.text)) return;
+  onProgress?.("Adding watermark…");
+  const stamp = await makeWatermark(doc, mark);
+  doc.getPages().forEach((page, i) => { if (mark.marked.has(i)) stamp(page); });
+}
+
 export async function buildPdf(
-  sources: { name: string; bytes: Uint8Array }[], pages: PageSpec[], options: BuildOptions = {},
+  sources: BuildSource[], pages: PageSpec[], options: BuildOptions = {},
 ): Promise<Uint8Array> {
   const out = await PDFDocument.create({ updateMetadata: false });
   const { context } = out;
   const used = [...new Set(pages.map(p => p.source))];
+  const files = used.filter(source => !sources[source].made).length;
   const refs = pages.map(() => context.nextRef());
   const leaves: PDFPageLeaf[] = [];
   const bookmarks: Bookmark[] = [];
   const fieldNames = new Set<string>();
 
   for (const source of used) {
-    const { name, bytes } = sources[source];
+    const { name, bytes, doc, hidden = [], made } = sources[source];
     options.onProgress?.(`Copying ${name}…`);
-    const src = await loadSource(bytes, name);
+    const src = doc ?? await loadSource(bytes!, name);
     const copier = new Copier(src, context, name, !!options.stripMetadata);
     const srcPages = src.getPages();
     pages.forEach((p, i) => { if (p.source === source) copier.refs.set(srcPages[p.index].ref, refs[i]); });
@@ -477,6 +509,7 @@ export async function buildPdf(
       const annots = copier.lookup(page.node, "Annots");
       if (annots instanceof PDFArray) for (const a of annots.asArray()) if (a instanceof PDFRef) copier.refs.set(a, null);
     }
+    for (const ref of hidden) copier.refs.set(ref, null);
     const form = copier.lookup(src.catalog, "AcroForm");
     const fields = form instanceof PDFDict ? keptFields(copier, form) : [];
 
@@ -500,8 +533,9 @@ export async function buildPdf(
 
     if (form instanceof PDFDict) addForm(copier, out, form, fields, fieldNames);
     addLayers(copier, out);
+    if (made) continue;
     const items = readBookmarks(copier);
-    if (used.length === 1) {
+    if (files === 1) {
       bookmarks.push(...items);
       const lang = copier.lookup(src.catalog, "Lang");
       if (lang) out.catalog.set(N("Lang"), copier.copy(lang));
@@ -523,12 +557,8 @@ export async function buildPdf(
   leaves.forEach((leaf, i) => out.addPage(PDFPage.of(leaf, refs[i], out)));
   if (bookmarks.length) writeBookmarks(out, bookmarks);
 
-  const mark = options.watermark;
-  if (mark && mark.marked.size && cleanWatermarkText(mark.text)) {
-    options.onProgress?.("Adding watermark…");
-    const stamp = await makeWatermark(out, mark);
-    out.getPages().forEach((page, i) => { if (mark.marked.has(i)) stamp(page); });
-  }
+  await options.finish?.(out);
+  await addWatermark(out, options);
   options.onProgress?.("Writing PDF…");
   return await out.save({ updateFieldAppearances: false, addDefaultPage: false, objectsPerTick: 500 });
 }

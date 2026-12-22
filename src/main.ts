@@ -491,7 +491,7 @@ function formatTimeAgo(ts: number) {
 
 // ── Home page / tool navigation ──────────────────────────────────────────────
 /** Which tool view is active, or null when on the home page */
-let activeTool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor" | null = null;
+let activeTool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor" | null = null;
 let ocrTool: { stopTts: () => void } | undefined;
 let speechTool: { stopTts: () => void } | undefined;
 
@@ -502,7 +502,6 @@ const speechPage = document.querySelector("#speech-page") as HTMLElement;
 const summarizePage = document.querySelector("#summarize-page") as HTMLElement;
 const ocrPage = document.querySelector("#ocr-page") as HTMLElement;
 const pdfEditorPage = document.querySelector("#pdf-editor-page") as HTMLElement;
-const pdfPagesPage = document.querySelector("#pdf-pages-page") as HTMLElement;
 const editorPage    = document.querySelector("#editor-page")     as HTMLElement;
 
 // ── Lazy AI-tool initialization ──────────────────────────────────────────────
@@ -526,9 +525,6 @@ function ensureToolInit(tool: string): Promise<void> {
       break;
     case "pdf-editor":
       p = import("./pdf-editor-tool.js").then(m => { m.initPdfEditorTool(); });
-      break;
-    case "pdf-pages":
-      p = import("./pdf-pages-tool.js").then(m => { m.initPdfPagesTool(); });
       break;
     case "editor":
       p = import("./editor-page.js").then(m => { m.initEditorPage(); });
@@ -561,13 +557,12 @@ function showHomePage() {
   summarizePage.classList.add("hidden");
   ocrPage.classList.add("hidden");
   pdfEditorPage.classList.add("hidden");
-  pdfPagesPage.classList.add("hidden");
   editorPage.classList.add("hidden");
   animatePageIn(ui.homePage);
   renderRecentFiles();
 }
 
-function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor") {
+function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor") {
   // Clean up tool state when switching away
   if (activeTool === "compress" && tool !== "compress") compressResetState();
   if (activeTool === "image" && tool !== "image") imgResetState();
@@ -589,7 +584,6 @@ function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "
   summarizePage.classList.add("hidden");
   ocrPage.classList.add("hidden");
   pdfEditorPage.classList.add("hidden");
-  pdfPagesPage.classList.add("hidden");
   editorPage.classList.add("hidden");
 
   let pageEl: HTMLElement | null = null;
@@ -623,9 +617,6 @@ function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "
   } else if (tool === "pdf-editor") {
     pdfEditorPage.classList.remove("hidden");
     pageEl = pdfEditorPage;
-  } else if (tool === "pdf-pages") {
-    pdfPagesPage.classList.remove("hidden");
-    pageEl = pdfPagesPage;
   } else if (tool === "editor") {
     editorPage.classList.remove("hidden");
     pageEl = editorPage;
@@ -656,11 +647,11 @@ for (const card of document.querySelectorAll<HTMLButtonElement>(".home-card")) {
     const sub = (e.target as HTMLElement).closest(".home-card-sub") as HTMLElement | null;
     if (sub && sub.dataset.tool) {
       e.stopPropagation();
-      const tool = sub.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor";
+      const tool = sub.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
       showToolView(tool);
       return;
     }
-    const tool = card.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor";
+    const tool = card.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
     if (tool) showToolView(tool);
   });
 }
@@ -1235,7 +1226,7 @@ function presentQueueGroup(index: number) {
 ui.fileInput.addEventListener("change", fileSelectHandler);
 window.addEventListener("drop", (e) => {
   // On dedicated tool pages, let those tools handle drops
-  if (activeTool === "compress" || activeTool === "image" || activeTool === "speech" || activeTool === "summarize" || activeTool === "ocr" || activeTool === "pdf-editor" || activeTool === "pdf-pages") return;
+  if (activeTool === "compress" || activeTool === "image" || activeTool === "speech" || activeTool === "summarize" || activeTool === "ocr" || activeTool === "pdf-editor") return;
   fileSelectHandler(e);
 });
 window.addEventListener("dragover", e => e.preventDefault());

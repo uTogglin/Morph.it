@@ -154,9 +154,9 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 <td width="50%" valign="top">
 
 ### PDF Editor
-> **Annotate, sign, and edit** in-browser
+> **Edit, sign, merge, and organize** in-browser
 
-6 tools: select, text (20 fonts with auto-style matching), draw, highlight, erase, and image insertion. Per-page undo/redo, zoom, and live thumbnail sidebar.
+6 tools: select, text (20 fonts with auto-style matching), draw, highlight, redact, and image insertion. Merge PDFs, add images or blank pages, reorder, rotate, delete and extract pages, and add a watermark. One undo history for everything.
 
 </td>
 </tr>
