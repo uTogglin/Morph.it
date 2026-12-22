@@ -81,3 +81,20 @@ index a118d9c..63be62b 100644
    "version": 1,
    "variants": "both",
    "contrast_intent": "standard",
+diff --git a/crates/ui-patterns/src/patterns/form_dialogs/about.rs b/crates/ui-patterns/src/patterns/form_dialogs/about.rs
+index 0696652..a6356fb 100644
+--- a/crates/ui-patterns/src/patterns/form_dialogs/about.rs
++++ b/crates/ui-patterns/src/patterns/form_dialogs/about.rs
+@@ -441,6 +441,12 @@ impl Shown<'_> {
+             (AboutTab::Contributors, words.contributors_tab.clone()),
+             (AboutTab::Models, words.models_tab.clone()),
+         ];
++        // A build without credits data has nothing to show on these.
++        tabs.retain(|(tab, _)| match tab {
++            AboutTab::Contributors => !self.credits.contributors.is_empty(),
++            AboutTab::Models => !self.credits.models.is_empty(),
++            _ => true,
++        });
+         if !self.licenses.is_empty() {
+             tabs.push((AboutTab::Licenses, words.licenses_tab.clone()));
+         }

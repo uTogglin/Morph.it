@@ -203,9 +203,9 @@ impl Bridge {
                         Some(file) => fonts.push((face.family, file)),
                         None => {
                             webfonts::failed(&face);
-                            let title = i18n::fmt(i18n::t("The font {name} could not be loaded"), &[("name", &face.family)]);
-                            let lines = vec![text(&message, "error").unwrap_or_default(), i18n::t("The text keeps a built-in font until it loads.").to_owned()];
-                            notices::post(app, &title, lines, notices::Tone::Bad, None);
+                            let reason = text(&message, "error").unwrap_or_default();
+                            let said = i18n::t("The font {name} could not be loaded, so the text shows a built-in one. {reason}");
+                            notices::error(app, i18n::fmt(said, &[("name", &face.family), ("reason", &reason)]));
                         }
                     }
                 }
@@ -241,8 +241,9 @@ impl Bridge {
             .collect();
         if families.is_empty() {
             self.list_failed_at = Some(js_sys::Date::now());
-            let lines = vec![text(message, "error").unwrap_or_default(), i18n::t("The built-in fonts still work.").to_owned()];
-            notices::post(app, i18n::t("The web font list could not be loaded"), lines, notices::Tone::Bad, None);
+            let reason = text(message, "error").unwrap_or_default();
+            let said = i18n::t("The web font list could not be loaded; the built-in fonts still work. {reason}");
+            notices::error(app, i18n::fmt(said, &[("reason", &reason)]));
         } else {
             self.list_failed_at = None;
             webfonts::set_list(families);

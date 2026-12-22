@@ -407,6 +407,27 @@ index 2ebdbbd..7006b04 100644
  
  /// The faces in `px` (`w × h` straight RGBA), as [`faces::detect`] finds them.
  pub fn detect(px: &[[f32; 4]], w: usize, h: usize, min_score: f32) -> Result<Vec<Face>> {
+diff --git a/crates/raster/src/memory.rs b/crates/raster/src/memory.rs
+index a75f579..ace338f 100644
+--- a/crates/raster/src/memory.rs
++++ b/crates/raster/src/memory.rs
+@@ -148,7 +148,15 @@ pub fn try_reserve_operation(bytes: u64) -> Result<Reservation, String> {
+     // for working sets, so normal-sized operations are never refused by a high RSS sample.
+     let evictable = if crate::spill::enabled() { crate::spill::stats().resident_bytes as u64 } else { 0 };
+     let untiled = sample.process_resident_bytes.saturating_sub(evictable);
+-    let available = if sample.total_bytes == 0 { b.transient_bytes } else { b.effective_process_bytes.saturating_sub(untiled).max(b.transient_bytes) };
++    // A browser gives no measurements. Tiles stay below 1.5 GiB of the 4 GiB it can address, which
++    // leaves room for the filters of a large photo (a blur of 24 megapixels needs about 800 MB).
++    let available = if cfg!(target_arch = "wasm32") {
++        b.transient_bytes.max(1 << 30)
++    } else if sample.total_bytes == 0 {
++        b.transient_bytes
++    } else {
++        b.effective_process_bytes.saturating_sub(untiled).max(b.transient_bytes)
++    };
+     let refused = || "not enough working memory for this operation; reduce its region or use a streaming format".to_string();
+     if bytes > available {
+         return Err(refused());
 diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
 index 2aa0265..912ff16 100644
 --- a/crates/text/src/fonts.rs
@@ -620,10 +641,10 @@ index 1bb477b..33c0731 100644
          ParamFamily { check: Some(fill_ui::check), footer: Some(fill_script_ui::footer), ..ParamFamily::new(fill_script_ui::owns, fill_script_ui::run) },
          ParamFamily { check: Some(stroke_ui::check), ..ParamFamily::new(stroke_ui::owns, stroke_ui::run) },
 diff --git a/crates/ui-egui/src/dialogs/credits.rs b/crates/ui-egui/src/dialogs/credits.rs
-index d3518b9..21556e9 100644
+index d3518b9..33a58ab 100644
 --- a/crates/ui-egui/src/dialogs/credits.rs
 +++ b/crates/ui-egui/src/dialogs/credits.rs
-@@ -84,18 +84,13 @@ pub fn about_info(_app: &PhotocraftApp) -> AboutInfo {
+@@ -84,20 +84,14 @@ pub fn about_info(_app: &PhotocraftApp) -> AboutInfo {
  
  fn about_info_for(identity: crate::os_window::LaunchIdentity, version: String, commit: Option<&str>) -> AboutInfo {
      let nightly = identity == crate::os_window::LaunchIdentity::NightlyV1;
@@ -642,9 +663,11 @@ index d3518b9..21556e9 100644
 -        .community(AboutLink::new(tl!("Join us on Discord"), crate::links::DISCORD))
 +    AboutInfo::new(crate::os_window::name_for(identity), tl!("The image editor of Morph.it."), version)
          .links(links)
-         .built_with("egui · wgpu · photocraft-engine")
+-        .built_with("egui · wgpu · photocraft-engine")
  }
-@@ -142,9 +137,8 @@ mod nightly_about_tests {
+ 
+ fn nightly_about_version(version: &str, commit: Option<&str>) -> String {
+@@ -142,9 +136,8 @@ mod nightly_about_tests {
          assert_eq!(info.version, expected.version);
          assert_eq!(
              info.links.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
@@ -655,7 +678,7 @@ index d3518b9..21556e9 100644
      }
  
      #[test]
-@@ -155,9 +149,8 @@ mod nightly_about_tests {
+@@ -155,9 +148,8 @@ mod nightly_about_tests {
          let expected = AboutInfo::new("PhotoCraft Nightly", "", nightly_about_version(version, Some(commit)));
          assert_eq!(info.app_name, expected.app_name);
          assert_eq!(info.version, expected.version);

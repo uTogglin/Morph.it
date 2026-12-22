@@ -120,6 +120,9 @@ def neutral_names(out):
             continue
         lines = text.split("\n")
         write(path, "\n".join(l if l.lstrip().startswith("//") else neutral(l) for l in lines))
+    # Shaders are embedded with their comments.
+    for path in walk(f"{out}/photocraft", ".wgsl"):
+        write(path, neutral(read(path)))
     for path in walk(f"{out}/craft-i18n/locales", ".tsv"):
         lines = [l for l in read(path).split("\n") if not DEAD_ROWS.search(l)]
         write(path, neutral("\n".join(lines)))

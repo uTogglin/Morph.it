@@ -26,6 +26,8 @@ STEM="$(basename "$WASM" _bg.wasm)"
 cp -R dist/web-boot/. "$SITE/"
 mkdir -p "$SITE/app"
 cp "dist/web/$STEM.js" "$SITE/app/photocraft-web.js"
+# The app's script imports these from its own folder.
+[[ ! -d dist/web/snippets ]] || cp -R dist/web/snippets "$SITE/app/"
 gzip -9 -n -c "$WASM" | (cd "$SITE/app" && split -b "$PART_BYTES" - "$STEM.part-")
 (cd "$SITE/app" && { echo "photocraft-parts 1"; ls "$STEM".part-*; } >parts.txt)
 
