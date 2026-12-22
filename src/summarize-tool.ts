@@ -1,558 +1,299 @@
+/** Making a text shorter, and getting the text out of files and web pages. The page itself is in pages/summarize. */
 import JSZip from "jszip";
-import { onSetting, settings } from "./settings/store.ts";
 import { getCachePref } from "./cached-fetch.ts";
+import { settings } from "./settings/store.ts";
+import { checkGpu, hasGpu } from "./tts-voices.ts";
 import { openPdf } from "./utils/pdfjs.ts";
-import { getTts, savedVoice, encodeWavFromChunks } from "./speech-tool.js";
-import {
-  PLAY_SVG, PAUSE_SVG,
-  formatTime, buildWordSpans, buildTimings, chunkTextForTTS,
-  updateWordHighlight,
-  type WordTiming, type HighlightState,
-} from "./utils/tts-player.ts";
 
-// ── Model options ───────────────────────────────────────────────────────────
-const SUM_MODELS: Record<string, { id: string; label: string }> = {
-  "distilbart-6-6":  { id: "Xenova/distilbart-cnn-6-6",  label: "DistilBART 6-6" },
-  "distilbart-12-6": { id: "Xenova/distilbart-cnn-12-6", label: "DistilBART 12-6" },
-  "bart-large-cnn":  { id: "Xenova/bart-large-cnn",      label: "BART Large CNN" },
+export const wordsIn = (text: string) => text.split(/\s+/).filter(Boolean).length;
+
+// ── The model ───────────────────────────────────────────────────────────────
+/** Download in MB: [on the processor, on the graphics chip], from the file lists of the models */
+const DOWNLOAD: Record<string, [number, number]> = {
+  "distilbart-6-6": [270, 1080],
+  "distilbart-12-6": [340, 1360],
+  "bart-large-cnn": [440, 1750],
 };
-
-function getSumModel(): string {
-  try { return localStorage.getItem("convert-sum-model") ?? "distilbart-12-6"; } catch { return "distilbart-12-6"; }
+/** What the chosen model downloads the first time, in MB */
+export async function modelDownload(): Promise<number> {
+  await checkGpu();
+  return (DOWNLOAD[settings.sumModel] ?? DOWNLOAD["distilbart-12-6"])[hasGpu() ? 1 : 0];
 }
 
-// ── Summarization via Web Worker ─────────────────────────────────────────────
-let sumWorker: Worker | null = null;
+let worker: Worker | null = null;
+/** The GPU failed once: the processor is used until the page is loaded again */
+let gpuFailed = false;
+class GpuError extends Error {}
+/** The download failed. The message is for the person. */
+export class ConnectionError extends Error {}
 
-function createSumWorker() {
-  if (sumWorker) return;
-  sumWorker = new Worker(
-    new URL('./summarize-worker.ts', import.meta.url),
-    { type: 'module' }
-  );
-}
+/** Settles when the worker is free: a stopped text ends a moment later than its request */
+let free: Promise<void> = Promise.resolve();
 
-function sumWorkerRequest(
-  msg: any,
-  onProgress?: (pct: number, msg: string) => void,
-): Promise<any> {
+interface ModelProgress { loaded: number; total: number; downloading: boolean }
+
+async function ask(msg: { type: "load" | "summarize"; [key: string]: unknown }, signal?: AbortSignal, onProgress?: (p: ModelProgress) => void): Promise<any> {
+  await free;
+  signal?.throwIfAborted();
+  const w = worker ??= new Worker(new URL("./summarize-worker.ts", import.meta.url), { type: "module" });
   return new Promise((resolve, reject) => {
-    sumWorker!.onmessage = (e: MessageEvent) => {
-      const data = e.data;
-      if (data.type === 'progress') onProgress?.(data.pct, data.msg);
-      else if (data.type === 'loaded') resolve(data);
-      else if (data.type === 'result') resolve(data);
-      else if (data.type === 'error') reject(new Error(data.message));
+    let done!: () => void;
+    free = new Promise(resolve => { done = resolve; });
+    const end = () => { signal?.removeEventListener("abort", stop); w.onmessage = w.onerror = null; done(); };
+    const fail = (err: Error) => {
+      end();
+      w.terminate();
+      if (worker === w) worker = null;
+      reject(err);
     };
-    sumWorker!.postMessage(msg);
+    // A download ends at once. Later the worker is asked to stop, so that the model stays loaded.
+    const stop = () => {
+      if (msg.type === "load") { fail(signal!.reason); return; }
+      w.postMessage({ type: "cancel" });
+      reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", stop);
+    w.onmessage = ({ data }: MessageEvent) => {
+      if (data.type === "progress") onProgress?.(data);
+      else if (data.type === "error") {
+        fail(data.gpuFailed ? new GpuError(data.message)
+          : data.network ? new ConnectionError("The download didn’t work. Check your connection, then try again.") : new Error(data.message));
+      } else { end(); resolve(data); }
+    };
+    w.onerror = e => fail(new Error(e.message || "The summary worker failed to start"));
+    w.postMessage(msg);
   });
 }
 
-// ── Text extraction ─────────────────────────────────────────────────────────
-function extractTextFromTxt(bytes: Uint8Array): string {
-  return new TextDecoder("utf-8").decode(bytes);
-}
+// ── Long texts ──────────────────────────────────────────────────────────────
+/** The models read 1024 tokens and leave out the rest without a word. This many words and letters stay below that. */
+const PART_WORDS = 700, PART_LETTERS = 4000;
 
-function extractTextFromHtml(html: string): string {
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  // Remove script/style tags
-  for (const el of doc.querySelectorAll("script, style, noscript")) el.remove();
-  return (doc.body?.textContent || "").replace(/\s+/g, " ").trim();
-}
+const sentencesOf = (text: string) => text.split(/(?<=[.!?]["”’)\]]*)\s+|(?<=[。！？])/).filter(s => s.trim());
 
-async function extractTextFromPdf(bytes: Uint8Array): Promise<string> {
-  const pdf = await openPdf(bytes);
+/** Cut a text into parts the model can read whole, at the end of a sentence where there is one */
+export function splitText(text: string): string[] {
   const parts: string[] = [];
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    parts.push(content.items.map((it: any) => it.str).join(" "));
+  let part: string[] = [], letters = 0;
+  const flush = () => { if (part.length) parts.push(part.join(" ")); part = []; letters = 0; };
+  for (const sentence of sentencesOf(text)) {
+    let words = sentence.split(/\s+/).filter(Boolean);
+    // A sentence without an end, such as a table or a list, or a word as long as a page
+    words = words.flatMap(w => w.length > PART_LETTERS ? w.match(new RegExp(`.{1,${PART_LETTERS - 1}}`, "gs"))! : [w]);
+    const length = words.reduce((sum, w) => sum + w.length + 1, 0);
+    if (part.length + words.length > PART_WORDS || letters + length > PART_LETTERS) flush();
+    for (const word of words) {
+      if (part.length >= PART_WORDS || letters + word.length + 1 > PART_LETTERS) flush();
+      part.push(word);
+      letters += word.length + 1;
+    }
   }
-  return parts.join("\n").replace(/\s+/g, " ").trim();
+  flush();
+  // A few words at the end are too little for a summary of their own; the part before has room to spare
+  if (parts.length > 1 && wordsIn(parts.at(-1)!) < 40) parts.splice(-2, 2, parts.slice(-2).join(" "));
+  return parts;
 }
 
-async function extractTextFromDocx(bytes: Uint8Array): Promise<string> {
-  const zip = await JSZip.loadAsync(bytes);
-  const docXml = await zip.file("word/document.xml")?.async("text");
-  if (!docXml) throw new Error("Invalid DOCX: missing word/document.xml");
-  const doc = new DOMParser().parseFromString(docXml, "application/xml");
-  const textNodes = doc.getElementsByTagName("w:t");
-  const parts: string[] = [];
-  for (let i = 0; i < textNodes.length; i++) {
-    parts.push(textNodes[i].textContent || "");
+/**
+ * The models write three or four sentences, whatever the text, and make things up when they have to go on.
+ * So a longer summary is made of several: this cuts a text into `count` parts of about the same length.
+ */
+function splitEvenly(text: string, count: number): string[] {
+  const sentences = sentencesOf(text), total = wordsIn(text), parts: string[][] = Array.from({ length: count }, () => []);
+  let before = 0;
+  for (const sentence of sentences) {
+    const words = wordsIn(sentence);
+    parts[Math.min(count - 1, Math.floor((before + words / 2) / total * count))].push(sentence.replace(/\s+/g, " "));
+    before += words;
   }
-  return parts.join(" ").replace(/\s+/g, " ").trim();
+  return parts.filter(p => p.length).map(p => p.join(" "));
+}
+const ONE_SUMMARY = 55;
+
+function partsFor(text: string, limit: number): string[] {
+  const whole = splitText(text), wanted = Math.round(limit / ONE_SUMMARY);
+  if (whole.length >= wanted) return whole;
+  const even = splitEvenly(text, wanted);
+  return even.every(p => wordsIn(p) <= PART_WORDS && p.length <= PART_LETTERS) ? even : whole;
 }
 
-async function fetchUrlText(url: string): Promise<string> {
-  // Try direct fetch first
+export type SumProgress = { step: "model" } & ModelProgress | { step: "parts"; done: number; total: number };
+
+/** The models were trained on news with a space before every full stop */
+function tidy(summary: string, limit: number): string {
+  const text = summary.replace(/\s+/g, " ").replace(/ ([.,!?;:])(?=\s|$)/g, "$1").trim();
+  if (!/[\p{L}\p{N}]$/u.test(text)) return text;
+  // Cut off in the middle of a sentence when it got too long; otherwise only the full stop is missing
+  const end = Math.max(...[". ", "! ", "? "].map(e => text.lastIndexOf(e)));
+  return wordsIn(text) >= limit * .85 && end > text.length / 3 ? text.slice(0, end + 1) : `${text}.`;
+}
+
+/** A summary of about `limit` words. A text that is short enough comes back as it is. */
+export async function summarize(text: string, limit: number, { onProgress, signal }: {
+  onProgress?: (progress: SumProgress) => void; signal?: AbortSignal;
+} = {}): Promise<string> {
+  if (wordsIn(text) <= limit) return text.trim();
+  const onGpu = settings.aiDevice !== "wasm" && !gpuFailed;
   try {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const html = await resp.text();
-    const text = extractTextFromHtml(html);
-    if (text) return text;
-  } catch {
-    // Direct fetch blocked by CORS
-  }
+    await ask({ type: "load", modelKey: settings.sumModel, forceDevice: onGpu ? undefined : "wasm", cacheModels: getCachePref() === "yes" },
+      signal, p => { if (!signal?.aborted) onProgress?.({ step: "model", ...p }); });
 
-  // Fall back to CORS proxies only if user opted in
-  if (settings.sumProxy) {
-    const proxies = [
-      `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-      `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
-    ];
-    for (const proxyUrl of proxies) {
-      try {
-        const resp = await fetch(proxyUrl);
-        if (!resp.ok) continue;
-        const html = await resp.text();
-        const text = extractTextFromHtml(html);
-        if (text) return text;
-      } catch { continue; }
+    for (let round = 1, rest = text; ; round++) {
+      const parts = partsFor(rest, limit), summaries: string[] = [];
+      for (const part of parts) {
+        onProgress?.({ step: "parts", done: summaries.length, total: parts.length });
+        // A part that is short already says what matters
+        const words = wordsIn(part), most = Math.max(40, Math.round(limit / Math.min(parts.length, Math.max(1, Math.round(limit / ONE_SUMMARY)))));
+        if (words <= 25) { summaries.push(part); continue; }
+        const { summary } = await ask({ type: "summarize", text: part, maxLength: Math.round(most * 1.6), minLength: Math.min(Math.round(most * .7), Math.round(words * .6)) }, signal);
+        summaries.push(tidy(summary, most * 1.6 / 1.3));
+      }
+      rest = summaries.join("\n\n");
+      // Still too long: the summaries are read as a new text
+      if (parts.length === 1 || wordsIn(rest) <= limit * 1.4 || round === 6) return rest;
     }
+  } catch (err) {
+    if (!(err instanceof GpuError) || !onGpu) throw err;
+    console.warn("[Summarize] GPU failed, switching to CPU:", err.message);
+    gpuFailed = true;
+    return summarize(text, limit, { onProgress, signal });
   }
-
-  throw new Error(
-    settings.sumProxy
-      ? "Could not fetch URL — all methods failed. The site may block external access."
-      : "Blocked by CORS. Enable \"CORS proxy\" in Summarize settings to fetch cross-origin URLs (routes through a third-party server)."
-  );
 }
 
-// ── Chunked summarization ───────────────────────────────────────────────────
-function chunkText(text: string, maxWords: number): string[] {
-  const words = text.split(/\s+/);
-  const chunks: string[] = [];
-  for (let i = 0; i < words.length; i += maxWords) {
-    chunks.push(words.slice(i, i + maxWords).join(" "));
-  }
-  return chunks;
+// ── Text from files ─────────────────────────────────────────────────────────
+/** What went wrong with a file or a page. The message is for the person. */
+export class ReadError extends Error {
+  constructor(message: string, readonly why: "scan" | "blocked" | "other" = "other") { super(message); }
 }
 
-async function summarizeText(
-  text: string,
-  wordLimit: number,
-  onProgress?: (pct: number, msg: string) => void,
-): Promise<string> {
-  // Load model in worker
-  const modelKey = getSumModel();
-  createSumWorker();
-  const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
-  await sumWorkerRequest({ type: 'load', modelKey, forceDevice: aiDevice === "wasm" ? "wasm" : undefined, cacheModels: getCachePref() === "yes" }, onProgress);
+const PLAIN = /^(txt|md|csv|json|xml|log|yaml|yml|toml|ini|cfg|conf)$/;
+const BLOCKS = "address,article,aside,blockquote,dd,div,dl,dt,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hr,li,main,nav,ol,p,pre,section,table,tr,ul";
 
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length <= wordLimit) return text; // Already short enough
-
-  const maxTokens = Math.round(wordLimit * 1.3);
-  const minTokens = Math.round(wordLimit * 0.4);
-
-  // For long docs, chunk and summarize each part
-  if (words.length > 1200) {
-    const chunks = chunkText(text, 1000);
-    const partials: string[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-      onProgress?.(Math.round(((i + 1) / (chunks.length + 1)) * 100), `Summarizing chunk ${i + 1}/${chunks.length}...`);
-      const result = await sumWorkerRequest({ type: 'summarize', text: chunks[i], maxLength: maxTokens, minLength: Math.min(minTokens, 30) });
-      partials.push(result.summary);
-    }
-    // If combined partials are still long, do a final pass
-    const combined = partials.join(" ");
-    if (combined.split(/\s+/).length > wordLimit * 1.5) {
-      onProgress?.(95, "Final summarization pass...");
-      const final = await sumWorkerRequest({ type: 'summarize', text: combined, maxLength: maxTokens, minLength: minTokens });
-      return final.summary;
-    }
-    return combined;
-  }
-
-  onProgress?.(80, "Summarizing...");
-  const result = await sumWorkerRequest({ type: 'summarize', text, maxLength: maxTokens, minLength: minTokens });
-  return result.summary;
+/** The text of a web page with its paragraphs. The menus around an article are left out. */
+export function textFromHtml(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  if (!doc.body) return "";
+  for (const el of doc.querySelectorAll("script, style, noscript, template, svg")) el.remove();
+  for (const el of doc.querySelectorAll("br")) el.replaceWith("\n");
+  for (const el of doc.querySelectorAll("td, th")) el.append(" ");
+  for (const el of doc.querySelectorAll(BLOCKS)) { el.before("\n\n"); el.after("\n\n"); }
+  const read = (el: Element) => (el.textContent ?? "").replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{2,}/g, "\n\n").trim();
+  const articles = doc.querySelectorAll("article"), article = articles.length === 1 ? articles[0] : doc.querySelector("main, [role=main]");
+  const text = article ? read(article) : "";
+  if (wordsIn(text) >= 150) return text;
+  const whole = read(doc.body);
+  for (const el of doc.querySelectorAll("nav, footer, [role=navigation]")) el.remove();
+  const rest = read(doc.body);
+  return wordsIn(rest) >= 20 ? rest : whole;
 }
 
-// ── Init ────────────────────────────────────────────────────────────────────
-export function initSummarizeTool() {
-  // DOM refs
-  const tabs = document.querySelectorAll<HTMLButtonElement>(".sum-tab");
-  const uploadPanel = document.getElementById("sum-upload-panel") as HTMLDivElement;
-  const textPanel = document.getElementById("sum-text-panel") as HTMLDivElement;
-  const urlPanel = document.getElementById("sum-url-panel") as HTMLDivElement;
-
-  const fileDrop = document.getElementById("sum-file-drop") as HTMLDivElement;
-  const fileInput = document.getElementById("sum-file-input") as HTMLInputElement;
-  const fileName = document.getElementById("sum-file-name") as HTMLSpanElement;
-  const textInput = document.getElementById("sum-text-input") as HTMLTextAreaElement;
-  const urlInput = document.getElementById("sum-url-input") as HTMLInputElement;
-  const fetchBtn = document.getElementById("sum-fetch-btn") as HTMLButtonElement;
-  const wordLimitInput = document.getElementById("sum-word-limit") as HTMLInputElement;
-  const textWordLimitInput = document.querySelector(".sum-text-word-limit") as HTMLInputElement;
-  const urlWordLimitInput = document.querySelector(".sum-url-word-limit") as HTMLInputElement;
-  const summarizeBtn = document.getElementById("sum-summarize-btn") as HTMLButtonElement;
-  const textSummarizeBtn = document.querySelector(".sum-text-summarize-btn") as HTMLButtonElement;
-  const urlSummarizeBtn = document.querySelector(".sum-url-summarize-btn") as HTMLButtonElement;
-
-  const progress = document.getElementById("sum-progress") as HTMLDivElement;
-  const progressFill = progress.querySelector(".speech-progress-fill") as HTMLDivElement;
-  const progressText = progress.querySelector(".speech-progress-text") as HTMLSpanElement;
-
-  const output = document.getElementById("sum-output") as HTMLDivElement;
-  const resultArea = document.getElementById("sum-result") as HTMLTextAreaElement;
-  const copyBtn = document.getElementById("sum-copy-btn") as HTMLButtonElement;
-  const downloadBtn = document.getElementById("sum-download-btn") as HTMLButtonElement;
-
-  let currentFile: File | null = null;
-  let extractedText = "";
-  let activeTab: "upload" | "text" | "url" = "upload";
-
-  onSetting("sumWords", words => {
-    for (const input of [wordLimitInput, textWordLimitInput, urlWordLimitInput]) input.value = String(words);
-  }, { now: true });
-
-  // ── Tab switching ──────────────────────────────────────────────────────
-  for (const tab of tabs) {
-    tab.addEventListener("click", () => {
-      const target = tab.dataset.tab as "upload" | "text" | "url";
-      activeTab = target;
-      extractedText = "";
-      tabs.forEach(t => t.classList.toggle("active", t === tab));
-      uploadPanel.classList.toggle("active", target === "upload");
-      textPanel.classList.toggle("active", target === "text");
-      urlPanel.classList.toggle("active", target === "url");
-      updateSummarizeBtn();
-    });
-  }
-
-  // ── File handling ──────────────────────────────────────────────────────
-  fileDrop.addEventListener("click", () => fileInput.click());
-  fileDrop.addEventListener("dragover", e => { e.preventDefault(); fileDrop.classList.add("dragover"); });
-  fileDrop.addEventListener("dragleave", () => fileDrop.classList.remove("dragover"));
-  fileDrop.addEventListener("drop", e => {
-    e.preventDefault();
-    fileDrop.classList.remove("dragover");
-    if (e.dataTransfer?.files[0]) handleFile(e.dataTransfer.files[0]);
+async function textFromPdf(bytes: Uint8Array, showPage?: (canvas: HTMLCanvasElement) => void): Promise<string> {
+  const pdf = await openPdf(bytes).catch(err => {
+    throw new ReadError(err?.name === "PasswordException" ? "This PDF is locked with a password." : "This PDF can’t be read. It may be damaged.");
   });
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files?.[0]) handleFile(fileInput.files[0]);
-  });
-
-  function handleFile(file: File) {
-    currentFile = file;
-    fileName.textContent = file.name;
-    extractedText = "";
-    output.classList.add("hidden");
-    updateSummarizeBtn();
-  }
-
-  // ── Text input handling ─────────────────────────────────────────────────
-  textInput.addEventListener("input", updateSummarizeBtn);
-  textSummarizeBtn?.addEventListener("click", () => {
-    if (textSummarizeBtn.classList.contains("disabled")) return;
-    doSummarize();
-  });
-
-  // ── URL handling ───────────────────────────────────────────────────────
-  urlInput.addEventListener("input", updateSummarizeBtn);
-  fetchBtn.addEventListener("click", async () => {
-    const url = urlInput.value.trim();
-    if (!url) return;
-    try {
-      fetchBtn.disabled = true;
-      fetchBtn.textContent = "Fetching...";
-      extractedText = await fetchUrlText(url);
-      if (!extractedText) throw new Error("No text content found at URL");
-      updateSummarizeBtn();
-    } catch (err: any) {
-      const msg = err?.message?.includes("Failed to fetch")
-        ? "Could not fetch URL. This is likely blocked by CORS — the target site does not allow cross-origin requests from browsers."
-        : err?.message || "Failed to fetch URL";
-      alert(msg);
-    } finally {
-      fetchBtn.disabled = false;
-      fetchBtn.textContent = "Fetch";
-    }
-  });
-
-  // URL panel summarize button
-  urlSummarizeBtn?.addEventListener("click", () => doSummarize());
-
-  // ── Summarize button state ─────────────────────────────────────────────
-  function updateSummarizeBtn() {
-    const uploadReady = !!currentFile;
-    const textReady = !!textInput.value.trim();
-    const urlReady = !!urlInput.value.trim();
-    summarizeBtn.classList.toggle("disabled", !uploadReady);
-    textSummarizeBtn?.classList.toggle("disabled", !textReady);
-    urlSummarizeBtn?.classList.toggle("disabled", !urlReady);
-  }
-
-  // ── Progress helpers ───────────────────────────────────────────────────
-  function showProgress(pct: number, msg: string) {
-    progress.classList.remove("hidden");
-    progressFill.style.width = `${pct}%`;
-    progressText.textContent = msg;
-  }
-
-  function hideProgress() {
-    progress.classList.add("hidden");
-    progressFill.style.width = "0%";
-  }
-
-  // ── Extract text from file ─────────────────────────────────────────────
-  async function extractFromFile(file: File): Promise<string> {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const ext = file.name.split(".").pop()?.toLowerCase() || "";
-
-    if (["txt", "md", "csv", "json", "xml", "log", "yaml", "yml", "toml", "ini", "cfg", "conf"].includes(ext)) {
-      return extractTextFromTxt(bytes);
-    }
-    if (ext === "html" || ext === "htm") {
-      return extractTextFromHtml(new TextDecoder().decode(bytes));
-    }
-    if (ext === "pdf") {
-      return extractTextFromPdf(bytes);
-    }
-    if (ext === "docx") {
-      return extractTextFromDocx(bytes);
-    }
-    throw new Error(`Unsupported file type: .${ext}`);
-  }
-
-  // ── Summarize handler ──────────────────────────────────────────────────
-  async function doSummarize() {
-    const wlInput = activeTab === "url" ? urlWordLimitInput : activeTab === "text" ? textWordLimitInput : wordLimitInput;
-    const wordLimit = Math.max(50, Math.min(500, parseInt(wlInput?.value || wordLimitInput.value) || 150));
-    output.classList.add("hidden");
-
-    try {
-      // Extract text if needed
-      if (!extractedText) {
-        if (activeTab === "upload" && currentFile) {
-          showProgress(10, "Extracting text...");
-          extractedText = await extractFromFile(currentFile);
-        } else if (activeTab === "text") {
-          extractedText = textInput.value.trim();
-        } else if (activeTab === "url") {
-          showProgress(10, "Fetching URL...");
-          extractedText = await fetchUrlText(urlInput.value.trim());
+  try {
+    const pages: string[] = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      let text = "", lastY: number | null = null, lastHeight = 0;
+      for (const item of (await page.getTextContent()).items as any[]) {
+        if (typeof item.str !== "string") continue;
+        if (item.str.trim()) {
+          const y = item.transform[5], height = item.height || lastHeight;
+          // A wide gap between two lines is a new paragraph
+          if (lastY !== null && lastY - y > Math.max(height, lastHeight) * 1.9) text += "\n\n";
+          lastY = y;
+          lastHeight = height;
         }
+        text += item.str + " ";
       }
-
-      if (!extractedText || extractedText.trim().length < 20) {
-        alert("Not enough text content to summarize.");
-        hideProgress();
-        return;
+      pages.push(text.replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").trim());
+      if (i === 1 && showPage) {
+        const size = page.getViewport({ scale: 1 }), canvas = document.createElement("canvas");
+        const viewport = page.getViewport({ scale: 720 / size.width });
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        await page.render({ canvas, viewport }).promise.then(() => showPage(canvas), err => console.warn("[Summarize] No picture of the page:", err));
       }
-
-      showProgress(20, "Loading AI model...");
-
-      const summary = await summarizeText(extractedText, wordLimit, (pct, msg) => {
-        showProgress(20 + Math.round(pct * 0.8), msg);
-      });
-
-      resultArea.value = summary;
-      output.classList.remove("hidden");
-      showProgress(100, "Done!");
-      setTimeout(hideProgress, 1500);
-    } catch (err: any) {
-      console.error("[Summarize] Error:", err);
-      alert(err?.message || "Summarization failed");
-      hideProgress();
+      page.cleanup();
     }
+    const text = pages.filter(Boolean).join("\n\n");
+    if (!text) throw new ReadError("There is no text in this PDF, only pictures. OCR can read those.", "scan");
+    return text;
+  } finally {
+    void pdf.loadingTask.destroy();
   }
+}
 
-  summarizeBtn.addEventListener("click", () => {
-    if (summarizeBtn.classList.contains("disabled")) return;
-    doSummarize();
-  });
+async function textFromDocx(bytes: Uint8Array): Promise<string> {
+  const xml = await JSZip.loadAsync(bytes).then(zip => zip.file("word/document.xml")?.async("text")).catch(() => undefined);
+  if (!xml) throw new ReadError("This Word file can’t be read. It may be damaged.");
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  // One paragraph per w:p. Words are often cut into several w:t.
+  const paragraphs = new Map<Element, string>();
+  for (const el of doc.querySelectorAll("*")) {
+    const add = el.nodeName === "w:t" ? el.textContent : el.nodeName === "w:tab" || el.nodeName === "w:br" ? " " : null;
+    if (!add) continue;
+    let p = el.parentElement, old = false;
+    // Older Word versions get the same text box a second time
+    for (let up = p; up; up = up.parentElement) if (up.nodeName === "mc:Fallback") old = true;
+    while (p && p.nodeName !== "w:p") p = p.parentElement;
+    if (p && !old) paragraphs.set(p, (paragraphs.get(p) ?? "") + add);
+  }
+  return [...paragraphs.values()].map(t => t.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n\n");
+}
 
-  // ── Copy + download ────────────────────────────────────────────────────
-  copyBtn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(resultArea.value);
-      const orig = copyBtn.textContent;
-      copyBtn.textContent = "Copied!";
-      setTimeout(() => { copyBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg> Copy`; }, 1500);
-    } catch { /* clipboard not available */ }
-  });
+/** The text of a file. `showPage` gets a picture of the first page of a PDF. */
+export async function readFile(file: File, showPage?: (canvas: HTMLCanvasElement) => void): Promise<string> {
+  const ext = file.name.includes(".") ? file.name.split(".").pop()!.toLowerCase() : "";
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text: string;
+  if (PLAIN.test(ext) || (!ext && file.type.startsWith("text/"))) text = new TextDecoder().decode(bytes).replace(/\r\n?/g, "\n").trim();
+  else if (ext === "html" || ext === "htm") text = textFromHtml(new TextDecoder().decode(bytes));
+  else if (ext === "pdf") text = await textFromPdf(bytes, showPage);
+  else if (ext === "docx") text = await textFromDocx(bytes);
+  else throw new ReadError(`${ext ? `.${ext} files` : "Files like this"} can’t be read here. PDF, Word (.docx), web pages and plain text can.`);
+  if (!text) throw new ReadError("There is no text in this file.");
+  return text;
+}
 
-  downloadBtn.addEventListener("click", () => {
-    const blob = new Blob([resultArea.value], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "summary.txt";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  });
+// ── Text from web pages ─────────────────────────────────────────────────────
+/** A web address as people type it, or null */
+export function asAddress(text: string): string | null {
+  const t = text.trim();
+  if (!/^(https?:\/\/|www\.)\S+$/i.test(t)) return null;
+  try { return new URL(/^www\./i.test(t) ? `https://${t}` : t).href; } catch { return null; }
+}
 
-  // ── Read Aloud (TTS) ─────────────────────────────────────────────────
-  const readAloudBtn = document.getElementById("sum-read-aloud-btn") as HTMLButtonElement;
-  const ttsProgress = document.getElementById("sum-tts-progress") as HTMLDivElement;
-  const ttsProgressFill = ttsProgress.querySelector(".speech-progress-fill") as HTMLDivElement;
-  const ttsProgressText = ttsProgress.querySelector(".speech-progress-text") as HTMLSpanElement;
-  const ttsFreezeWarn = ttsProgress.querySelector(".speech-freeze-warning") as HTMLParagraphElement;
-  const ttsPlayer = document.getElementById("sum-tts-player") as HTMLDivElement;
-  const wordDisplay = document.getElementById("sum-word-display") as HTMLDivElement;
-  const ttsAudio = document.getElementById("sum-tts-audio") as HTMLAudioElement;
-  const playBtn = document.getElementById("sum-play-btn") as HTMLButtonElement;
-  const skipBack = document.getElementById("sum-skip-back") as HTMLButtonElement;
-  const skipForward = document.getElementById("sum-skip-forward") as HTMLButtonElement;
-  const seekBar = document.getElementById("sum-seek-bar") as HTMLDivElement;
-  const seekFill = document.getElementById("sum-seek-fill") as HTMLDivElement;
-  const seekThumb = document.getElementById("sum-seek-thumb") as HTMLDivElement;
-  const timeCurrent = document.getElementById("sum-time-current") as HTMLSpanElement;
-  const timeDuration = document.getElementById("sum-time-duration") as HTMLSpanElement;
-
-  playBtn.innerHTML = PLAY_SVG;
-
-  let wordTimings: WordTiming[] = [];
-  let activeWordIdx = -1;
-  let ttsAudioUrl: string | null = null;
-  let ttsGenerating = false;
-
-  // ── Highlight state for shared updateWordHighlight (no sentence teleprompter) ──
-  const hlState: HighlightState = {
-    wordTimings,
-    activeWordIdx,
-    wordDisplayEl: wordDisplay,
+/** The page is fetched straight from its website. Only with "sumProxy" on, a helper service is asked if that is refused. */
+export async function readAddress(url: string, signal?: AbortSignal): Promise<string> {
+  const read = async (response: Response) => {
+    if (/application\/pdf/i.test(response.headers.get("content-type") ?? "")) return textFromPdf(new Uint8Array(await response.arrayBuffer()));
+    return textFromHtml(await response.text());
   };
-
-  function doUpdateHighlight() {
-    hlState.wordTimings = wordTimings;
-    hlState.activeWordIdx = activeWordIdx;
-
-    const result = updateWordHighlight(ttsAudio.currentTime, hlState);
-    activeWordIdx = result.activeWordIdx;
-  }
-
-  // 60fps highlight loop
-  let hlRaf = 0;
-  function hlLoop() { doUpdateHighlight(); hlRaf = requestAnimationFrame(hlLoop); }
-
-  // Playback controls
-  playBtn.addEventListener("click", () => { ttsAudio.paused ? ttsAudio.play() : ttsAudio.pause(); });
-  ttsAudio.addEventListener("play", () => { playBtn.innerHTML = PAUSE_SVG; cancelAnimationFrame(hlRaf); hlLoop(); });
-  ttsAudio.addEventListener("pause", () => { playBtn.innerHTML = PLAY_SVG; cancelAnimationFrame(hlRaf); });
-  ttsAudio.addEventListener("ended", () => {
-    playBtn.innerHTML = PLAY_SVG;
-    cancelAnimationFrame(hlRaf);
-    if (activeWordIdx >= 0 && activeWordIdx < wordTimings.length) wordTimings[activeWordIdx].el.classList.remove("active");
-    activeWordIdx = -1;
-  });
-  skipBack.addEventListener("click", () => { ttsAudio.currentTime = Math.max(0, ttsAudio.currentTime - 10); });
-  skipForward.addEventListener("click", () => { ttsAudio.currentTime = Math.min(ttsAudio.duration || 0, ttsAudio.currentTime + 10); });
-
-  ttsAudio.addEventListener("timeupdate", () => {
-    if (!ttsAudio.duration) return;
-    const pct = (ttsAudio.currentTime / ttsAudio.duration) * 100;
-    seekFill.style.width = `${pct}%`;
-    seekThumb.style.left = `${pct}%`;
-    timeCurrent.textContent = formatTime(ttsAudio.currentTime);
-    timeDuration.textContent = formatTime(ttsAudio.duration);
-    if (ttsAudio.paused) doUpdateHighlight();
-  });
-  ttsAudio.addEventListener("loadedmetadata", () => {
-    timeCurrent.textContent = "0:00";
-    timeDuration.textContent = formatTime(ttsAudio.duration);
-  });
-
-  // Seek
-  let ttsSeeking = false;
-  function ttsSeekTo(e: MouseEvent | Touch) {
-    const rect = seekBar.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    if (ttsAudio.duration) ttsAudio.currentTime = pct * ttsAudio.duration;
-  }
-  seekBar.addEventListener("mousedown", (e) => { ttsSeeking = true; ttsSeekTo(e); });
-  window.addEventListener("mousemove", (e) => { if (ttsSeeking) ttsSeekTo(e); });
-  window.addEventListener("mouseup", () => { ttsSeeking = false; });
-  seekBar.addEventListener("touchstart", (e) => { ttsSeeking = true; ttsSeekTo(e.touches[0]); }, { passive: true });
-  window.addEventListener("touchmove", (e) => { if (ttsSeeking) ttsSeekTo(e.touches[0]); }, { passive: true });
-  window.addEventListener("touchend", () => { ttsSeeking = false; });
-
-  // Read Aloud button
-  readAloudBtn.addEventListener("click", async () => {
-    const text = resultArea.value.trim();
-    if (!text || ttsGenerating) return;
-
-    ttsGenerating = true;
-    readAloudBtn.classList.add("disabled");
-    ttsProgress.classList.remove("hidden");
-    ttsProgressFill.style.width = "0%";
-    ttsProgressText.textContent = "Loading voice...";
-    ttsFreezeWarn.classList.add("hidden");
-    ttsPlayer.classList.add("hidden");
-
+  const timeout = () => AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]);
+  let status = 0, opened = false;
+  const attempt = async (address: string, own = false) => {
     try {
-      const voice = savedVoice();
-      const tts = await getTts(voice, (pct, msg) => {
-        ttsProgressFill.style.width = `${Math.round(pct * 0.5)}%`;
-        ttsProgressText.textContent = msg;
-      });
-
-      ttsProgressText.textContent = "Generating speech...";
-      ttsProgressFill.style.width = "55%";
-
-      const speed = (() => { try { return parseFloat(localStorage.getItem("convert-tts-speed") ?? "1"); } catch { return 1; } })();
-
-      const audioChunks: Float32Array[] = [];
-      const chunkMeta: Array<{ text: string; samples: number }> = [];
-      let sampleRate = 24000;
-
-      // Split into model-sized chunks (hard-splits any over-long sentence too)
-      const chunks = chunkTextForTTS(text);
-
-      const wordSpans = buildWordSpans(wordDisplay, chunks);
-
-      for (let i = 0; i < chunks.length; i++) {
-        ttsProgressText.textContent = chunks.length > 1
-          ? `Generating speech (${i + 1}/${chunks.length})...`
-          : "Generating speech (this may take a moment)...";
-        ttsProgressFill.style.width = `${Math.min(92, 55 + ((i + 1) / chunks.length) * 37)}%`;
-
-        const result = await tts.generate(chunks[i], { voice, speed });
-        const data: Float32Array = result?.data ?? result?.audio;
-        if (!data || !(data instanceof Float32Array) || data.length === 0) {
-          throw new Error("TTS generated empty audio.");
-        }
-        sampleRate = result.sampling_rate || 24000;
-        audioChunks.push(data);
-        chunkMeta.push({ text: chunks[i], samples: data.length });
-      }
-
-      ttsProgressFill.style.width = "94%";
-      ttsProgressText.textContent = "Encoding audio...";
-      ttsFreezeWarn.classList.add("hidden");
-
-      wordTimings = buildTimings(chunkMeta, sampleRate, wordSpans);
-      activeWordIdx = -1;
-
-      // Encode straight from the chunks (releasing each as it's written) rather
-      // than concatenating into one big Float32Array first — halves peak memory
-      // so long recordings don't OOM-crash the tab.
-      const wavBlob = encodeWavFromChunks(audioChunks, sampleRate);
-      if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
-      ttsAudioUrl = URL.createObjectURL(wavBlob);
-      ttsAudio.src = ttsAudioUrl;
-      ttsAudio.load();
-
-      ttsProgressFill.style.width = "100%";
-      ttsProgressText.textContent = "Done!";
-      ttsPlayer.classList.remove("hidden");
-      setTimeout(() => { ttsProgress.classList.add("hidden"); }, 600);
-
-    } catch (err: any) {
-      console.error("[Summarize TTS] Error:", err);
-      ttsProgressText.textContent = `Error: ${err?.message || "Generation failed."}`;
-      ttsFreezeWarn.classList.add("hidden");
-    } finally {
-      ttsGenerating = false;
-      readAloudBtn.classList.remove("disabled");
+      const response = await fetch(address, { signal: timeout() });
+      if (!response.ok) { if (own) status = response.status; return ""; }
+      const text = await read(response);
+      if (own) opened = true;
+      return text;
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (err instanceof ReadError) throw err;
+      return "";
     }
-  });
-
-  updateSummarizeBtn();
+  };
+  let text = await attempt(url, true);
+  if (!text && settings.sumProxy) {
+    text = await attempt(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`)
+      || await attempt(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`);
+  }
+  if (text) return text;
+  if (!navigator.onLine) throw new ReadError("You are offline. Connect to the internet, then try again.");
+  if (opened) throw new ReadError("There is no text on this page. It may only appear after the page has started.");
+  if (status === 404 || status === 410) throw new ReadError("The website says that this page doesn’t exist. Check the address.");
+  throw new ReadError(settings.sumProxy ? "The helper service couldn’t get this page either." : "", "blocked");
 }

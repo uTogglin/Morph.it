@@ -1,6 +1,6 @@
 // Web Worker for BART/DistilBART summarization inference
 
-import { detectDevice, getDefaultDtype, loadTransformers } from "./utils/worker-gpu-utils";
+import { detectDevice, getDefaultDtype, isNetworkError, loadTransformers } from "./utils/worker-gpu-utils";
 
 const ctx = self as unknown as Worker;
 
@@ -12,9 +12,14 @@ const MODELS: Record<string, { id: string; label: string }> = {
 
 let summarizer: any = null;
 let loadedModelKey: string | null = null;
+let device: "webgpu" | "wasm" = "wasm";
+/** Ends the text that is being summarized */
+let interrupt: (() => void) | null = null;
 
 ctx.onmessage = async (e: MessageEvent) => {
   const { type } = e.data;
+
+  if (type === "cancel") { interrupt?.(); return; }
 
   if (type === "load") {
     const { modelKey } = e.data;
@@ -29,27 +34,30 @@ ctx.onmessage = async (e: MessageEvent) => {
     try {
       const { pipeline } = await loadTransformers(e.data.cacheModels);
 
-      const device = await detectDevice(e.data.forceDevice);
+      device = await detectDevice(e.data.forceDevice);
       const dtype = getDefaultDtype(device);
 
       console.log(`[Summarize Worker] device=${device}, dtype=${dtype}`);
-      ctx.postMessage({ type: "progress", pct: 0, msg: `Loading ${modelInfo.label} (${device})...` });
+      ctx.postMessage({ type: "progress", loaded: 0, total: 0, downloading: false });
 
-      let lastUpdate = 0;
+      // The model comes in several files; the progress is that of all of them together
+      const files = new Map<string, { loaded: number; total: number }>();
+      let lastUpdate = 0, downloading = false;
       // Transformers.js v4 dropped the "summarization" alias of this pipeline
       summarizer = await pipeline("text2text-generation", modelInfo.id, {
         device,
         dtype,
         progress_callback: (info: any) => {
-          if (info.status === "progress" && typeof info.progress === "number") {
-            const now = performance.now();
-            if (now - lastUpdate < 200) return;
-            lastUpdate = now;
-            const loaded = info.loaded ? (info.loaded / 1024 / 1024).toFixed(0) : "";
-            const total = info.total ? (info.total / 1024 / 1024).toFixed(0) : "";
-            const sizeInfo = loaded && total ? ` — ${loaded} / ${total} MB` : "";
-            ctx.postMessage({ type: "progress", pct: Math.round(info.progress), msg: `Downloading ${modelInfo.label}${sizeInfo}` });
-          }
+          if (info.status !== "progress" || !info.loaded || !info.total) return;
+          files.set(info.file ?? "", { loaded: info.loaded, total: info.total });
+          // What is kept on this device arrives in one piece
+          if (info.loaded < info.total * 0.95) downloading = true;
+          const now = performance.now();
+          if (now - lastUpdate < 200) return;
+          lastUpdate = now;
+          let loaded = 0, total = 0;
+          for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+          ctx.postMessage({ type: "progress", loaded, total, downloading });
         },
       } as any);
 
@@ -58,7 +66,8 @@ ctx.onmessage = async (e: MessageEvent) => {
       ctx.postMessage({ type: "loaded" });
     } catch (err: any) {
       summarizer = null;
-      ctx.postMessage({ type: "error", message: err?.message || "Failed to load summarization model" });
+      const network = isNetworkError(err);
+      ctx.postMessage({ type: "error", network, gpuFailed: device === "webgpu" && !network, message: err?.message || "Failed to load summarization model" });
     }
     return;
   }
@@ -68,10 +77,15 @@ ctx.onmessage = async (e: MessageEvent) => {
     if (!summarizer) { ctx.postMessage({ type: "error", message: "Model not loaded" }); return; }
 
     try {
-      const result = await summarizer(text, { max_length: maxLength, min_length: minLength });
+      const { InterruptableStoppingCriteria } = await import("@huggingface/transformers");
+      const stopping = new InterruptableStoppingCriteria();
+      interrupt = () => stopping.interrupt();
+      const result = await summarizer(text, { max_length: maxLength, min_length: minLength, stopping_criteria: stopping });
       ctx.postMessage({ type: "result", summary: result[0].generated_text });
     } catch (err: any) {
-      ctx.postMessage({ type: "error", message: err?.message || "Summarization failed" });
+      ctx.postMessage({ type: "error", gpuFailed: device === "webgpu", message: err?.message || "Summarization failed" });
+    } finally {
+      interrupt = null;
     }
     return;
   }

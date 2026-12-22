@@ -17,10 +17,14 @@ let nextId = 0;
 /** Set once the GPU has failed, so later text doesn't wait for it to fail again. */
 let gpuBroken = false;
 
+/** Ends the request that is running, if there is one */
+let endRequest: ((err: Error) => void) | null = null;
+
 /** Free the model's memory. The next request loads it again. */
-export function stopKitten() {
+export function stopKitten(reason: Error = new Error("The speech model was unloaded")) {
   worker?.terminate();
   worker = null;
+  endRequest?.(reason);
 }
 
 class GpuError extends Error {}
@@ -29,8 +33,9 @@ function runOnce(req: KittenRequest, onProgress?: Progress): Promise<{ data: Flo
   const w = worker ??= new Worker(new URL("./kitten-worker.ts", import.meta.url), { type: "module" });
   return new Promise((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const settle = () => { clearTimeout(timer); w.onmessage = w.onerror = null; };
+    const settle = () => { clearTimeout(timer); endRequest = null; w.onmessage = w.onerror = null; };
     const fail = (err: Error) => { settle(); stopKitten(); reject(err); };
+    endRequest = err => { settle(); reject(err); };
     let onGpu = !req.forceWasm;
     const arm = () => {
       clearTimeout(timer);

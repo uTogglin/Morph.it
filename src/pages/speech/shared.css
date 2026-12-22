@@ -1,0 +1,16 @@
+/* What "Text and speech" and "Summarize" have in common */
+:is(#speech-page, #summarize-page) { max-width: 1440px; margin: 0 auto; padding: 0 60px 36px 56px; }
+:is(#speech-page, #summarize-page) .paper:focus-within { outline: 2px solid var(--r); outline-offset: 5px; }
+:is(#speech-page, #summarize-page) .act .q { margin-top: 12px; }
+:is(#speech-page, #summarize-page) .wait .bar { margin-bottom: 16px; }
+:is(#speech-page, #summarize-page) .wait p { font-size: 17px; }
+:is(#speech-page, #summarize-page) .wait .q { font-size: 15px; margin-top: 4px; }
+:is(#speech-page, #summarize-page) .wv2 svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+:is(#speech-page, #summarize-page) .wv2 .b { opacity: .38; }
+:is(#speech-page, #summarize-page) .wv2 .a { clip-path: inset(0 calc(100% - var(--p)) 0 0); }
+:is(#speech-page, #summarize-page) .wait .st-b { margin-top: 24px; padding: 0 22px; font-weight: 500; }
+:is(#speech-page, #summarize-page) .wait p:empty { display: none; }
+:is(#speech-page, #summarize-page) .problem>.note { margin-bottom: 14px; }
+:is(#speech-page, #summarize-page) .slide figcaption { gap: 16px; }
+:is(#speech-page, #summarize-page) .slide figcaption b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(#speech-page, #summarize-page) .slide figcaption span { flex: none; }

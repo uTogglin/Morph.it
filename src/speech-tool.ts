@@ -2,16 +2,11 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload } from "./cdn.ts";
 import { getCachePref } from "./cached-fetch.ts";
 import { speakKitten, stopKitten } from "./kitten-tts.ts";
-import { onSetting, settings } from "./settings/store.ts";
-import { parseKittenVoice, savedVoice, showVoice } from "./tts-voices.ts";
+import { settings } from "./settings/store.ts";
+import { parseKittenVoice, savedVoice } from "./tts-voices.ts";
 
 export { savedVoice };
-import {
-  PLAY_SVG, PAUSE_SVG,
-  formatTime, buildWordSpans, buildTimings, chunkTextForTTS,
-  updateWordHighlight, buildSentenceTimings,
-  type WordTiming, type SentenceTiming, type HighlightState,
-} from "./utils/tts-player.ts";
+import { chunkTextForTTS } from "./utils/tts-player.ts";
 
 // ── FFmpeg instance for WAV→MP3 ────────────────────────────────────────────
 let speechFFmpeg: FFmpeg | null = null;
@@ -19,9 +14,11 @@ let speechFFmpegReady: Promise<void> | null = null;
 
 async function getSpeechFFmpeg(): Promise<FFmpeg> {
   if (!speechFFmpeg) speechFFmpeg = new FFmpeg();
-  if (!speechFFmpegReady) speechFFmpegReady = speechFFmpeg.load({ coreURL: await cdnUrlPreload("ffmpegCore") }).then(() => {});
+  const ff = speechFFmpeg;
+  // A failed start is forgotten, so that the next try can work
+  speechFFmpegReady ??= cdnUrlPreload("ffmpegCore").then(coreURL => ff.load({ coreURL })).then(() => {}, err => { speechFFmpegReady = null; throw err; });
   await speechFFmpegReady;
-  return speechFFmpeg;
+  return ff;
 }
 
 // ── Kokoro TTS via Web Worker ───────────────────────────────────────────────
@@ -184,10 +181,14 @@ let ttsIdleTimer: ReturnType<typeof setTimeout> | undefined;
 const stopKokoro = () => dropKokoroWorker(new Error("The speech model was unloaded"));
 
 /** The engine that speaks `voice`: Kokoro for English, Kitten for the rest. */
-export async function getTts(voice: string, onProgress?: (pct: number, msg: string) => void): Promise<any> {
+export const getTts = (voice: string, onProgress?: (pct: number, msg: string) => void): Promise<any> => openTts(voice, onProgress);
+
+/** The same. `signal` stops the download, or the wait for another text that is being spoken. */
+async function openTts(voice: string, onProgress?: (pct: number, msg: string) => void, signal?: AbortSignal): Promise<any> {
   const kitten = parseKittenVoice(voice);
   const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
     const result = ttsTurn.then(async () => {
+      signal?.throwIfAborted();
       clearTimeout(ttsIdleTimer);
       if (kitten) stopKokoro(); else stopKitten();
       try { return await run(); } finally {
@@ -197,8 +198,12 @@ export async function getTts(voice: string, onProgress?: (pct: number, msg: stri
     ttsTurn = result.catch(() => {});
     return result;
   };
-  if (kitten) await inTurn(() => speakKitten("", kitten, 1, onProgress));
-  else await inTurn(() => getKokoro(onProgress));
+  await inTurn(async () => {
+    const stop = () => { if (kitten) stopKitten(signal!.reason); else dropKokoroWorker(signal!.reason); };
+    signal?.addEventListener("abort", stop);
+    try { await (kitten ? speakKitten("", kitten, 1, onProgress) : getKokoro(onProgress)); }
+    finally { signal?.removeEventListener("abort", stop); }
+  });
   return {
     generate: (text: string, opts: { voice: string; speed: number }) =>
       inTurn(() => kitten ? speakKitten(text, kitten, opts.speed, onProgress) : kokoroProxy.generate(text, opts)),
@@ -317,611 +322,80 @@ function writeString(view: DataView, offset: number, str: string) {
   for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
 }
 
-// ── Helpers ────────────────────────────────────────────────────────────────
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+// ── A whole text ───────────────────────────────────────────────────────────
+export interface Speech {
+  wav: Blob;
+  sampleRate: number;
+  /** Seconds */
+  duration: number;
+  /** The pieces that were spoken one after the other, for the times of the words */
+  parts: { text: string; samples: number }[];
+  /** The loudest moment in each of 200 equal stretches, 0 to 1 */
+  peaks: number[];
 }
 
-// ── Init ───────────────────────────────────────────────────────────────────
-export function initSpeechTool() {
-  // DOM refs
-  const tabs = document.querySelectorAll<HTMLButtonElement>(".speech-tab");
-  const ttsPanel = document.getElementById("speech-tts-panel") as HTMLDivElement;
-  const sttPanel = document.getElementById("speech-stt-panel") as HTMLDivElement;
+/** `done` of `total` parts are ready, or the voice is still on its way: `message` says how far */
+export type SpeechProgress = { step: "voice"; percent: number; message: string } | { step: "parts"; done: number; total: number };
 
-  // TTS refs
-  const ttsInput = document.getElementById("speech-tts-input") as HTMLTextAreaElement;
-  const ttsVoice = document.getElementById("speech-tts-voice") as HTMLSelectElement;
-  const ttsSpeed = document.getElementById("speech-tts-speed") as HTMLInputElement;
-  const ttsSpeedLabel = document.getElementById("speech-tts-speed-label") as HTMLSpanElement;
-  const generateBtn = document.getElementById("speech-tts-generate") as HTMLButtonElement;
-  const ttsProgress = document.getElementById("speech-tts-progress") as HTMLDivElement;
-  const ttsProgressFill = ttsProgress.querySelector(".speech-progress-fill") as HTMLDivElement;
-  const ttsProgressText = ttsProgress.querySelector(".speech-progress-text") as HTMLSpanElement;
-  const freezeWarning = ttsProgress.querySelector(".speech-freeze-warning") as HTMLParagraphElement;
+/**
+ * Speak a text of any length. Stopping during the download ends the download; later on, the part being
+ * spoken is still finished in the background, because the loaded voice would be lost otherwise.
+ */
+export async function makeSpeech(text: string, { voice = savedVoice(), speed = settings.ttsSpeed, onProgress, signal }: {
+  voice?: string; speed?: number; onProgress?: (progress: SpeechProgress) => void; signal?: AbortSignal;
+} = {}): Promise<Speech> {
+  const stopped = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  stopped.catch(() => {});
+  const orStop = <T>(work: Promise<T>) => Promise.race([work, stopped]);
 
-  // Player refs (now in fullscreen overlay)
-  const player = document.getElementById("speech-player") as HTMLDivElement;
-  const ttsOverlay = document.getElementById("speech-tts-overlay") as HTMLDivElement;
-  const ttsBackBtn = document.getElementById("speech-tts-back") as HTMLButtonElement;
-  const ttsSentenceEl = document.getElementById("speech-tts-sentence") as HTMLDivElement;
-  const wordDisplay = document.getElementById("speech-word-display") as HTMLDivElement;
-  const audio = document.getElementById("speech-audio") as HTMLAudioElement;
-  const playBtn = document.getElementById("speech-play-btn") as HTMLButtonElement;
-  const skipBack = document.getElementById("speech-skip-back") as HTMLButtonElement;
-  const skipForward = document.getElementById("speech-skip-forward") as HTMLButtonElement;
-  const seekBar = document.getElementById("speech-seek-bar") as HTMLDivElement;
-  const seekFill = document.getElementById("speech-seek-fill") as HTMLDivElement;
-  const seekThumb = document.getElementById("speech-seek-thumb") as HTMLDivElement;
-  const timeCurrent = document.getElementById("speech-time-current") as HTMLSpanElement;
-  const timeDuration = document.getElementById("speech-time-duration") as HTMLSpanElement;
-  const speedDisplay = document.getElementById("speech-tts-speed-display") as HTMLSpanElement | null;
-  const downloadBtn = document.getElementById("speech-download-mp3") as HTMLButtonElement;
-
-  // STT refs
-  const sttModes = document.querySelectorAll<HTMLButtonElement>(".speech-stt-mode");
-  const sttMicContent = document.getElementById("speech-stt-mic") as HTMLDivElement;
-  const sttFileContent = document.getElementById("speech-stt-file") as HTMLDivElement;
-  const sttLang = document.getElementById("speech-stt-lang") as HTMLSelectElement;
-  const sttMicModel = document.getElementById("speech-stt-mic-model") as HTMLSelectElement;
-  const recordBtn = document.getElementById("speech-stt-record") as HTMLButtonElement;
-  const micProgress = document.getElementById("speech-stt-mic-progress") as HTMLDivElement;
-  const micProgressFill = micProgress.querySelector(".speech-progress-fill") as HTMLDivElement;
-  const micProgressText = micProgress.querySelector(".speech-progress-text") as HTMLSpanElement;
-  const micFreezeWarning = micProgress.querySelector(".speech-freeze-warning") as HTMLParagraphElement;
-  const sttFileLang = document.getElementById("speech-stt-file-lang") as HTMLSelectElement;
-  const sttFileModel = document.getElementById("speech-stt-file-model") as HTMLSelectElement;
-  const fileDrop = document.getElementById("speech-file-drop") as HTMLDivElement;
-  const fileInput = document.getElementById("speech-file-input") as HTMLInputElement;
-  const fileName = document.getElementById("speech-stt-file-name") as HTMLSpanElement;
-  const transcribeBtn = document.getElementById("speech-stt-transcribe") as HTMLButtonElement;
-  const sttProgress = document.getElementById("speech-stt-progress") as HTMLDivElement;
-  const sttProgressFill = sttProgress.querySelector(".speech-progress-fill") as HTMLDivElement;
-  const sttProgressText = sttProgress.querySelector(".speech-progress-text") as HTMLSpanElement;
-  const sttFreezeWarning = sttProgress.querySelector(".speech-freeze-warning") as HTMLParagraphElement;
-  const sttOutput = document.getElementById("speech-stt-output") as HTMLDivElement;
-  const sttResult = document.getElementById("speech-stt-result") as HTMLTextAreaElement;
-  const sttCopy = document.getElementById("speech-stt-copy") as HTMLButtonElement;
-
-  // ── The controls here and the settings panel show the same settings ────
-  onSetting("ttsVoice", voice => { if (ttsVoice.value !== voice) showVoice(ttsVoice, voice); }, { now: true });
-  ttsVoice.addEventListener("change", () => { settings.ttsVoice = ttsVoice.value; });
-
-  onSetting("ttsSpeed", speed => {
-    if (parseFloat(ttsSpeed.value) !== speed) ttsSpeed.value = String(speed);
-    ttsSpeedLabel.textContent = `${speed.toFixed(1)}x`;
-    if (speedDisplay) speedDisplay.textContent = `${speed.toFixed(1)}x`;
-  }, { now: true });
-  ttsSpeed.addEventListener("input", () => { settings.ttsSpeed = parseFloat(ttsSpeed.value); });
-
-  onSetting("sttModel", model => { sttMicModel.value = sttFileModel.value = model; }, { now: true });
-  onSetting("sttLanguage", language => { sttLang.value = sttFileLang.value = language; }, { now: true });
-  for (const select of [sttMicModel, sttFileModel]) select.addEventListener("change", () => { settings.sttModel = select.value; });
-  for (const select of [sttLang, sttFileLang]) select.addEventListener("change", () => { settings.sttLanguage = select.value; });
-
-  // State
-  let currentWavBlob: Blob | null = null;
-  let currentAudioUrl: string | null = null;
-  let wordTimings: WordTiming[] = [];
-  let activeWordIdx = -1;
-  let sttFile: File | null = null;
-  let isRecording = false;
-
-  // Sentence teleprompter state
-  let sentenceTimings: SentenceTiming[] = [];
-  let activeSentenceIdx = -1;
-  let sentenceWordSpans: HTMLSpanElement[] = [];
-  let sentenceActiveIdx = -1;
-
-  // Set initial play icon
-  playBtn.innerHTML = PLAY_SVG;
-
-  function setPlayIcon(playing: boolean) {
-    playBtn.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
+  const tts = await orStop(openTts(voice, (percent, message) => { if (!signal?.aborted) onProgress?.({ step: "voice", percent, message }); }, signal));
+  // The models take about 300 characters at a time. Longer input is cut off or comes back without sound.
+  const texts = chunkTextForTTS(text);
+  const audio: Float32Array[] = [], parts: Speech["parts"] = [];
+  let sampleRate = 24000;
+  for (const part of texts) {
+    onProgress?.({ step: "parts", done: parts.length, total: texts.length });
+    const result = await orStop<any>(tts.generate(part, { voice, speed }));
+    const data: Float32Array | undefined = result?.data ?? result?.audio;
+    if (!(data instanceof Float32Array) || !data.length) throw new Error("The voice returned no sound. Try another voice.");
+    sampleRate = result.sampling_rate || sampleRate;
+    audio.push(data);
+    parts.push({ text: part, samples: data.length });
   }
+  const samples = parts.reduce((sum, p) => sum + p.samples, 0);
+  const peaks = peaksOf(audio, 200);
+  return { wav: encodeWavFromChunks(audio, sampleRate), sampleRate, duration: samples / sampleRate, parts, peaks };
+}
 
-  // ── Tab switching ──────────────────────────────────────────────────────
-  for (const tab of tabs) {
-    tab.addEventListener("click", () => {
-      tabs.forEach(t => t.classList.remove("active"));
-      tab.classList.add("active");
-      const which = tab.dataset.tab;
-      ttsPanel.classList.toggle("active", which === "tts");
-      sttPanel.classList.toggle("active", which === "stt");
-    });
+/** The loudest moment in each of `count` equal stretches of a sound, the loudest of all being 1 */
+export function peaksOf(chunks: Float32Array[], count: number): number[] {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0), peaks = new Array<number>(count).fill(0);
+  let at = 0;
+  for (const chunk of chunks) {
+    // Every fourth value is plenty for a picture
+    for (let i = 0; i < chunk.length; i += 4) {
+      const n = Math.floor((at + i) / total * count), v = Math.abs(chunk[i]);
+      if (v > peaks[n]) peaks[n] = v;
+    }
+    at += chunk.length;
   }
+  const max = Math.max(...peaks) || 1;
+  return peaks.map(p => p / max);
+}
 
-  // ── STT mode switching ─────────────────────────────────────────────────
-  for (const mode of sttModes) {
-    mode.addEventListener("click", () => {
-      sttModes.forEach(m => m.classList.remove("active"));
-      mode.classList.add("active");
-      const which = mode.dataset.mode;
-      sttMicContent.classList.toggle("active", which === "mic");
-      sttFileContent.classList.toggle("active", which === "file");
-    });
-  }
-
-  // ── Speed slider ───────────────────────────────────────────────────────
-  ttsSpeed.addEventListener("input", () => {
-    const val = `${parseFloat(ttsSpeed.value).toFixed(1)}x`;
-    ttsSpeedLabel.textContent = val;
-    if (speedDisplay) speedDisplay.textContent = val;
-  });
-
-  // ── Highlight state for shared updateWordHighlight ─────────────────────
-  const hlState: HighlightState = {
-    wordTimings,
-    activeWordIdx,
-    wordDisplayEl: wordDisplay,
-    sentenceTimings,
-    activeSentenceIdx,
-    sentenceEl: ttsSentenceEl,
-    sentenceWordSpans,
-    sentenceActiveIdx,
-  };
-
-  function doUpdateHighlight() {
-    // Keep hlState refs in sync before calling
-    hlState.wordTimings = wordTimings;
-    hlState.activeWordIdx = activeWordIdx;
-    hlState.sentenceTimings = sentenceTimings;
-    hlState.activeSentenceIdx = activeSentenceIdx;
-    hlState.sentenceWordSpans = sentenceWordSpans;
-    hlState.sentenceActiveIdx = sentenceActiveIdx;
-
-    const result = updateWordHighlight(audio.currentTime, hlState);
-    activeWordIdx = result.activeWordIdx;
-    activeSentenceIdx = result.activeSentenceIdx;
-    sentenceWordSpans = result.sentenceWordSpans;
-    sentenceActiveIdx = result.sentenceActiveIdx;
-  }
-
-  // 60fps highlight loop — runs while audio is playing
-  let highlightRaf = 0;
-  function highlightLoop() {
-    doUpdateHighlight();
-    highlightRaf = requestAnimationFrame(highlightLoop);
-  }
-  audio.addEventListener("play", () => { cancelAnimationFrame(highlightRaf); highlightLoop(); });
-  audio.addEventListener("pause", () => cancelAnimationFrame(highlightRaf));
-  audio.addEventListener("ended", () => cancelAnimationFrame(highlightRaf));
-
-  // ── TTS Generate (Kokoro streaming) ────────────────────────────────────
-  let generating = false;
-
-  generateBtn.addEventListener("click", async () => {
-    const text = ttsInput.value.trim();
-    if (!text || generating) return;
-
-    generating = true;
-    generateBtn.classList.add("disabled");
-    ttsProgress.classList.remove("hidden");
-    ttsProgressFill.style.width = "0%";
-    ttsProgressText.textContent = "Loading voice...";
-    freezeWarning.classList.add("hidden");
-    ttsOverlay.classList.add("hidden");
-
+let mp3Turn: Promise<unknown> = Promise.resolve();
+export function wavToMp3(wav: Blob): Promise<Blob> {
+  const result = mp3Turn.then(async () => {
+    const ff = await getSpeechFFmpeg();
+    await ff.writeFile("input.wav", new Uint8Array(await wav.arrayBuffer()));
     try {
-      const voice = ttsVoice.value;
-      const tts = await getTts(voice, (pct, msg) => {
-        ttsProgressFill.style.width = `${Math.round(pct * 0.5)}%`;
-        ttsProgressText.textContent = msg;
-      });
-
-      ttsProgressText.textContent = "Generating speech...";
-      ttsProgressFill.style.width = "55%";
-
-      const speed = parseFloat(ttsSpeed.value);
-
-      // Use streaming to handle long text — collect all chunks
-      const audioChunks: Float32Array[] = [];
-      const chunkMeta: Array<{ text: string; samples: number }> = [];
-      let sampleRate = 24000;
-
-      console.log("[TTS] Starting generation...", { voice, speed, textLength: text.length });
-
-      // Split text into model-sized chunks for generate() (stream() hangs on
-      // WebGPU, so we chunk manually). chunkTextForTTS also hard-splits any
-      // single over-long sentence so long blocks don't truncate to empty audio.
-      const chunks = chunkTextForTTS(text);
-
-      // Build word display from chunks (same source as buildTimings)
-      const wordSpans = buildWordSpans(wordDisplay, chunks);
-
-      console.log(`[TTS] Split into ${chunks.length} chunk(s)`);
-
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        console.log(`[TTS] Generating chunk ${i + 1}/${chunks.length}: "${chunk.substring(0, 50)}..."`);
-        ttsProgressText.textContent = chunks.length > 1
-          ? `Generating speech (${i + 1}/${chunks.length})...`
-          : "Generating speech (this may take a moment)...";
-        ttsProgressFill.style.width = `${Math.min(92, 55 + ((i + 1) / chunks.length) * 37)}%`;
-
-        const t0 = performance.now();
-        let result: any;
-        try {
-          result = await tts.generate(chunk, { voice, speed });
-        } catch (genErr: any) {
-          console.error(`[TTS] generate() failed:`, genErr);
-          throw new Error(`Generation failed: ${genErr?.message || genErr}`);
-        }
-        const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
-
-        // RawAudio: .data (Float32Array getter), .sampling_rate
-        // The model.__call__ patch ensures GPU tensors are read back to CPU,
-        // so result.data should work. Fall back to .audio if needed.
-        const data: Float32Array = result?.data ?? result?.audio;
-        if (!data || !(data instanceof Float32Array) || data.length === 0) {
-          console.error("[TTS] No audio data from result:", result, {
-            keys: result ? Object.getOwnPropertyNames(result) : [],
-            proto: result ? Object.getOwnPropertyNames(Object.getPrototypeOf(result)) : [],
-          });
-          throw new Error("TTS generated empty audio. Try shorter text or a different voice.");
-        }
-        sampleRate = result.sampling_rate || 24000;
-        audioChunks.push(data);
-        chunkMeta.push({ text: chunk, samples: data.length });
-        console.log(`[TTS] Chunk ${i + 1} done in ${elapsed}s: ${data.length} samples`);
-      }
-      console.log("[TTS] All chunks generated");
-
-      ttsProgressFill.style.width = "94%";
-      ttsProgressText.textContent = "Encoding audio...";
-      freezeWarning.classList.add("hidden");
-
-      // Build word timing map
-      wordTimings = buildTimings(chunkMeta, sampleRate, wordSpans);
-      activeWordIdx = -1;
-      activeSentenceIdx = -1;
-
-      // Build sentence timings from chunks
-      sentenceTimings = buildSentenceTimings(chunkMeta, sampleRate);
-
-      // Encode straight from the chunks (releasing each as it's written) rather
-      // than concatenating into one big Float32Array first — halves peak memory
-      // so long recordings don't OOM-crash the tab.
-      currentWavBlob = encodeWavFromChunks(audioChunks, sampleRate);
-
-      // Load into audio player
-      if (currentAudioUrl) URL.revokeObjectURL(currentAudioUrl);
-      currentAudioUrl = URL.createObjectURL(currentWavBlob);
-      audio.src = currentAudioUrl;
-      audio.load();
-
-      ttsProgressFill.style.width = "100%";
-      ttsProgressText.textContent = "Done!";
-
-      setTimeout(() => { ttsProgress.classList.add("hidden"); }, 400);
-      ttsOverlay.classList.remove("hidden");
-      const topBar = document.getElementById("top-bar");
-      if (topBar) document.documentElement.style.setProperty("--top-bar-h", topBar.offsetHeight + "px");
-      document.body.classList.add("ocr-tts-active");
-
-    } catch (err: any) {
-      console.error("TTS generation failed:", err);
-      ttsProgressText.textContent = `Error: ${err?.message || "Generation failed."}`;
-      freezeWarning.classList.add("hidden");
+      const code = await ff.exec(["-i", "input.wav", "-codec:a", "libmp3lame", "-qscale:a", "2", ...(settings.privacy ? ["-map_metadata", "-1"] : []), "output.mp3"]);
+      if (code !== 0) throw new Error(`FFmpeg exit code ${code}`);
+      return new Blob([await ff.readFile("output.mp3") as BlobPart], { type: "audio/mpeg" });
     } finally {
-      generating = false;
-      generateBtn.classList.remove("disabled");
+      for (const name of ["input.wav", "output.mp3"]) await ff.deleteFile(name).catch(() => {});
     }
   });
-
-  // ── Playback controls ─────────────────────────────────────────────────
-  playBtn.addEventListener("click", () => {
-    if (audio.paused) {
-      audio.play();
-    } else {
-      audio.pause();
-    }
-  });
-
-  audio.addEventListener("play", () => setPlayIcon(true));
-  audio.addEventListener("pause", () => setPlayIcon(false));
-  audio.addEventListener("ended", () => {
-    setPlayIcon(false);
-    // Clear word highlight on end
-    if (activeWordIdx >= 0 && activeWordIdx < wordTimings.length) {
-      wordTimings[activeWordIdx].el.classList.remove("active");
-    }
-    activeWordIdx = -1;
-    activeSentenceIdx = -1;
-  });
-
-  function closeTtsOverlay() {
-    audio.pause();
-    audio.currentTime = 0;
-    cancelAnimationFrame(highlightRaf);
-    setPlayIcon(false);
-    if (activeWordIdx >= 0 && activeWordIdx < wordTimings.length) wordTimings[activeWordIdx].el.classList.remove("active");
-    activeWordIdx = -1;
-    activeSentenceIdx = -1;
-    sentenceActiveIdx = -1;
-    sentenceWordSpans = [];
-    ttsSentenceEl.textContent = "";
-    ttsOverlay.classList.add("hidden");
-    document.body.classList.remove("ocr-tts-active");
-  }
-
-  // Try Another — close overlay
-  ttsBackBtn.addEventListener("click", closeTtsOverlay);
-
-  skipBack.addEventListener("click", () => { audio.currentTime = Math.max(0, audio.currentTime - 10); });
-  skipForward.addEventListener("click", () => { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 10); });
-
-  // ── Progress / seek bar + word highlighting ────────────────────────────
-  audio.addEventListener("timeupdate", () => {
-    if (!audio.duration) return;
-    const pct = (audio.currentTime / audio.duration) * 100;
-    seekFill.style.width = `${pct}%`;
-    seekThumb.style.left = `${pct}%`;
-    timeCurrent.textContent = formatTime(audio.currentTime);
-    timeDuration.textContent = formatTime(audio.duration);
-    if (audio.paused) doUpdateHighlight();
-  });
-
-  audio.addEventListener("loadedmetadata", () => {
-    timeCurrent.textContent = "0:00";
-    timeDuration.textContent = formatTime(audio.duration);
-  });
-
-  let seeking = false;
-
-  function seekTo(e: MouseEvent | Touch) {
-    const rect = seekBar.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    if (audio.duration) audio.currentTime = pct * audio.duration;
-  }
-
-  seekBar.addEventListener("mousedown", (e) => {
-    seeking = true;
-    seekTo(e);
-  });
-  window.addEventListener("mousemove", (e) => { if (seeking) seekTo(e); });
-  window.addEventListener("mouseup", () => { seeking = false; });
-
-  seekBar.addEventListener("touchstart", (e) => {
-    seeking = true;
-    seekTo(e.touches[0]);
-  }, { passive: true });
-  window.addEventListener("touchmove", (e) => { if (seeking) seekTo(e.touches[0]); }, { passive: true });
-  window.addEventListener("touchend", () => { seeking = false; });
-
-  // ── MP3 download ───────────────────────────────────────────────────────
-  let downloading = false;
-
-  downloadBtn.addEventListener("click", async () => {
-    if (!currentWavBlob || downloading) return;
-    downloading = true;
-    downloadBtn.classList.add("converting");
-
-    try {
-      const wavBytes = new Uint8Array(await currentWavBlob.arrayBuffer());
-
-      const ff = await getSpeechFFmpeg();
-      await ff.writeFile("input.wav", wavBytes);
-      const pArgs: string[] = [];
-      try { if (localStorage.getItem("convert-privacy") === "true") pArgs.push("-map_metadata", "-1"); } catch {}
-      const code = await ff.exec(["-i", "input.wav", "-codec:a", "libmp3lame", "-qscale:a", "2", ...pArgs, "output.mp3"]);
-      if (typeof code === "number" && code !== 0) throw new Error(`FFmpeg exit code ${code}`);
-      const mp3Data = await ff.readFile("output.mp3") as Uint8Array;
-      await ff.deleteFile("input.wav").catch(() => {});
-      await ff.deleteFile("output.mp3").catch(() => {});
-
-      const blob = new Blob([mp3Data as BlobPart], { type: "audio/mpeg" });
-      downloadBlob(blob, "speech.mp3");
-    } catch (err) {
-      console.error("MP3 conversion failed:", err);
-    } finally {
-      downloading = false;
-      downloadBtn.classList.remove("converting");
-    }
-  });
-
-  // ── STT: Microphone (MediaRecorder + Whisper) ──────────────────────────
-  let mediaRecorder: MediaRecorder | null = null;
-  let micChunks: Blob[] = [];
-
-  function setRecordingUI(recording: boolean) {
-    isRecording = recording;
-    recordBtn.classList.toggle("recording", recording);
-    const dot = recordBtn.querySelector(".speech-record-dot");
-    if (dot) {
-      recordBtn.textContent = "";
-      recordBtn.appendChild(dot);
-      recordBtn.append(recording ? " Stop Recording" : " Start Recording");
-    }
-  }
-
-  recordBtn.addEventListener("click", async () => {
-    // Stop recording → transcribe
-    if (isRecording && mediaRecorder) {
-      mediaRecorder.stop();
-      return;
-    }
-
-    // Start recording
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (err: any) {
-      sttOutput.classList.remove("hidden");
-      sttResult.value = err?.name === "NotAllowedError"
-        ? "Microphone access denied. Please allow microphone access and try again."
-        : `Could not access microphone: ${err?.message || err}`;
-      return;
-    }
-
-    micChunks = [];
-    mediaRecorder = new MediaRecorder(stream);
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) micChunks.push(e.data);
-    };
-
-    mediaRecorder.onstop = async () => {
-      // Stop all mic tracks
-      stream.getTracks().forEach(t => t.stop());
-      setRecordingUI(false);
-
-      if (micChunks.length === 0) return;
-
-      // Build a File from the recorded audio for Whisper
-      const blob = new Blob(micChunks, { type: mediaRecorder!.mimeType });
-      const ext = blob.type.includes("webm") ? "webm" : blob.type.includes("mp4") ? "mp4" : "ogg";
-      const file = new File([blob], `recording.${ext}`, { type: blob.type });
-
-      // Transcribe using Whisper
-      micProgress.classList.remove("hidden");
-      micFreezeWarning.classList.add("hidden");
-      micProgressFill.style.width = "0%";
-      micProgressText.textContent = "Processing recording...";
-      recordBtn.classList.add("disabled");
-
-      try {
-        const { generateSubtitles } = await import("./subtitle-generator.ts");
-        const language = sttLang.value || undefined;
-        const model = sttMicModel.value as "base" | "small" | "medium" | "large-v3-turbo";
-
-        const result = await generateSubtitles(file, (stage, pct) => {
-          micProgressFill.style.width = `${pct}%`;
-          micProgressText.textContent = stage;
-        }, { language, model });
-
-        const srtText = new TextDecoder().decode(result.bytes);
-        const plainText = srtText
-          .split("\n")
-          .filter(line => {
-            if (/^\d+$/.test(line.trim())) return false;
-            if (/-->/.test(line)) return false;
-            if (!line.trim()) return false;
-            return true;
-          })
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim();
-
-        sttOutput.classList.remove("hidden");
-        // Append to existing text if any
-        const existing = sttResult.value.trim();
-        sttResult.value = existing ? existing + " " + plainText : (plainText || "(No speech detected)");
-
-      } catch (err: any) {
-        console.error("Mic transcription failed:", err);
-        micProgressText.textContent = `Error: ${err?.message || "Unknown error"}`;
-        micFreezeWarning.classList.add("hidden");
-        sttOutput.classList.remove("hidden");
-        sttResult.value = `Transcription failed: ${err?.message || err}\n\nTry a smaller model or check browser console for details.`;
-      } finally {
-        recordBtn.classList.remove("disabled");
-        setTimeout(() => micProgress.classList.add("hidden"), 1500);
-      }
-    };
-
-    mediaRecorder.start();
-    setRecordingUI(true);
-  });
-
-  // ── STT: File upload ───────────────────────────────────────────────────
-  fileDrop.addEventListener("click", () => fileInput.click());
-
-  fileDrop.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    fileDrop.classList.add("dragover");
-  });
-  fileDrop.addEventListener("dragleave", () => {
-    fileDrop.classList.remove("dragover");
-  });
-  fileDrop.addEventListener("drop", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    fileDrop.classList.remove("dragover");
-    const file = e.dataTransfer?.files[0];
-    if (file) loadSTTFile(file);
-  });
-
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files?.[0]) loadSTTFile(fileInput.files[0]);
-    fileInput.value = "";
-  });
-
-  function loadSTTFile(file: File) {
-    sttFile = file;
-    fileName.textContent = file.name;
-    transcribeBtn.classList.remove("disabled");
-  }
-
-  transcribeBtn.addEventListener("click", async () => {
-    if (!sttFile || transcribeBtn.classList.contains("disabled")) return;
-
-    transcribeBtn.classList.add("disabled");
-    sttProgress.classList.remove("hidden");
-    sttFreezeWarning.classList.add("hidden");
-    sttProgressFill.style.width = "0%";
-    sttProgressText.textContent = "Extracting audio...";
-
-    try {
-      const { generateSubtitles } = await import("./subtitle-generator.ts");
-
-      const language = sttFileLang.value || undefined;
-      const model = sttFileModel.value as "base" | "small" | "medium" | "large-v3-turbo";
-
-      const result = await generateSubtitles(sttFile, (stage, pct) => {
-        sttProgressFill.style.width = `${pct}%`;
-        sttProgressText.textContent = stage;
-      }, { language, model });
-
-      const srtText = new TextDecoder().decode(result.bytes);
-      const plainText = srtText
-        .split("\n")
-        .filter(line => {
-          if (/^\d+$/.test(line.trim())) return false;
-          if (/-->/.test(line)) return false;
-          if (!line.trim()) return false;
-          return true;
-        })
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim();
-
-      sttOutput.classList.remove("hidden");
-      sttResult.value = plainText || "(No speech detected)";
-
-    } catch (err: any) {
-      console.error("Transcription failed:", err);
-      const msg = err?.message || "Unknown error";
-      sttProgressText.textContent = `Error: ${msg}`;
-      sttFreezeWarning.classList.add("hidden");
-      sttOutput.classList.remove("hidden");
-      sttResult.value = `Transcription failed: ${msg}\n\nTry a smaller model or check browser console for details.`;
-    } finally {
-      transcribeBtn.classList.remove("disabled");
-      setTimeout(() => sttProgress.classList.add("hidden"), 1500);
-    }
-  });
-
-  // ── Copy button ────────────────────────────────────────────────────────
-  sttCopy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(sttResult.value);
-      const original = sttCopy.innerHTML;
-      sttCopy.textContent = "Copied!";
-      setTimeout(() => { sttCopy.innerHTML = original; }, 1500);
-    } catch {
-      sttResult.select();
-      document.execCommand("copy");
-    }
-  });
-
-  /** Stop TTS audio and close overlay — called when navigating away. */
-  return { stopTts: closeTtsOverlay };
+  mp3Turn = result.catch(() => {});
+  return result;
 }

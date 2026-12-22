@@ -5,6 +5,8 @@ import { detectDevice, hasShaderF16, isNetworkError, loadTransformers } from "./
 const ctx = self as unknown as Worker;
 
 const pipelines: Map<string, any> = new Map();
+/** Set while a recording is listened to; ends it early */
+let interrupt: (() => void) | null = null;
 let detectedDevice: "webgpu" | "wasm" | null = null;
 
 const MODELS: Record<string, { id: string; label: string }> = {
@@ -43,12 +45,14 @@ type Chunk = { text: string; timestamp: [number, number | null] };
  * The pipeline's own `chunk_length_s` uses overlapping windows and guesses how
  * to stitch the text, which repeats or drops sentences at the joins.
  */
-async function transcribeWindows(pipe: any, audio: Float32Array, opts: any): Promise<Chunk[]> {
+async function transcribeWindows(pipe: any, audio: Float32Array, opts: any, stopped: () => boolean): Promise<Chunk[]> {
   const RATE = 16000, WINDOW = 30, MIN_STEP = 5; // Hz, seconds, seconds
   const duration = audio.length / RATE;
   const out: Chunk[] = [];
 
   for (let start = 0; start < duration;) {
+    await new Promise((resolve) => setTimeout(resolve)); // lets a "cancel" in
+    if (stopped()) break;
     const end = Math.min(start + WINDOW, duration);
     // Copy: the pipeline must not see (or transfer) the rest of the recording.
     const result = await pipe(audio.slice(Math.round(start * RATE), Math.round(end * RATE)), opts);
@@ -76,6 +80,8 @@ async function transcribeWindows(pipe: any, audio: Float32Array, opts: any): Pro
 
 ctx.onmessage = async (e: MessageEvent) => {
   const { type } = e.data;
+
+  if (type === "cancel") { interrupt?.(); return; }
 
   if (type === "load") {
     const { modelKey } = e.data;
@@ -141,7 +147,7 @@ ctx.onmessage = async (e: MessageEvent) => {
 
       // Report each token (at most once a second) so the page can tell a long
       // recording from a hung GPU.
-      const { BaseStreamer } = await import("@huggingface/transformers");
+      const { BaseStreamer, InterruptableStoppingCriteria } = await import("@huggingface/transformers");
       let lastBeat = 0;
       const streamer = new (class extends BaseStreamer {
         put() {
@@ -153,8 +159,13 @@ ctx.onmessage = async (e: MessageEvent) => {
         end() {}
       })();
 
+      let stopped = false;
+      const stopping = new InterruptableStoppingCriteria();
+      interrupt = () => { stopped = true; stopping.interrupt(); };
+
       const pipelineOpts: any = {
         streamer,
+        stopping_criteria: stopping,
         return_timestamps: true,
       };
       if (options?.language) {
@@ -162,12 +173,14 @@ ctx.onmessage = async (e: MessageEvent) => {
         pipelineOpts.task = "transcribe";
       }
 
-      const chunks = await transcribeWindows(pipe, audioData, pipelineOpts);
+      const chunks = await transcribeWindows(pipe, audioData, pipelineOpts, () => stopped);
 
       ctx.postMessage({ type: "progress", pct: 90, msg: "Formatting subtitles..." });
       ctx.postMessage({ type: "result", chunks, text: chunks.map((c) => c.text).join("") });
     } catch (err: any) {
       ctx.postMessage({ type: "error", gpuFailed: detectedDevice === "webgpu", message: err?.message || "Transcription failed" });
+    } finally {
+      interrupt = null;
     }
     return;
   }

@@ -1,12 +1,12 @@
 /**
- * The text-to-speech voices, and the language + voice pickers. Kokoro voices
+ * The text-to-speech voices. Kokoro voices
  * (English) have ids like "af_heart". Of the Kitten TTS 2 ones, Mini voices have ids like "kitten:de:lena", Pico ones "pico:de:anna".
  *
  * Pico is a smaller model that is about 12x faster on the CPU. It is offered on
  * slow devices, for the languages where it was as accurate as Mini. A voice
  * always keeps its own model, so a picked voice never turns into another one.
  */
-import { onSetting, settings } from "./settings/store.ts";
+import { settings } from "./settings/store.ts";
 import { isSmallDevice } from "./utils/small-device.ts";
 
 /** The voice until the user picks one, e.g. "af_heart" (Kokoro) or "kitten:en:eleanor". */
@@ -60,11 +60,12 @@ export function parseKittenVoice(id: string): KittenVoice | null {
 let gpuCheck: Promise<void> | undefined;
 let noGpu = !("gpu" in navigator);
 /** Find out once whether there is a usable GPU; a stuck driver must not block the picker. */
-const checkGpu = () => gpuCheck ??= Promise.race([
+export const checkGpu = () => gpuCheck ??= Promise.race([
   Promise.resolve((navigator as any).gpu?.requestAdapter()).catch(() => null).then((adapter) => { noGpu = !adapter; }),
   new Promise<void>((resolve) => setTimeout(resolve, 1000)),
 ]);
-const updateForGpu = () => { if (!gpuCheck) void checkGpu().then(() => { if (noGpu) refreshVoices(); }); };
+/** AI models run on the graphics chip. Certain once checkGpu has settled. */
+export const hasGpu = () => settings.aiDevice !== "wasm" && !noGpu;
 
 /** Mini runs on the CPU here, where it is slower than playback. */
 function isSlowDevice(): boolean {
@@ -105,56 +106,43 @@ export async function firstVoice(lang: string): Promise<string> {
 /** It speaks slower than it is played here */
 export const isSlowVoice = (id: string) => parseKittenVoice(id)?.model === "mini" && isSlowDevice();
 
-const filled = new WeakSet<HTMLSelectElement>();
-
-function fillVoices(select: HTMLSelectElement, lang: string, current = "") {
-  filled.add(select);
-  select.replaceChildren(...voiceGroups(lang, current).map(({ label, voices }) => {
-    const el = document.createElement("optgroup");
-    el.label = label;
-    el.append(...voices.map(([id, name]) => new Option(name, id)));
-    return el;
-  }));
+// ── The same voices for the page ──
+export interface VoiceList {
+  /** "Women", "British men"… */
+  title: string;
+  voices: { id: string; name: string }[];
+  /** What the first use downloads at most, in MB */
+  download: number;
 }
 
-const languageSelect = (voices: HTMLSelectElement) => document.getElementById(voices.dataset.lang ?? "") as HTMLSelectElement | null;
-
-function updateNote(select: HTMLSelectElement) {
-  const note = document.getElementById(select.dataset.note ?? "");
-  if (note) note.hidden = !isSlowVoice(select.value);
+/** What the first use of a voice downloads at most, in MB, with the program that runs it */
+export function voiceDownload(id: string): number {
+  const kitten = parseKittenVoice(id);
+  if (kitten) return kitten.model === "pico" ? 40 : 100;
+  return hasGpu() ? 330 : 120;
 }
 
-/** Rebuild the voice lists after the device changed (GPU check done, CPU chosen). */
-export function refreshVoices() {
-  for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang]")) {
-    if (filled.has(select)) showVoice(select, select.value);
-  }
+const byName = (a: { name: string }, b: { name: string }) => +(b.name === "Iris") - +(a.name === "Iris");
+
+/** The voices of a language in plain words: quick ones first on slow devices, the big download last */
+export function voiceLists(lang: string, current = ""): VoiceList[] {
+  const language = LANGUAGES[lang];
+  const list = (title: string, names: string, id: (name: string) => string, note = ""): VoiceList[] => {
+    const voices = names.split(" ").filter(Boolean).map(n => ({ id: id(n.toLowerCase()), name: n + note }));
+    // The standard voice comes first
+    return voices.length ? [{ title, voices: voices.sort(byName), download: voiceDownload(voices[0].id) }] : [];
+  };
+  const pico = isSlowDevice() || current.startsWith("pico:") ? language.pico : undefined;
+  return [
+    ...(pico ? list("Quick on this device", `${pico.female} ${pico.male}`, n => `pico:${lang}:${n}`, ", quick") : []),
+    ...list("Women", language.female, n => `kitten:${lang}:${n}`),
+    ...list("Men", language.male, n => `kitten:${lang}:${n}`),
+    ...(language.shared ? list("English speakers", `${SHARED.female} ${SHARED.male}`, n => `kitten:${lang}:${n}`) : []),
+    ...(lang === "en" ? KOKORO.flatMap(([label, id, names]) =>
+      list(label.replace(/ \((\w+)\)/, (_, who) => who === "Female" ? " women" : " men"), names, n => `${id}_${n}`)) : []),
+  ];
 }
 
-onSetting("aiDevice", refreshVoices);
-
-/** Select a voice, switching the picker to its language first. */
-export function showVoice(select: HTMLSelectElement, id: string) {
-  const lang = langOf(id);
-  const langSelect = languageSelect(select);
-  if (langSelect) {
-    if (!langSelect.options.length) {
-      langSelect.append(...voiceLanguages().map(([code, label]) => new Option(label, code)));
-      // Announce the new voice as if it had been picked, so it is saved too.
-      langSelect.addEventListener("change", async () => {
-        const voice = await firstVoice(langSelect.value);
-        fillVoices(select, langSelect.value);
-        select.value = voice;
-        select.dispatchEvent(new Event("change"));
-      });
-      select.addEventListener("change", () => updateNote(select));
-      select.addEventListener("focus", updateForGpu);
-    }
-    langSelect.value = lang;
-  }
-  fillVoices(select, lang, id);
-  select.value = id;
-  if (select.selectedIndex < 0) select.selectedIndex = 0;
-  updateNote(select);
-  if (parseKittenVoice(id)) updateForGpu();
+export function voiceName(id: string): string {
+  return voiceLists(langOf(id), id).flatMap(l => l.voices).find(v => v.id === id)?.name ?? "";
 }
