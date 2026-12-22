@@ -9,6 +9,7 @@ import { AudioSampleSink, type AudioSample } from 'mediabunny';
 import type { Clip, Project, Track } from './types.ts';
 import { clipTimelineDuration } from './types.ts';
 import { createEqFilters } from './AudioMixer.ts';
+import { clipGainAt } from './ClipGain.ts';
 import type { ExportMedia } from './ExportDecoder.ts';
 
 const CHUNK_SECONDS   = 5;
@@ -99,9 +100,15 @@ export class ProjectAudio {
           const count = Math.min(to, c.start + c.length) - first;
           const data = await c.audio.read(first - c.start, count);
           const buffer = new AudioBuffer({ length: count, numberOfChannels: data.length, sampleRate });
+          if (c.clip.fadeIn || c.clip.fadeOut || c.clip.audioGain !== 1) {
+            for (let i = 0; i < count; i++) {
+              const volume = clipGainAt(c.clip, (first - c.start + i) / sampleRate);
+              for (const d of data) d[i] *= volume;
+            }
+          }
           data.forEach((d, i) => buffer.copyToChannel(d, i));
           const source = new AudioBufferSourceNode(ctx, { buffer });
-          source.connect(new GainNode(ctx, { gain: c.clip.audioGain })).connect(gain);
+          source.connect(gain);
           source.start((first - from) / sampleRate);
         }
       }

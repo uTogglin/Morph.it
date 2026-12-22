@@ -14,14 +14,19 @@
 //   L5  – applySolo() wired in syncTracksToMixer()
 
 import type { Project, Track, Clip } from './types.ts';
-import { clipActiveAt, clipSourceTime, clipTimelineDuration, adjustmentClipActiveAt } from './types.ts';
+import { clipActiveAt, clipSourceTime, clipTimelineDuration } from './types.ts';
 import { EffectChain } from './EffectChain.ts';
-import { evaluateEffectParam } from './KeyframeEngine.ts';
+import { clipsOf, compose, layersAt, sourceTimeAt, visibleRange } from './Compositor.ts';
+import { clipGainAt } from './ClipGain.ts';
 import { ClipDecoder, ClipDecoderPool } from './ClipDecoder.ts';
 import type { TrackAudioConfig } from './AudioMixer.ts';
 import { AudioMixer } from './AudioMixer.ts';
 import { TextRenderer } from './TextRenderer.ts';
-import { textClipActiveAt } from './TextClip.ts';
+
+/** Clips that start within this time are opened, so that they don't appear late. */
+const PRELOAD_SECONDS = 2;
+/** Open files beyond those in use. Each costs memory, but opening one again takes time. */
+const SPARE_DECODERS = 6;
 
 export type EngineState = 'idle' | 'playing' | 'paused' | 'seeking';
 
@@ -58,6 +63,9 @@ export class PlaybackEngine {
 
   // C4: guard against concurrent renderFrame() calls
   private _rendering = false;
+
+  /** Changes how a clip is shown without changing the project, while a tool is open. */
+  view: ((clip: Clip) => Clip) | undefined;
 
   private _refreshWanted = false;
   private _refreshing    = false;
@@ -178,23 +186,26 @@ export class PlaybackEngine {
 
   /** Bring the clips under the playhead to their current frame. */
   private async seekDecoders(): Promise<void> {
-    const seekPromises: Promise<void>[] = [];
-    for (const track of this.videoTracks()) {
-      for (const clip of track.clips) {
-        if (clipActiveAt(clip, this.currentTime)) {
-          const decoder = this.decoders.getOrCreate(clip.id, clip.sourceFile);
-          const srcTime = clipSourceTime(clip, this.currentTime);
-          seekPromises.push(
-            decoder.ready
-              .then(() => decoder.seekTo(srcTime))
-              .then(() => { /* frame delivered via onFrame */ })
-              .catch(e => console.warn('[PlaybackEngine] seek failed:', e))
-          );
-        }
+    const clips = clipsOf(layersAt(this.project, this.currentTime));
+    this.dropSpareDecoders(clips);
+    await Promise.all(clips.map(async clip => {
+      const decoder = this.decoders.getOrCreate(clip.id, clip.sourceFile);
+      try {
+        await decoder.ready;
+        await decoder.seekTo(sourceTimeAt(clip, this.currentTime));
+      } catch (e) {
+        console.warn('[PlaybackEngine] seek failed:', e);
       }
-    }
+    }));
+  }
 
-    await Promise.all(seekPromises);
+  /** Closes the files that were used longest ago. */
+  private dropSpareDecoders(needed: Clip[]): void {
+    const ids = new Set(needed.map(c => c.id));
+    for (const decoder of this.decoders.closeSpare(ids, SPARE_DECODERS)) {
+      this.mixer.disconnectVideoElement(decoder.videoElement);
+      decoder.dispose();
+    }
   }
 
   /** Hot-swap the project reference (e.g. after an edit). Does not restart playback. */
@@ -268,30 +279,43 @@ export class PlaybackEngine {
     // The sound comes from the clips on the audio tracks, like in the export. While a video
     // clip and its audio clip are aligned, the video's element plays both. Other audio clips
     // get an element of their own.
-    const audioClips = new Set(this.project.tracks.filter(t => t.kind === 'audio').flatMap(t => t.clips));
+    const t = this.currentTime;
+    const audioClips = new Set(this.project.tracks.filter(tr => tr.kind === 'audio').flatMap(tr => tr.clips));
+    const visible = new Set(clipsOf(layersAt(this.project, t)));
+    const needed: Clip[] = [];
 
     for (const track of this.videoTracks()) {
       for (const clip of track.clips) {
-        const active = clipActiveAt(clip, this.currentTime);
         const partner = [...audioClips].find(a => playsTogether(a, clip));
         if (partner) audioClips.delete(partner);
+        const audible = !!partner && clipActiveAt(clip, t);
 
-        if (active) {
-          // M4 fix: only call getOrCreate for active clips
+        // A hidden track still has sound
+        if (visible.has(clip) || audible) {
+          needed.push(clip);
           const decoder = this.decoders.getOrCreate(clip.id, clip.sourceFile);
 
           // Connect audio synchronously — the video element exists immediately at
           // ClipDecoder construction; no need to await decoder.ready. Doing this
           // synchronously guarantees the Web Audio route is established before
           // the async seekTo+play chain below can start the video playing.
-          decoder.videoElement.muted = !partner;
-          if (partner) this.mixer.connectVideoElement(decoder.videoElement, partner.trackId);
+          decoder.videoElement.muted = !audible;
+          if (partner) {
+            this.mixer.connectVideoElement(decoder.videoElement, partner.trackId);
+            this.mixer.setElementGain(decoder.videoElement, clipGainAt(partner, t - partner.timelineStart));
+          }
           if (clip.speed > 0) decoder.setPlaybackRate(clip.speed);
 
+          const srcTime = sourceTimeAt(clip, t);
+          // Beyond the end of the file, its last picture stands still
+          if (!clipActiveAt(clip, t) && srcTime < clipSourceTime(clip, t) - 1e-6 || clipSourceTime(clip, t) < 0) {
+            if (decoder.playing) decoder.pause();
+            if (!decoder.latestFrame) void decoder.ready.then(() => decoder.seekTo(srcTime)).catch(() => {});
+            continue;
+          }
           // C1 fix: guard against concurrent seekTo+play per decoder
           if (!decoder.playing && !this._decoderStarting.has(clip.id)) {
             this._decoderStarting.add(clip.id);
-            const srcTime = clipSourceTime(clip, this.currentTime);
             decoder.ready.then(async () => {
               await decoder.seekTo(srcTime);
               // CR4 fix: only play if state is still 'playing' — the user may have
@@ -303,20 +327,31 @@ export class PlaybackEngine {
           }
         } else {
           // Clip not active — pause decoder to save resources
-          const decoder = this.decoders.get(clip.id);
-          if (decoder?.playing) decoder.pause();
+          const { from } = visibleRange(track, clip);
+          if (from > t && from - t < PRELOAD_SECONDS) {
+            needed.push(clip);
+            const existing = this.decoders.get(clip.id);
+            const decoder = existing ?? this.decoders.getOrCreate(clip.id, clip.sourceFile);
+            if (decoder.playing) decoder.pause();
+            else if (!existing) void decoder.ready.then(() => decoder.seekTo(sourceTimeAt(clip, from))).catch(() => {});
+          } else {
+            const decoder = this.decoders.get(clip.id);
+            if (decoder?.playing) decoder.pause();
+          }
         }
       }
     }
 
     for (const clip of audioClips) {
-      if (!clipActiveAt(clip, this.currentTime)) {
+      if (!clipActiveAt(clip, t)) {
         const decoder = this.decoders.get(clip.id);
         if (decoder?.playing) decoder.pause();
         continue;
       }
+      needed.push(clip);
       const decoder = this.decoders.getOrCreate(clip.id, clip.sourceFile);
       this.mixer.connectVideoElement(decoder.videoElement, clip.trackId);
+      this.mixer.setElementGain(decoder.videoElement, clipGainAt(clip, t - clip.timelineStart));
       if (clip.speed > 0) decoder.setPlaybackRate(clip.speed);
       if (!decoder.playing && !this._decoderStarting.has(clip.id)) {
         this._decoderStarting.add(clip.id);
@@ -327,6 +362,7 @@ export class PlaybackEngine {
         });
       }
     }
+    this.dropSpareDecoders(needed);
   }
 
   // ── Rendering ─────────────────────────────────────────────────────────────
@@ -350,82 +386,12 @@ export class PlaybackEngine {
       if (this.canvas.height !== height) { this.canvas.height = height; this._textRenderer.resize(width, height); }
       this.ctx2d.clearRect(0, 0, width, height);
 
-      for (const track of this.videoTracks()) {
-        if (track.muted) continue;
-
-        for (const clip of track.clips) {
-          if (!clipActiveAt(clip, this.currentTime)) continue;
-
-          const decoder = this.decoders.get(clip.id);
-          const frame   = decoder?.latestFrame;
-          if (!frame) continue;
-
-          // Evaluate keyframe interpolation for each effect (fast path: skip clone
-          // when no keyframe tracks reference that effect).
-          const clipRelT = clipSourceTime(clip, this.currentTime) - clip.sourceStart;
-          const interpolatedEffects = clip.effects.map(e =>
-            clip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
-              ? { ...e, params: evaluateEffectParam(e, clip, clipRelT) }
-              : e
-          );
-
-          let bitmap: ImageBitmap | null = null;
-          try {
-            bitmap = await this.effectChain.process(frame, interpolatedEffects);
-            this.ctx2d.drawImage(bitmap, 0, 0, width, height);
-          } catch (e) {
-            console.warn('[PlaybackEngine] effect chain error:', e);
-          } finally {
-            bitmap?.close();
-          }
-        }
-      }
-
-      // Phase 2 — apply adjustment layer effects to the composited video result
-      const adjTracks = this.project.tracks.filter(t => t.kind === 'adjustment' && !t.muted);
-      if (adjTracks.length > 0) {
-        // Snapshot the current canvas composite as an ImageBitmap
-        let compositeBitmap = await createImageBitmap(this.canvas);
-
-        for (const adjTrack of adjTracks) {
-          for (const adjClip of adjTrack.adjustmentClips ?? []) {
-            if (!adjustmentClipActiveAt(adjClip, this.currentTime)) continue;
-
-            // Evaluate keyframes on the adjustment clip's effects
-            const adjClipRelT = this.currentTime - adjClip.timelineStart;
-            const interpolatedEffects = adjClip.effects.map(e =>
-              adjClip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
-                ? { ...e, params: evaluateEffectParam(e, { keyframeTracks: adjClip.keyframeTracks } as Clip, adjClipRelT) }
-                : e
-            );
-
-            try {
-              const result = await this.effectChain.process(compositeBitmap, interpolatedEffects);
-              compositeBitmap.close();
-              compositeBitmap = result;
-            } catch (e) {
-              console.warn('[PlaybackEngine] adjustment layer effect error:', e);
-            }
-          }
-        }
-
-        // Draw the final adjusted result back to the display canvas
-        this.ctx2d.clearRect(0, 0, width, height);
-        this.ctx2d.drawImage(compositeBitmap, 0, 0, width, height);
-        compositeBitmap.close();
-      }
-
-      // Phase 3: Text overlays — final compositing pass (on top of everything)
-      const textTracks = this.project.tracks.filter(t => t.kind === 'text' && !t.muted);
-      for (const track of textTracks) {
-        for (const textClip of track.textClips ?? []) {
-          if (!textClipActiveAt(textClip, this.currentTime)) continue;
-          const clipRelT = this.currentTime - textClip.timelineStart;
-          const bitmap = this._textRenderer.render(textClip, clipRelT);
-          this.ctx2d.drawImage(bitmap, 0, 0);
-          bitmap.close();
-        }
-      }
+      const t = this.currentTime;
+      await compose(
+        this.ctx2d, this.project, t, layersAt(this.project, t),
+        clip => this.decoders.get(clip.id)?.latestFrame,
+        this.effectChain, this._textRenderer, { view: this.view },
+      ).catch(e => console.warn('[PlaybackEngine] could not draw the frame:', e));
     } finally {
       this._rendering = false;
     }

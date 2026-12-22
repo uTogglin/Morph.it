@@ -68,6 +68,17 @@ export class ClipDecoder {
       this.onEnded?.();
     });
 
+    // In case no new frame is announced, because the right one is already shown
+    this.video.addEventListener('seeked', () => {
+      const waiting = this._seekPending;
+      if (waiting) setTimeout(() => {
+        if (this._seekPending !== waiting || this.latestFrame === null) return;
+        this._seekPending = null;
+        this._seekReject  = null;
+        waiting(this.latestFrame);
+      }, 150);
+    });
+
     // Reject any pending seek promise if the video element errors (e.g. corrupt
     // stream, network loss). Without this the seekTo() caller would hang forever.
     this.video.addEventListener('error', () => {
@@ -123,13 +134,15 @@ export class ClipDecoder {
    * The caller (PlaybackEngine) prevents concurrent seeks via _decoderStarting.
    */
   seekTo(seconds: number): Promise<VideoFrame> {
-    const target = Math.max(0, Math.min(seconds, this._duration));
+    // The sound is often a little longer than the picture; there, Chrome may show any frame
+    const target = Math.max(0, Math.min(seconds, this._duration - 0.03));
     // Chrome does not fire requestVideoFrameCallback when currentTime is set to
     // its existing value on a paused element — the seek promise would hang forever,
     // leaving _decoderStarting set and blocking all future play() attempts.
     // Short-circuit: if we already have a frame and are already at the target
-    // position (within one frame at 60 fps), resolve immediately.
-    if (this.latestFrame !== null && Math.abs(this.video.currentTime - target) <= 1 / 60) {
+    // position, resolve immediately. Only for the very same time, since the next frame may
+    // begin right after it.
+    if (this.latestFrame !== null && Math.abs(this.video.currentTime - target) <= 1e-4) {
       return Promise.resolve(this.latestFrame);
     }
     return new Promise<VideoFrame>((resolve, reject) => {
@@ -248,12 +261,21 @@ export class ClipDecoderPool {
 
   /** Get or create a decoder for this clip. */
   getOrCreate(clipId: string, file: File): ClipDecoder {
-    let decoder = this.pool.get(clipId);
-    if (!decoder) {
-      decoder = new ClipDecoder(file);
-      this.pool.set(clipId, decoder);
-    }
+    const decoder = this.pool.get(clipId) ?? new ClipDecoder(file);
+    // Kept in the order of their latest use
+    this.pool.delete(clipId);
+    this.pool.set(clipId, decoder);
     return decoder;
+  }
+
+  /** Takes out the least recently used decoders until `spare` unneeded ones are left. The caller disposes them. */
+  closeSpare(needed: Set<string>, spare: number): ClipDecoder[] {
+    const unneeded = [...this.pool.keys()].filter(id => !needed.has(id));
+    return unneeded.slice(0, Math.max(0, unneeded.length - spare)).map(id => {
+      const decoder = this.pool.get(id)!;
+      this.pool.delete(id);
+      return decoder;
+    });
   }
 
   /** Pause everything that is playing. */

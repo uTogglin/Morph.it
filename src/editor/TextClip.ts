@@ -25,6 +25,10 @@ export interface TextClip {
   timelineStart: number;   // seconds
   duration: number;        // seconds
   content: string;
+  /** Set for stickers (see Stickers.ts): the content is then only their name. */
+  shape?: string;
+  /** The animation preset in use, if any. */
+  motion?: string;
   x: number;               // canvas px (default: center of 1920x1080 = 960)
   y: number;               // canvas px (default: center of 1920x1080 = 540)
   scaleX: number;          // 1.0 = no scale

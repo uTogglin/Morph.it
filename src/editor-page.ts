@@ -1,85 +1,44 @@
 // ── Editor Page bootstrap ──────────────────────────────────────────────────────
 // Call initEditorPage() from main.ts when navigating to the editor page.
+// Connects the project, the engine, the timeline and the panels; what they do is in
+// src/editor.
 
-import {
-  createProject,
-  createTrack,
-  createClip,
-  recomputeDuration,
-  clipTimelineDuration,
-  PlaybackEngine,
-  ColorGradingPanel,
-  GraphEditorPanel,
-  openExportDialog,
-  createTextTrack,
-  createTextClip,
-  textClipActiveAt,
-  TextInspectorPanel,
-  TextEditOverlay,
-  type Project,
-  type Clip,
-  type Track,
-  type EngineState,
-  type TextClip,
-} from './editor/index.ts';
-
-// ── Toast notification ────────────────────────────────────────────────────────
-
-export function showToast(message: string, durationMs = 5000): void {
-  const toast = document.createElement('div');
-  toast.className = 'editor-toast';
-  toast.textContent = message;
-
-  const closeBtn = document.createElement('button');
-  closeBtn.textContent = '×';
-  closeBtn.setAttribute('aria-label', 'Dismiss');
-  closeBtn.addEventListener('click', () => toast.remove());
-  toast.appendChild(closeBtn);
-
-  document.body.appendChild(toast);
-  setTimeout(() => toast.remove(), durationMs);
-}
+import './editor/video-editor.css';
+import { createProject, recomputeDuration, type Clip, type Project } from './editor/types.ts';
+import type { TextClip } from './editor/TextClip.ts';
+import { PlaybackEngine, type EngineState } from './editor/PlaybackEngine.ts';
+import { ColorGradingPanel } from './editor/ColorGradingPanel.ts';
 import { AudioTrackPanel } from './editor/AudioTrackPanel.ts';
-import { WaveformCache }   from './editor/WaveformCache.ts';
-import { ThumbnailCache }  from './editor/ThumbnailCache.ts';
-import { setPreviewFile } from './editor/ClipDecoder.ts';
-import { History }         from './editor/History.ts';
+import { TextInspectorPanel } from './editor/TextInspectorPanel.ts';
+import { TextEditOverlay } from './editor/TextEditOverlay.ts';
+import { WaveformCache } from './editor/WaveformCache.ts';
+import { Filmstrip } from './editor/Filmstrip.ts';
+import { History } from './editor/History.ts';
+import { openExportDialog, type ExportSettings } from './editor/ExportDialog.ts';
+import { clipsOf, keyframeTime, layersAt } from './editor/Compositor.ts';
+import {
+  addDefaultTracks, addTrack, closeGaps, duplicateItem, findClip, findItem, isEmpty, isText, itemEnd, mainTrack, partnerOf,
+  removeItems, removeTrack, setSpeed, settle, splitItems, toggleMarker, markerAt, type Item, type RowKind,
+} from './editor/TimelineEdits.ts';
+import { appendMedia, probeMedia } from './editor/ImportMedia.ts';
+import { Timeline } from './editor/timeline/Timeline.ts';
+import { trackToggles } from './editor/timeline/TrackHeaders.ts';
+import { MAX_ZOOM, MIN_ZOOM } from './editor/timeline/TimelineLayout.ts';
+import type { Editor, MediaItem, ToolId } from './editor/ui/Editor.ts';
+import { icon, type IconName } from './editor/ui/Icons.ts';
+import { fill } from './editor/ui/Dom.ts';
+import { closeMenu, openMenu, type MenuItem } from './editor/ui/Menu.ts';
+import { initNotices, showToast } from './editor/ui/Notices.ts';
+import { PreviewBar } from './editor/ui/PreviewBar.ts';
+import { initPreviewText } from './editor/ui/PreviewText.ts';
+import { SidePanel } from './editor/ui/SidePanel.ts';
+import { Stage } from './editor/ui/Stage.ts';
+import { TilePictures } from './editor/ui/Tiles.ts';
+import { addToAllCuts } from './editor/ui/tools/Library.ts';
+import { turn } from './editor/ui/tools/Picture.ts';
+import { detach } from './editor/ui/tools/Sound.ts';
 
-import type { ExportSettings } from './editor/ExportDialog.ts';
-import type { TimelineRenderer }   from './editor/TimelineRenderer.ts';
-import type { TimelineController } from './editor/TimelineController.ts';
-
-// ── Module state ──────────────────────────────────────────────────────────────
-
-let initialized     = false;
-let project         : Project           | null = null;
-let engine          : PlaybackEngine    | null = null;
-let tlRenderer      : TimelineRenderer  | null = null;
-let tlController    : TimelineController| null = null;
-let gradingPanel    : ColorGradingPanel | null = null;
-let graphEditor     : GraphEditorPanel  | null = null;
-let audioPanel      : AudioTrackPanel   | null = null;
-let waveformCache   : WaveformCache     | null = null;
-let thumbnailCache  : ThumbnailCache    | null = null;
-let timelineZoom        = 100;
-let selectedClipId      : string | null = null;
-let selectedTextClipId  : string | null = null;
-let exportAbort         : AbortController | null = null;
-let textInspectorPanel  : TextInspectorPanel | null = null;
-let textEditOverlay     : TextEditOverlay    | null = null;
-
-// ── History (undo/redo) ───────────────────────────────────────────────────────
-
-let history: History | null = null;
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function formatTime(s: number): string {
-  const m  = Math.floor(s / 60);
-  const ss = Math.floor(s % 60);
-  const d  = Math.floor((s % 1) * 10);
-  return `${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}.${d}`;
-}
+export { showToast };
 
 function el<T extends HTMLElement>(id: string): T {
   const n = document.getElementById(id);
@@ -87,685 +46,522 @@ function el<T extends HTMLElement>(id: string): T {
   return n as T;
 }
 
-interface MediaInfo { duration: number; hasVideo: boolean }
+const two = (n: number) => String(n).padStart(2, '0');
 
-/**
- * Probe a media file without keeping a decoder alive. Returns null if the
- * browser can't decode it.
- */
-async function probeMedia(file: File): Promise<MediaInfo | null> {
-  const info = await new Promise<MediaInfo | null>((resolve) => {
-    const url = URL.createObjectURL(file);
-    const v   = document.createElement('video');
-    v.preload = 'metadata';
-    v.onloadedmetadata = () => {
-      resolve({ duration: v.duration, hasVideo: v.videoWidth > 0 });
-      v.removeAttribute('src');
-      v.load();
-      URL.revokeObjectURL(url);
-    };
-    v.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
-    v.src = url;
-  });
-  if (info && isFinite(info.duration) && info.duration > 0) return info;
-
-  // Another container (e.g. MPEG-TS), or a recording without a duration
-  try {
-    const { probeWithMediabunny } = await import('./editor/MediaFile.ts');
-    const probed = await probeWithMediabunny(file, info !== null);
-    if (!probed) return null;
-    if (probed.preview !== file) setPreviewFile(file, probed.preview);
-    return probed;
-  } catch (e) {
-    console.warn('[editor] could not read', file.name, e);
-    return null;
-  }
-}
-
-/** Returns true when an input/select/textarea is focused (suppress shortcuts). */
-function isInputFocused(): boolean {
-  const tag = document.activeElement?.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-}
-
-// ── Init ──────────────────────────────────────────────────────────────────────
+let initialized = false;
+let current: Editor | null = null;
+/** The open editor, for tests. */
+export const getEditor = (): Editor | null => current;
 
 export function initEditorPage(): void {
   if (initialized) return;
   initialized = true;
 
-  project = createProject('Untitled Project');
-  history = new History(project);
+  const page = el('editor-page');
+  for (const b of page.querySelectorAll<HTMLElement>('[data-icon]')) {
+    b.insertAdjacentHTML('afterbegin', icon(b.dataset.icon as IconName));
+    (b as HTMLButtonElement).type = 'button';
+    if (b.title && !b.hasAttribute('aria-label') && !b.textContent?.trim()) b.setAttribute('aria-label', b.title.replace(/ \(.*\)$/, ''));
+  }
+
+  // ── State ───────────────────────────────────────────────────────────────────
+  let project: Project = createProject('Untitled Project');
+  addDefaultTracks(project);
+  const history = new History(project);
+  let engine!: PlaybackEngine;
+  let exporting = false;
+  let exportAbort: AbortController | null = null;
+  const media: MediaItem[] = [];
 
   // ── DOM ─────────────────────────────────────────────────────────────────────
   const previewCanvas  = el<HTMLCanvasElement>('editor-preview-canvas');
+  const previewArea    = previewCanvas.closest('.editor-preview-canvas-area') as HTMLElement;
   const timelineCanvas = el<HTMLCanvasElement>('editor-timeline-canvas');
-  const rulerCanvas    = el<HTMLCanvasElement>('editor-timeline-ruler');
-  const trackLabels    = el<HTMLDivElement>('editor-track-labels');
   const fileInput      = el<HTMLInputElement>('editor-file-input');
-  const currentTimeEl  = el<HTMLSpanElement>('editor-current-time');
-  const durationEl     = el<HTMLSpanElement>('editor-duration');
-  const dropHint       = el<HTMLDivElement>('editor-drop-hint');
-  const emptyTimeline  = el<HTMLDivElement>('editor-empty-timeline');
-  const inspectorBody  = el<HTMLDivElement>('editor-inspector-body');
-  const exportProgress = el<HTMLDivElement>('editor-export-progress');
-  const exportBar      = el<HTMLDivElement>('editor-export-bar');
-  const exportPct      = el<HTMLSpanElement>('editor-export-pct');
-  const exportCancelBtn  = el<HTMLButtonElement>('editor-export-cancel-btn');
-  const keybindsBtn      = el<HTMLButtonElement>('editor-keybinds-btn');
-  const keybindsModal    = el<HTMLDivElement>('editor-keybinds-modal');
-  const keybindsClose    = el<HTMLButtonElement>('editor-keybinds-close');
-  const appFsBtn         = el<HTMLButtonElement>('editor-app-fs-btn');
-  const videoFsBtn       = el<HTMLButtonElement>('editor-video-fs-btn');
-  const previewCanvasArea = previewCanvas.closest('.editor-preview-canvas-area') as HTMLElement;
-
-  const playBtn        = el<HTMLButtonElement>('editor-play-btn');
-  const pauseBtn       = el<HTMLButtonElement>('editor-pause-btn');
-  const newBtn         = el<HTMLButtonElement>('editor-new-btn');
-  const openBtn        = el<HTMLButtonElement>('editor-open-btn');
-  const saveBtn        = el<HTMLButtonElement>('editor-save-btn');
+  const inspectorBody  = el('editor-inspector-body');
+  const exportProgress = el('editor-export-progress');
   const exportBtn      = el<HTMLButtonElement>('editor-export-btn');
-  const zoomInBtn      = el<HTMLButtonElement>('editor-zoom-in-btn');
-  const zoomOutBtn     = el<HTMLButtonElement>('editor-zoom-out-btn');
-  const dropHintOpen   = el<HTMLButtonElement>('editor-drop-hint-open');
+  const keybindsModal  = el('editor-keybinds-modal');
+  const scale          = el<HTMLInputElement>('ve-scale');
 
-  // ── Caches ────────────────────────────────────────────────────────────────
-  waveformCache  = new WaveformCache();
-  thumbnailCache = new ThumbnailCache();
-
-  // ── PlaybackEngine ────────────────────────────────────────────────────────
-  engine = new PlaybackEngine(project, previewCanvas, {
-    onTimeUpdate(time: number) {
-      currentTimeEl.textContent = formatTime(time);
-      // Update diamond fill states in color grading panel
-      gradingPanel?.updatePlayheadTime(time);
-      // Refresh graph editor playhead line
-      graphEditor?.refresh();
-      // Auto-scroll timeline to keep playhead visible during playback
-      if (tlController && tlRenderer) {
-        const s = tlController.state;
-        const viewW = timelineCanvas.clientWidth - 160; // subtract TRACK_HEADER_WIDTH
-        if (viewW > 0) {
-          const playheadPx = (time - s.scrollX) * s.zoom;
-          if (playheadPx < 0 || playheadPx > viewW * 0.8) {
-            s.scrollX = Math.max(0, time - (viewW * 0.2) / s.zoom);
-            tlRenderer.syncState(s);
-          }
-        }
-      }
-      tlRenderer?.render(time);
-    },
-    onEnded()                          { syncPlayPauseButtons('paused'); },
-    onStateChange(s: EngineState)      { syncPlayPauseButtons(s); },
-    onWarning: showToast,
+  // ── Pictures and waveforms ──────────────────────────────────────────────────
+  const waves = new WaveformCache();
+  const strips = new Filmstrip(() => {
+    timeline.draw();
+    if (pictures.arrived()) panel.refresh();
   });
+  const pictures = new TilePictures(strips, () => panel.refresh());
 
-  // ── History helpers ───────────────────────────────────────────────────────
+  // ── Engine ──────────────────────────────────────────────────────────────────
 
-  function snapshot(): void {
-    if (project) history?.commit(project);
+  function createEngine(): void {
+    engine = new PlaybackEngine(project, previewCanvas, {
+      onTimeUpdate(time) {
+        bar.setTime(time);
+        timeline.setPlayhead(time, engine.playing);
+        const clip = editor.clip;
+        if (clip) inspectors.grading.panel.updatePlayheadTime(keyframeTime(clip, time));
+        panel.update();
+        updateMarkerButton();
+      },
+      onEnded: () => stateChanged('paused'),
+      onStateChange: stateChanged,
+      onWarning: showToast,
+    });
+    inspectors.audio.panel = new AudioTrackPanel(inspectors.audio.element, engine.audioMixer, () => { editor.live(); });
+  }
+
+  function stateChanged(state: EngineState): void {
+    if (state === 'seeking') return;
+    strips.paused = state === 'playing';
+    bar.setState(state, exporting);
+    panel.update();
+    if (engine?.view) engine.refresh();
+  }
+
+  // ── The original panels ─────────────────────────────────────────────────────
+
+  const place = () => {
+    const element = document.createElement('div');
+    element.className = 've-inspector';
+    element.hidden = true;
+    inspectorBody.append(element);
+    return element;
+  };
+  const gradingPlace = place(), audioPlace = place(), textPlace = place();
+  const inspectors = {
+    grading: { element: gradingPlace, panel: new ColorGradingPanel(gradingPlace, () => editor.live(), showToast, () => {}) },
+    audio: { element: audioPlace, panel: null as unknown as AudioTrackPanel },
+    text: { element: textPlace, panel: new TextInspectorPanel(textPlace, () => editor.live(), project.width) },
+  };
+  inspectors.grading.panel.onSpeed = (clip, speed) => { setSpeed(project, clip, speed); settle(project); };
+
+  function showInspected(): void {
+    const { clip, text, soundClip } = editor;
+    inspectors.grading.panel.render(clip, 'video');
+    if (clip) inspectors.grading.panel.updatePlayheadTime(keyframeTime(clip, engine.time));
+    if (text) inspectors.text.panel.show(text); else inspectors.text.panel.hide();
+    inspectors.audio.panel.render(findItem(project, soundClip?.id ?? (clip && partnerOf(project, clip)?.id))?.track ?? null);
+  }
+
+  // ── What the tools can do ───────────────────────────────────────────────────
+
+  function selected(): Item[] {
+    return [...timeline.state.selection].flatMap(id => findItem(project, id)?.item ?? []);
+  }
+  function single(kind: 'video' | 'audio'): Clip | null {
+    if (timeline.state.selection.size !== 1) return null;
+    const found = findClip(project, [...timeline.state.selection][0]);
+    return found?.track.kind === kind ? found.clip : null;
+  }
+
+  const editor: Editor = {
+    get project() { return project; },
+    get engine() { return engine; },
+    get timeline() { return timeline; },
+    get stage() { return stage; },
+    strips, pictures, media, inspectors,
+    get clip() { return single('video'); },
+    get soundClip() { return single('audio'); },
+    get text() {
+      const items = selected();
+      return items.length === 1 && isText(items[0]) ? items[0] : null;
+    },
+    target() {
+      const clip = this.clip;
+      if (clip || timeline.state.selection.size > 0) return clip;
+      const visible = clipsOf(layersAt(project, engine.time)).at(-1);
+      if (visible) timeline.select([visible.id]);
+      return visible ?? null;
+    },
+    commit() { history.commit(project); },
+    edit(change) {
+      history.commit(project);
+      change();
+      history.commit(project);
+      changed(false);
+    },
+    live() { changed(true); },
+    select(id) { timeline.select(id ? [id] : []); },
+    seek(time) { void engine.seekTo(Math.max(0, Math.min(project.duration, time))); },
+    notify: showToast,
+    openTool(id, tab) { panel.open(id, tab); },
+    refreshTool() { panel.refresh(); },
+    sizeOf(clip) {
+      const known = media.find(m => m.file === clip.sourceFile);
+      if (known?.width && known.height) return { width: known.width, height: known.height };
+      const picture = strips.get(clip.sourceFile, 0);
+      return picture ? { width: picture.width, height: picture.height } : { width: project.width, height: project.height };
+    },
+    addFiles() { fileInput.click(); },
+    addToTimeline(item) {
+      let clip!: Clip;
+      this.edit(() => { clip = appendMedia(project, item); });
+      timeline.select([clip.id]);
+      timeline.reveal(clip);
+      this.seek(clip.timelineStart);
+    },
+  };
+
+  current = editor;
+  let buttonsTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Shows an edit everywhere. While a control is being moved, the panels stay as they are. */
+  function changed(live: boolean): void {
+    project.duration = recomputeDuration(project);
+    project.modifiedAt = Date.now();
+    engine.updateProject(project);
+    timeline.update();
+    refreshProject();
+    if (engine.time > project.duration) void engine.seekTo(project.duration);
+    else engine.refresh();
+    clearTimeout(buttonsTimer);
+    if (live) { buttonsTimer = setTimeout(updateButtons, 150); return; }
+    timeline.setProject(project);
+    showInspected();
+    panel.refresh();
+    updateButtons();
+  }
+
+  /** Shows another version of the project, after undo and redo. */
+  function applyProject(p: Project): void {
+    project = p;
+    engine.updateProject(project);
+    timeline.setProject(project);
+    changed(false);
+  }
+  function undo(): void {
+    if (exporting) return;
+    timeline.cancel();
+    const previous = history.undo(project);
+    if (previous) applyProject(previous);
+  }
+  function redo(): void {
+    if (exporting) return;
+    timeline.cancel();
+    const next = history.redo(project);
+    if (next) applyProject(next);
   }
 
   // Whatever was changed until the next click or focus change is one step, so that
   // dragging a slider or typing doesn't add many. The panels rely on this.
+  const snapshot = () => { if (!hidden()) history.commit(project); };
   document.addEventListener('pointerdown', snapshot, true);
   document.addEventListener('focusin',     snapshot, true);
 
-  function applyProject(p: Project): void {
-    project = p;
-    engine?.updateProject(project);
-    if (tlController) tlController.setProject(project);
-    if (tlRenderer) {
-      tlRenderer.setProject(project);
-      tlRenderer.render(engine?.time ?? 0);
-    }
-    refreshDuration();
-    refreshTrackLabels();
-    checkEmptyState();
-    // The panels still show objects of the previous state
-    const textClipId = selectedTextClipId;
-    graphEditor?.hide();
-    updateInspector(selectedClipId);
-    selectedTextClipId = textClipId;
-    const textClip = getSelectedTextClip();
-    if (textClip) showTextInspector(textClip); else selectedTextClipId = null;
-    if (engine && !engine.playing) void engine.seekTo(engine.time);
-  }
+  // ── Timeline ────────────────────────────────────────────────────────────────
 
-  function undo(): void {
-    const previous = project && history?.undo(project);
-    if (previous) applyProject(previous);
-  }
-
-  function redo(): void {
-    const next = project && history?.redo(project);
-    if (next) applyProject(next);
-  }
-
-  // ── Inspector panels ─────────────────────────────────────────────────────
-
-  const gradingContainer = document.createElement('div');
-  inspectorBody.appendChild(gradingContainer);
-  gradingPanel = new ColorGradingPanel(gradingContainer, (clip: Clip) => {
-    if (!project || !engine) return;
-    // The linked audio clip has no speed slider, so it follows its video clip
-    const linked = getClipAndTrack(clip.linkedClipId ?? null);
-    if (linked) linked.clip.speed = clip.speed;
-    // Speed changes alter timeline layout — always recompute duration
-    project.duration   = recomputeDuration(project);
-    project.modifiedAt = Date.now();
-    engine.updateProject(project);
-    if (tlController) tlController.setProject(project);
-    if (tlRenderer) tlRenderer.setProject(project);
-    tlRenderer?.render(engine.time);
-    refreshDuration();
-    engine.refresh();
-  }, showToast, (clip: Clip, property: string) => {
-    // onKeyframeSelect: open the graph editor for this property
-    graphEditor?.show(clip, property);
-  });
-
-  const audioContainer = document.createElement('div');
-  inspectorBody.appendChild(audioContainer);
-  audioPanel = new AudioTrackPanel(audioContainer, engine.audioMixer, (trackId: string) => {
-    if (!project || !engine) return;
-    project.modifiedAt = Date.now();
-    engine.updateProject(project);
-    void trackId;
-  });
-
-  gradingPanel.render(null);
-
-  // ── Graph Editor Panel ────────────────────────────────────────────────────
-  // Append below the timeline wrap inside the workspace.
-  const graphEditorContainer =
-    (timelineCanvas.closest('.editor-timeline-wrap')?.parentElement as HTMLElement | null)
-    ?? (timelineCanvas.closest('.editor-workspace') as HTMLElement | null)
-    ?? document.body;
-
-  // graphEditor needs timelineState — provide a live reference via a proxy object
-  // that delegates to tlController.state once it's available.
-  const liveTimelineState = new Proxy({} as import('./editor/TimelineController.ts').TimelineState, {
-    get(_target, prop: string) {
-      if (tlController) {
-        return (tlController.state as unknown as Record<string, unknown>)[prop];
-      }
-      // Fallback defaults before tlController loads
-      const defaults: Record<string, unknown> = {
-        zoom: 100, scrollX: 0, scrollY: 0, playheadTime: 0, selectedClipIds: new Set(), selectedTextClipId: null,
-      };
-      return defaults[prop];
+  const timeline: Timeline = new Timeline(timelineCanvas, el('ve-track-headers'), project, strips, waves, {
+    seek: time => { void engine.seekTo(time); },
+    commit: () => history.commit(project),
+    changed,
+    selectionChanged() {
+      const { text } = editor;
+      if (text && panel.tool === 'titles' && !text.shape) panel.open('titles', 1);
+      if (text?.shape && panel.tool === 'titles') panel.open('stickers', 1);
+      showInspected();
+      panel.refresh();
+      updateButtons();
+      const items = selected();
+      el('ve-status').textContent = items.length === 1 ? `${nameOf(items[0])} selected` : items.length ? `${items.length} clips selected` : '';
     },
-  });
-
-  graphEditor = new GraphEditorPanel(
-    graphEditorContainer,
-    liveTimelineState as import('./editor/TimelineController.ts').TimelineState,
-    () => {
-      // onChange: push undo snapshot and re-render preview
-      if (!project || !engine) return;
-      snapshot();
-      project.modifiedAt = Date.now();
-      engine.updateProject(project);
-      engine.refresh();
-    },
-  );
-
-  // ── Text Inspector Panel ──────────────────────────────────────────────────
-  const textInspectorContainer = document.createElement('div');
-  inspectorBody.appendChild(textInspectorContainer);
-  textInspectorPanel = new TextInspectorPanel(
-    textInspectorContainer,
-    (clip: TextClip) => {
-      if (!project || !engine) return;
-      project.modifiedAt = Date.now();
-      engine.updateProject(project);
-      engine.refresh();
-      tlRenderer?.render(engine.time);
-    },
-    project?.width ?? 1920,
-  );
-
-  // ── Text Edit Overlay ─────────────────────────────────────────────────────
-  textEditOverlay = new TextEditOverlay(previewCanvas);
-
-  // ── Text clip helpers ─────────────────────────────────────────────────────
-
-  function getSelectedTextClip(): TextClip | null {
-    if (!project || !selectedTextClipId) return null;
-    for (const track of project.tracks) {
-      if (track.kind !== 'text' || !track.textClips) continue;
-      const clip = track.textClips.find(c => c.id === selectedTextClipId);
-      if (clip) return clip;
-    }
-    return null;
-  }
-
-  function showTextInspector(clip: TextClip): void {
-    gradingPanel?.render(null);
-    textInspectorPanel?.show(clip);
-  }
-
-  function hideTextInspector(): void {
-    textInspectorPanel?.hide();
-  }
-
-  // ── Lazy-load TimelineRenderer / TimelineController ───────────────────────
-  (async () => {
-    try {
-      const [{ TimelineRenderer: TR }, { TimelineController: TC }] = await Promise.all([
-        import('./editor/TimelineRenderer.ts'),
-        import('./editor/TimelineController.ts'),
+    openMenu: (x, y, item, time) => openMenu({ x, y }, item ? itemMenu(item) : timelineMenu(time)),
+    openTrackMenu(anchor, track) {
+      const main = track === mainTrack(project);
+      openMenu(anchor, [
+        ...trackToggles(project, track, main).map((t): MenuItem => ({ label: t.labels[t.on ? 0 : 1], run: () => editor.edit(t.run) })),
+        '-',
+        ...(track.kind === 'text' ? [] : [
+          { label: 'Volume and equalizer', run: () => { const c = track.clips[0]; if (c) timeline.select([c.id]); panel.open('mixer'); } },
+          { label: 'Close gaps', disabled: track.clips.length === 0, run: () => editor.edit(() => closeGaps(project, track)) },
+        ]),
+        { label: 'Delete track', disabled: main, run: () => editor.edit(() => { removeTrack(project, track); }) },
       ]);
+    },
+    openItem(item) {
+      if (isText(item)) panel.open(item.shape ? 'stickers' : 'titles', 1);
+      else openTool(editor.soundClip ? 'volume' : 'properties');
+    },
+    openTransition: () => openTool('transitions'),
+    zoomChanged: showScale,
+  });
 
-      tlRenderer = new TR(timelineCanvas, rulerCanvas, { pixelsPerSecond: timelineZoom });
+  const nameOf = (item: Item) => isText(item) ? item.content : item.sourceFile.name;
 
-      if (waveformCache)  tlRenderer.setWaveformCache(waveformCache);
-      if (thumbnailCache) tlRenderer.setThumbnailCache(thumbnailCache);
-
-      tlController = new TC(timelineCanvas, {
-        onSeek(time: number) {
-          void engine?.seekTo(time);
-        },
-        onZoomChange(pps: number) {
-          timelineZoom = pps;
-          graphEditor?.refresh();
-        },
-        onBeforeChange() {
-          snapshot();
-        },
-        onClipsEdited() {
-          engine?.refresh();
-        },
-        onSelectionChanged(ids: Set<string>) {
-          const clipId = ids.size === 1 ? [...ids][0] : null;
-          updateInspector(clipId);
-          timelineCanvas.dispatchEvent(
-            new CustomEvent('editor:clipselect', { detail: { clipId } }),
-          );
-          // Hide graph editor when no clip is selected
-          if (!clipId) graphEditor?.hide();
-        },
-        onTextClipSelected(textClipId: string) {
-          if (!project) return;
-          for (const track of project.tracks) {
-            if (track.kind === 'text' && track.textClips) {
-              const clip = track.textClips.find(c => c.id === textClipId);
-              if (clip) {
-                selectedTextClipId = clip.id;
-                selectedClipId = null;
-                showTextInspector(clip);
-                return;
-              }
-            }
-          }
-        },
-        onChange() {
-          if (tlRenderer && tlController) {
-            tlRenderer.syncState(tlController.state);
-            tlRenderer.render(engine?.time ?? 0);
-          }
-          // Recompute duration after clip moves/trims
-          if (project) {
-            project.duration = recomputeDuration(project);
-            refreshDuration();
-          }
-          // Refresh graph editor on scroll/zoom changes
-          graphEditor?.refresh();
-        },
-      });
-
-      if (project) {
-        tlController.setProject(project);
-        tlRenderer.setProject(project);
-        tlRenderer.render(engine?.time ?? 0);
-      }
-    } catch (err) {
-      console.error('[editor] timeline init failed:', err);
-    }
-  })();
-
-  // ── UI helpers ────────────────────────────────────────────────────────────
-
-  function refreshDuration(): void {
-    durationEl.textContent = formatTime(project?.duration ?? 0);
+  function itemMenu(item: Item): (MenuItem | '-')[] {
+    const clip = isText(item) ? null : item;
+    const track = findItem(project, item.id)?.track;
+    return [
+      { label: 'Split at the playhead', key: 'S', disabled: !canSplit(), run: split },
+      { label: 'Duplicate', key: 'Ctrl+D', run: duplicate },
+      { label: 'Delete', key: 'Del', run: remove },
+      '-',
+      ...(clip && track?.kind === 'video' ? [
+        { label: 'Detach sound', disabled: !partnerOf(project, clip), run: () => detach(editor) },
+      ] : []),
+      ...(clip && track ? [{ label: 'Close gaps', run: () => editor.edit(() => closeGaps(project, track)) }] : []),
+      { label: isText(item) ? (item.shape ? 'Edit sticker' : 'Edit title') : 'Clip properties', run: () => {
+        if (isText(item)) panel.open(item.shape ? 'stickers' : 'titles', 1); else panel.open('properties');
+      } },
+    ];
   }
 
-  function syncPlayPauseButtons(state: EngineState | 'paused'): void {
-    const playing = state === 'playing';
-    playBtn.disabled  =  playing;
-    pauseBtn.disabled = !playing;
+  function timelineMenu(time: number): (MenuItem | '-')[] {
+    return [
+      { label: 'Add files', run: () => fileInput.click() },
+      { label: 'Add marker here', run: () => editor.edit(() => { if (!markerAt(project, time, 0.01)) toggleMarker(project, time, 0.01); }) },
+      { label: 'Show whole project', disabled: project.duration === 0, run: () => timeline.fit() },
+      '-',
+      ...trackItems(),
+    ];
   }
 
-  function refreshTrackLabels(): void {
-    if (!project) return;
-    trackLabels.innerHTML = '';
-    for (const track of project.tracks) {
-      const div = document.createElement('div');
-      div.className = 'editor-track-label';
-      div.title = track.name;
-      const iconPath = track.kind === 'video'
-        ? '<polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>'
-        : '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>';
-      div.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${iconPath}</svg>`;
-      div.insertAdjacentText('beforeend', track.name);
-      trackLabels.appendChild(div);
-    }
+  const trackItems = (): MenuItem[] => ([['video', 'Add video track'], ['text', 'Add title track'], ['audio', 'Add audio track']] as [RowKind, string][])
+    .map(([kind, label]) => ({ label, run: () => editor.edit(() => { addTrack(project, kind); }) }));
+
+  // ── Panels and preview ──────────────────────────────────────────────────────
+
+  const stage = new Stage(el('ve-stage'), previewCanvas);
+  const panel: SidePanel = new SidePanel({
+    rail: el('ve-rail'), list: el('ve-list'), panel: el('ve-panel'), title: el('ve-panel-title'), tabs: el('ve-panel-tabs'), body: inspectorBody,
+  }, editor, () => { page.classList.add('ve-sheet'); updateButtons(); });
+  el('ve-rail').append(el('ve-rail').querySelector('.ve-rail-end')!); // After the tools
+  el('ve-sheet-close').addEventListener('click', closeSheet);
+
+  /** On small screens, the tools cover the timeline until they are closed. */
+  function closeSheet(): void {
+    page.classList.remove('ve-sheet');
+    if (matchMedia('(max-width: 860px)').matches) { stage.hideRect(); stage.cancelPicking(); if (engine.view) { engine.view = undefined; engine.refresh(); } }
   }
+  function openTool(id: ToolId, tab?: number): void { panel.open(id, tab); }
 
-  function checkEmptyState(): void {
-    if (!project) return;
-    const hasMedia = project.tracks.some((t: Track) => t.clips.length > 0);
-    dropHint.classList.toggle('hidden', hasMedia);
-    emptyTimeline.classList.toggle('hidden', hasMedia);
-  }
+  const bar: PreviewBar = new PreviewBar({
+    engine: () => engine, project: () => project, edit: change => editor.edit(change), seek: time => { void engine.seekTo(time); }, notify: showToast,
+  }, previewCanvas, previewArea);
 
-  function getClipAndTrack(clipId: string | null): { clip: Clip; track: Track } | null {
-    if (!project || !clipId) return null;
-    for (const track of project.tracks) {
-      const clip = track.clips.find((c: Clip) => c.id === clipId);
-      if (clip) return { clip, track };
-    }
-    return null;
-  }
+  const textOverlay = new TextEditOverlay(previewCanvas);
+  initPreviewText(previewCanvas, textOverlay, {
+    project: () => project,
+    time: () => engine.time,
+    selected: () => editor.text as TextClip | null,
+    select: id => timeline.select([id]),
+    commit: () => history.commit(project),
+    live() { changed(true); if (editor.text) inspectors.text.panel.update(editor.text); panel.update(); },
+    edited: () => changed(false),
+  });
+  initNotices(el('ve-notices-btn'));
 
-  function updateInspector(clipId: string | null): void {
-    selectedClipId = clipId;
+  // ── Toolbar ─────────────────────────────────────────────────────────────────
 
-    // Clear text selection when a non-text clip is selected
-    selectedTextClipId = null;
-    hideTextInspector();
-
-    const found = getClipAndTrack(clipId);
-    if (!found) {
-      gradingPanel?.render(null);
-      graphEditor?.hide();
+  const buttons = {
+    undo: el<HTMLButtonElement>('ve-undo-btn'), redo: el<HTMLButtonElement>('ve-redo-btn'), remove: el<HTMLButtonElement>('ve-delete-btn'),
+    split: el<HTMLButtonElement>('ve-split-btn'), rotate: el<HTMLButtonElement>('ve-rotate-btn'), crop: el<HTMLButtonElement>('ve-crop-btn'),
+    color: el<HTMLButtonElement>('ve-color-btn'), properties: el<HTMLButtonElement>('ve-properties-btn'),
+    wizard: el<HTMLButtonElement>('ve-wizard-btn'), marker: el<HTMLButtonElement>('ve-marker-btn'),
+  };
+  /** The tool to return to when a toolbar button is pressed again. */
+  let before: ToolId = 'import';
+  function toggleTool(id: ToolId): void {
+    if (panel.tool === id && (!matchMedia('(max-width: 860px)').matches || page.classList.contains('ve-sheet'))) {
+      panel.open(before);
+      closeSheet();
       return;
     }
-    if (found.track.kind === 'audio') {
-      audioPanel?.render(found.track);
-    } else {
-      gradingPanel?.render(found.clip, 'video');
-    }
+    before = panel.tool;
+    panel.open(id);
+  }
+  buttons.undo.addEventListener('click', undo);
+  buttons.redo.addEventListener('click', redo);
+  buttons.remove.addEventListener('click', remove);
+  buttons.split.addEventListener('click', split);
+  buttons.rotate.addEventListener('click', () => { const { clip } = editor; if (clip) editor.edit(() => turn(clip, 90)); });
+  buttons.crop.addEventListener('click', () => toggleTool('crop'));
+  buttons.color.addEventListener('click', () => toggleTool('color'));
+  buttons.properties.addEventListener('click', () => toggleTool('properties'));
+  buttons.wizard.addEventListener('click', () => addToAllCuts(editor));
+  buttons.marker.addEventListener('click', toggleMarkerHere);
+
+  function updateButtons(): void {
+    const video = !!editor.clip, any = timeline.state.selection.size > 0;
+    const empty = isEmpty(project);
+    buttons.undo.disabled = exporting || !history.canUndo(project);
+    buttons.redo.disabled = exporting || !history.canRedo(project);
+    buttons.remove.disabled = !any && !timeline.state.transition;
+    buttons.split.disabled = empty;
+    buttons.rotate.disabled = buttons.crop.disabled = buttons.color.disabled = !video;
+    buttons.properties.disabled = !any;
+    buttons.wizard.disabled = !project.tracks.some(t => t.kind === 'video' && t.clips.length > 1);
+    buttons.marker.disabled = empty;
+    exportBtn.disabled = exporting;
+    for (const id of ['crop', 'color', 'properties'] as const) buttons[id].setAttribute('aria-pressed', String(panel.tool === id && !buttons[id].disabled));
+    updateMarkerButton();
+  }
+  const tolerance = () => Math.max(0.02, 3 / timeline.state.zoom);
+  function updateMarkerButton(): void {
+    buttons.marker.setAttribute('aria-pressed', String(!!markerAt(project, engine.time, tolerance())));
   }
 
-  // ── Split clip at playhead ────────────────────────────────────────────────
-
-  function splitClipAtPlayhead(): void {
-    if (!project || !tlController || !engine) return;
-    const selectedIds = tlController.state.selectedClipIds;
-    if (selectedIds.size === 0) return;
-
-    const playhead = engine.time;
-    let didSplit = false;
-
-    snapshot();
-
-    // Collect clips to split (including their linked counterparts)
-    const toSplit = new Set<string>(selectedIds);
-    for (const track of project.tracks) {
-      for (const clip of track.clips) {
-        if (selectedIds.has(clip.id) && clip.linkedClipId) {
-          toSplit.add(clip.linkedClipId);
-        }
-      }
-    }
-
-    // Map original clip id → [left new id, right new id] for cross-link patching
-    const splitMap = new Map<string, [string, string]>();
-
-    for (const track of project.tracks) {
-      const newClips: Clip[] = [];
-      for (const clip of track.clips) {
-        if (!toSplit.has(clip.id)) { newClips.push(clip); continue; }
-
-        const clipEnd = clip.timelineStart + clipTimelineDuration(clip);
-        if (playhead <= clip.timelineStart || playhead >= clipEnd) {
-          newClips.push(clip);
-          continue;
-        }
-
-        const elapsed = playhead - clip.timelineStart;
-        const splitSourceTime = clip.speed >= 0
-          ? clip.sourceStart + elapsed * clip.speed
-          : clip.sourceEnd   + elapsed * clip.speed;
-
-        const leftId  = crypto.randomUUID();
-        const rightId = crypto.randomUUID();
-
-        const left: Clip  = { ...clip, id: leftId,  sourceEnd:   splitSourceTime, timelineStart: clip.timelineStart };
-        const right: Clip = { ...clip, id: rightId, sourceStart: splitSourceTime, timelineStart: playhead };
-
-        newClips.push(left, right);
-        splitMap.set(clip.id, [leftId, rightId]);
-        didSplit = true;
-      }
-      track.clips = newClips;
-    }
-
-    // Patch linkedClipId: each new half links to the matching half of its pair
-    for (const track of project.tracks) {
-      for (const clip of track.clips) {
-        if (!clip.linkedClipId) continue;
-        const pair = splitMap.get(clip.linkedClipId);
-        if (!pair) continue;
-        const [leftId, rightId] = pair;
-        clip.linkedClipId = clip.timelineStart >= playhead ? rightId : leftId;
-      }
-    }
-
-    if (!didSplit) return;
-
-    project.duration   = recomputeDuration(project);
-    project.modifiedAt = Date.now();
-
-    tlController.selectClips(new Set());
-    engine.updateProject(project);
-    engine.refresh();
-    tlController.setProject(project);
-    if (tlRenderer) {
-      tlRenderer.setProject(project);
-      tlRenderer.render(engine.time);
-    }
-    refreshDuration();
+  function toggleMarkerHere(): void {
+    if (isEmpty(project)) return;
+    editor.edit(() => { toggleMarker(project, engine.time, tolerance()); });
   }
 
-  // ── Delete selected clips ─────────────────────────────────────────────────
+  /** The selected clips, or without a selection what lies under the playhead on the main track. */
+  function toSplit(): string[] {
+    const items = selected();
+    const all: Item[] = items.length > 0 ? items : mainTrack(project)?.clips ?? [];
+    return all.filter(i => engine.time > i.timelineStart + 1e-3 && engine.time < itemEnd(i) - 1e-3).map(i => i.id);
+  }
+  function canSplit(): boolean { return toSplit().length > 0; }
 
-  function deleteSelectedClips(): void {
-    if (!project || !tlController) return;
-    const selectedIds = tlController.state.selectedClipIds;
-    if (selectedIds.size === 0) return;
-
-    snapshot();
-
-    // Also collect linked clip IDs so they delete together
-    const allDeleteIds = new Set(selectedIds);
-    for (const track of project.tracks) {
-      for (const clip of track.clips) {
-        if (selectedIds.has(clip.id) && clip.linkedClipId) {
-          allDeleteIds.add(clip.linkedClipId);
-        }
-      }
-    }
-
-    for (const track of project.tracks) {
-      track.clips = track.clips.filter((c: Clip) => {
-        if (allDeleteIds.has(c.id)) {
-          waveformCache?.evict(c.id);
-          thumbnailCache?.evict(c.id);
-          return false;
-        }
-        return true;
-      });
-    }
-
-    project.duration   = recomputeDuration(project);
-    project.modifiedAt = Date.now();
-
-    tlController.selectClips(new Set());
-    updateInspector(null);
-
-    engine?.updateProject(project);
-    engine?.refresh();
-    tlController.setProject(project);
-    if (tlRenderer) {
-      tlRenderer.setProject(project);
-      tlRenderer.render(engine?.time ?? 0);
-    }
-    refreshDuration();
-    refreshTrackLabels();
-    checkEmptyState();
+  function split(): void {
+    const ids = toSplit();
+    if (ids.length === 0) { showToast('Move the playhead over the clip to split it.'); return; }
+    timeline.select([]);
+    editor.edit(() => { splitItems(project, ids, engine.time); });
   }
 
-  // ── Open files ────────────────────────────────────────────────────────────
+  function remove(): void {
+    const { selection, transition } = timeline.state;
+    const cut = findClip(project, transition)?.clip;
+    if (selection.size === 0 && !cut) return;
+    const ids = [...selection];
+    timeline.select([]);
+    editor.edit(() => { if (cut) cut.transitionIn = undefined; else removeItems(project, ids); });
+  }
+
+  function duplicate(): void {
+    const ids = [...timeline.state.selection];
+    if (ids.length === 0) return;
+    let copies: string[] = [];
+    editor.edit(() => { copies = ids.flatMap(id => duplicateItem(project, id) ?? []); });
+    timeline.select(copies);
+  }
+
+  // ── Bottom bar ──────────────────────────────────────────────────────────────
+
+  const span = Math.log(MAX_ZOOM / MIN_ZOOM);
+  function showScale(): void {
+    scale.value = String(Math.log(timeline.state.zoom / MIN_ZOOM) / span);
+    fill(scale);
+  }
+  scale.addEventListener('input', () => timeline.setZoom(MIN_ZOOM * Math.exp(Number(scale.value) * span)));
+  el('editor-zoom-in-btn').addEventListener('click', () => timeline.setZoom(timeline.state.zoom * 1.5));
+  el('editor-zoom-out-btn').addEventListener('click', () => timeline.setZoom(timeline.state.zoom / 1.5));
+
+  function refreshProject(): void {
+    const { duration } = project;
+    const length = el('editor-duration'), s = Math.round(duration);
+    length.textContent = `${s >= 3600 ? `${two(Math.floor(s / 3600))}:` : ''}${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+    length.dataset.seconds = String(duration);
+    const empty = isEmpty(project);
+    el('editor-drop-hint').classList.toggle('hidden', !empty);
+    el('editor-empty-timeline').classList.toggle('hidden', !empty);
+    bar.update();
+  }
+
+  // ── Files ───────────────────────────────────────────────────────────────────
 
   async function openFiles(files: FileList | null): Promise<void> {
-    if (!files || files.length === 0 || !project || !engine) return;
-
+    if (!files || files.length === 0) return;
+    const all = Array.from(files);
     // Browsers don't know the type of every media file (e.g. .mts), so try the unknown ones too
-    const candidates = Array.from(files).filter(f => !/^(image|text|font)\//.test(f.type));
-    const infos      = new Map<File, MediaInfo>();
-    const unreadable = Array.from(files).filter(f => !candidates.includes(f));
+    const candidates = all.filter(f => !/^(image|text|font)\//.test(f.type));
+    const infos = new Map<File, MediaItem>();
     await Promise.all(candidates.map(async f => {
       const info = await probeMedia(f);
-      if (info) infos.set(f, info); else unreadable.push(f);
+      if (info) infos.set(f, info);
     }));
-    if (unreadable.length > 0) {
-      showToast(`This browser can't open ${unreadable.map(f => `"${f.name}"`).join(', ')}.`);
+    const unreadable = all.filter(f => !infos.has(f));
+    if (unreadable.length > 0) showToast(`This browser can't open ${unreadable.map(f => `"${f.name}"`).join(', ')}.`);
+    // A file that was opened before is used again, so that it's listed once and read once
+    const same = (a: File, b: File) => a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+    const added: MediaItem[] = [];
+    for (const f of all) {
+      const info = infos.get(f);
+      if (info) added.push([...media, ...added].find(m => same(m.file, f)) ?? info);
     }
-    if (infos.size === 0) return;
-    const videoFiles  = candidates.filter(f => infos.get(f)?.hasVideo);
-    const audioFiles  = candidates.filter(f => infos.get(f)?.hasVideo === false);
-    const durationMap = new Map([...infos].map(([f, info]) => [f, info.duration]));
-
-    snapshot();
-
-    let insertAt = project.duration;
-
-    // For video files: create video clip + linked audio clip on a paired track
-    function addVideoWithLinkedAudio(fileList: File[]): void {
-      if (!fileList.length) return;
-      // Find or create the primary (unlinked) video track
-      let videoTrack = project!.tracks.find((t: Track) => t.kind === 'video' && !t.locked && !t.linkedTrackId);
-      if (!videoTrack) {
-        videoTrack = createTrack('video');
-        project!.tracks.push(videoTrack);
-      }
-      // Find or create the paired audio track immediately below it
-      let audioTrack: Track;
-      if (videoTrack.linkedTrackId) {
-        audioTrack = project!.tracks.find((t: Track) => t.id === videoTrack!.linkedTrackId) ?? createTrack('audio');
-      } else {
-        audioTrack = createTrack('audio');
-        audioTrack.name = videoTrack.name.replace('Video', 'Audio');
-        const videoIdx = project!.tracks.indexOf(videoTrack);
-        project!.tracks.splice(videoIdx + 1, 0, audioTrack);
-        videoTrack.linkedTrackId = audioTrack.id;
-        audioTrack.linkedTrackId = videoTrack.id;
-      }
-      for (const file of fileList) {
-        const dur       = durationMap.get(file) ?? 60;
-        const videoClip = createClip(file, videoTrack!.id, 0, dur, insertAt);
-        const audioClip = createClip(file, audioTrack.id,  0, dur, insertAt);
-        videoClip.linkedClipId = audioClip.id;
-        audioClip.linkedClipId = videoClip.id;
-        videoTrack!.clips.push(videoClip);
-        audioTrack.clips.push(audioClip);
-        insertAt += dur;
-        if (waveformCache) {
-          waveformCache.requestDecode(audioClip.id, file, () => {
-            if (tlRenderer && engine) tlRenderer.render(engine.time);
-          });
-        }
-      }
-    }
-
-    function addAudioClips(fileList: File[]): void {
-      if (!fileList.length) return;
-      let track = project!.tracks.find((t: Track) => t.kind === 'audio' && !t.locked && !t.linkedTrackId);
-      if (!track) {
-        track = createTrack('audio');
-        project!.tracks.push(track);
-      }
-      for (const file of fileList) {
-        const dur  = durationMap.get(file) ?? 60;
-        const clip = createClip(file, track!.id, 0, dur, insertAt);
-        track!.clips.push(clip);
-        insertAt += dur;
-        if (waveformCache) {
-          waveformCache.requestDecode(clip.id, file, () => {
-            if (tlRenderer && engine) tlRenderer.render(engine.time);
-          });
-        }
-      }
-    }
-
-    addVideoWithLinkedAudio(videoFiles);
-    addAudioClips(audioFiles);
-
-    project.duration   = recomputeDuration(project);
-    project.modifiedAt = Date.now();
-
-    engine.updateProject(project);
-    if (tlController) tlController.setProject(project);
-    if (tlRenderer) {
-      tlRenderer.setProject(project);
-      tlRenderer.render(engine.time);
-    }
-
-    refreshDuration();
-    refreshTrackLabels();
-    checkEmptyState();
-    // Show the first frame right away
-    if (!engine.playing) void engine.seekTo(engine.time);
+    if (added.length === 0) return;
+    const first = isEmpty(project);
+    editor.edit(() => { for (const item of added) { if (!media.includes(item)) media.push(item); appendMedia(project, item); } });
+    if (first && project.duration * timeline.state.zoom > timelineCanvas.clientWidth) timeline.fit();
+    if (!engine.playing) void engine.seekTo(engine.time); // Shows the first frame right away
   }
 
-  // ── Export ────────────────────────────────────────────────────────────────
+  function newProject(): void {
+    if (!isEmpty(project) && !confirm('Start a new project? The current one is not kept unless you saved it.')) return;
+    engine.pause();
+    panel.close();
+    engine.dispose();
+    waves.clear();
+    strips.clear();
+    media.length = 0;
+    project = createProject('Untitled Project');
+    addDefaultTracks(project);
+    history.reset(project);
+    createEngine();
+    bar.applyVolume();
+    timeline.state.scrollX = timeline.state.scrollY = 0;
+    timeline.select([]);
+    timeline.setProject(project);
+    timeline.setZoom(100);
+    bar.setTime(0);
+    timeline.setPlayhead(0, false);
+    bar.setState('idle');
+    changed(false);
+  }
 
-  let exporting = false;
+  function saveProject(): void {
+    const json = JSON.stringify({ ...project, tracks: project.tracks.map(t => ({
+      ...t, clips: t.clips.map(c => ({ ...c, sourceFile: c.sourceFile.name })),
+    })) }, null, 2);
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    const a   = document.createElement('a');
+    a.href = url;
+    a.download = `${project.name.replace(/[^\w\s.-]/g, '').replace(/\s+/g, '_').slice(0, 80) || 'project'}.morphit.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // ── Export ──────────────────────────────────────────────────────────────────
 
   function showExportProgress(show: boolean): void {
     exportProgress.classList.toggle('hidden', !show);
-    exportBtn.disabled  =  show;
-    playBtn.disabled    =  show;
-    pauseBtn.disabled   =  show;
-    openBtn.disabled    =  show;
+    exporting = show;
+    bar.setState('paused', show);
+    updateButtons();
   }
 
   function updateExportProgress(p: number): void {
-    const pct = Math.round(p * 100);
-    exportBar.style.width  = pct + '%';
-    exportPct.textContent  = pct + '%';
+    const pct = Math.round(p * 100) + '%';
+    el('editor-export-bar').style.width = pct;
+    el('editor-export-pct').textContent = pct;
   }
 
+  let exportOpen = false;
   async function runExport(): Promise<void> {
-    if (!project || !engine) return;
-    if (project.duration <= 0) {
-      alert('Nothing to export — add some video clips first.');
-      return;
-    }
-    if (exporting) return;
-    exporting = true;
+    if (exportOpen) return;
+    if (project.duration <= 0) { showToast('Nothing to export yet. Add some clips first.'); return; }
+    exportOpen = true;
     engine.pause();
     try {
       let error: string | undefined;
       do {
-        const settings = await openExportDialog(exportProgress.parentElement!, project, error);
+        const settings = await openExportDialog(page, project, error);
         if (!settings) return;
         error = await exportWith(settings);
       } while (error);
     } finally {
-      exporting = false;
+      exportOpen = false;
     }
   }
 
   /** Returns a message if the export failed. */
   async function exportWith(settings: ExportSettings): Promise<string | undefined> {
-    if (!project) return;
     exportAbort = new AbortController();
     showExportProgress(true);
     updateExportProgress(0);
+    strips.paused = true;
     try {
       const { Exporter } = await import('./editor/Exporter.ts');
       const result = await Exporter.export(project, {
@@ -778,6 +574,7 @@ export function initEditorPage(): void {
       const a   = document.createElement('a');
       a.href = url; a.download = result.filename; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 60_000); // Large downloads may start late
+      showToast(`Exported ${result.filename}.`);
     } catch (err: unknown) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
         console.error('[editor] export failed:', err);
@@ -785,405 +582,135 @@ export function initEditorPage(): void {
       }
     } finally {
       exportAbort = null;
+      strips.paused = false;
       showExportProgress(false);
-      syncPlayPauseButtons('paused');
     }
   }
 
-  // ── Save project manifest ─────────────────────────────────────────────────
+  // ── Menu, dialogs, leaving ──────────────────────────────────────────────────
 
-  function saveProject(): void {
-    if (!project) return;
-    const json = JSON.stringify({ ...project, tracks: project.tracks.map((t: Track) => ({
-      ...t, clips: t.clips.map((c: Clip) => ({ ...c, sourceFile: c.sourceFile.name })),
-    })) }, null, 2);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    a.href = url;
-    a.download = `${project.name.replace(/[^\w\s.-]/g, '').replace(/\s+/g, '_').slice(0, 80) || 'project'}.morphit.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+  // Hidden buttons keep their old ids, the menu presses them
+  const menuActions: [string, string, () => void, string?][] = [
+    ['editor-new-btn', 'New project', newProject],
+    ['editor-open-btn', 'Open files', () => fileInput.click()],
+    ['editor-save-btn', 'Save project', saveProject],
+    ['editor-keybinds-btn', 'Keyboard shortcuts', () => showKeybinds(true), '?'],
+    ['editor-app-fs-btn', 'Full screen', () => {
+      if (document.fullscreenElement) void document.exitFullscreen(); else void page.requestFullscreen();
+    }],
+  ];
+  const menuButton = el('ve-menu-btn');
+  menuButton.addEventListener('click', () => openMenu(menuButton, menuActions
+    .filter(([id]) => id !== 'editor-app-fs-btn' || document.fullscreenEnabled)
+    .map(([id, label, run, key]) => ({
+      id, key, run, label: id === 'editor-app-fs-btn' && document.fullscreenElement ? 'Leave full screen' : label,
+    }))));
+
+  let focusBefore: HTMLElement | null = null;
+  function showKeybinds(show: boolean): void {
+    if (show) focusBefore = document.activeElement as HTMLElement | null;
+    keybindsModal.classList.toggle('hidden', !show);
+    if (show) el('editor-keybinds-close').focus(); else focusBefore?.focus({ preventScroll: true });
+  }
+  el('editor-keybinds-close').addEventListener('click', () => showKeybinds(false));
+  keybindsModal.addEventListener('click', e => { if (e.target === keybindsModal) showKeybinds(false); });
+
+  el('ve-back-btn').addEventListener('click', () => el('back-to-home').click());
+  const hidden = () => page.classList.contains('hidden');
+  new MutationObserver(() => {
+    if (!hidden()) { timeline.update(); return; }
+    engine.pause();
+    closeMenu();
+    bar.closePopOut();
+    if (document.fullscreenElement) void document.exitFullscreen();
+  }).observe(page, { attributes: true, attributeFilter: ['class'] });
+
+  exportBtn.addEventListener('click', () => { void runExport(); });
+  el('editor-export-cancel-btn').addEventListener('click', () => exportAbort?.abort());
+  el('editor-drop-hint-open').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => { void openFiles(fileInput.files); fileInput.value = ''; });
+
+  const addTrackButton = el('ve-add-track-btn');
+  addTrackButton.addEventListener('click', () => openMenu(addTrackButton, trackItems()));
+
+  page.addEventListener('dragover', e => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    page.classList.add('ve-dropping');
+  });
+  page.addEventListener('dragleave', e => { if (!page.contains(e.relatedTarget as Node | null)) page.classList.remove('ve-dropping'); });
+  page.addEventListener('drop', e => {
+    page.classList.remove('ve-dropping');
+    if (!e.dataTransfer?.files.length) return;
+    e.preventDefault();
+    e.stopPropagation(); // The converter takes files too
+    void openFiles(e.dataTransfer.files);
+  });
+
+  // ── Keyboard ────────────────────────────────────────────────────────────────
+
+  /** Whether the key belongs to the control that has the focus. */
+  function usedByControl(e: KeyboardEvent): boolean {
+    const target = document.activeElement as HTMLElement | null;
+    if (!target || target === document.body) return false;
+    if (target instanceof HTMLInputElement && target.type === 'range') return /^(Arrow|Home|End|Page)/.test(e.key);
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable) return true;
+    return target instanceof HTMLButtonElement && (e.key === ' ' || e.key === 'Enter') && target.matches(':focus-visible');
   }
 
-  // ── Keyboard shortcuts ────────────────────────────────────────────────────
-
   document.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (hidden()) return;
+    if (e.key === 'Escape') e.stopPropagation(); // On other pages it leads back to the start page
+    if (e.defaultPrevented) return;
+    if (!keybindsModal.classList.contains('hidden')) {
+      if (e.key === 'Escape' || e.key === '?') { e.preventDefault(); showKeybinds(false); }
+      return;
+    }
+    if (exporting) return;
     const mod = e.ctrlKey || e.metaKey;
-
-    // Undo / redo (always active)
-    if (mod && !e.shiftKey && e.key === 'z') { e.preventDefault(); undo(); return; }
-    if (mod && (e.key === 'y' || (e.shiftKey && e.key === 'z'))) { e.preventDefault(); redo(); return; }
-
-    // Remaining shortcuts are suppressed when a text input has focus
-    if (isInputFocused()) return;
-
-    // Space = play / pause toggle
-    if (e.key === ' ') {
+    const key = e.key.toLowerCase();
+    if (mod && (key === 'z' || key === 'y')) {
       e.preventDefault();
-      if (engine?.playing) engine.pause(); else void engine?.play();
+      if (key === 'y' || e.shiftKey) redo(); else undo();
       return;
     }
+    if (usedByControl(e) || textOverlay.isEditing || e.altKey) return;
+    if (mod && key !== 'd') return;
 
-    // ? = show keybindings
-    if (e.key === '?') {
-      e.preventDefault();
-      keybindsModal.classList.toggle('hidden');
-      return;
-    }
-
-    // Escape = close modal
-    if (e.key === 'Escape') {
-      if (!keybindsModal.classList.contains('hidden')) {
-        keybindsModal.classList.add('hidden');
-        return;
-      }
-    }
-
-    // S = split selected clip(s) at playhead
-    if (e.key === 's' || e.key === 'S') {
-      e.preventDefault();
-      splitClipAtPlayhead();
-      return;
-    }
-
-    // Delete / Backspace = remove selected clips
-    if (e.key === 'Delete' || e.key === 'Backspace') {
-      e.preventDefault();
-      deleteSelectedClips();
-      return;
-    }
-
-    // Arrow keys = frame step (Shift = 10 frames)
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      if (!engine || !project) return;
-      const frameRate  = project.frameRate;
-      const frameStep  = (e.shiftKey ? 10 : 1) / frameRate;
-      const direction  = e.key === 'ArrowLeft' ? -1 : 1;
-      void engine.seekTo(Math.max(0, Math.min(project.duration, engine.time + direction * frameStep)));
-      return;
-    }
-  });
-
-  // ── Events ────────────────────────────────────────────────────────────────
-
-  newBtn.addEventListener('click', () => {
-    if (engine) { engine.pause(); engine.dispose(); }
-    waveformCache?.clear();
-    thumbnailCache?.clear();
-    project        = createProject('Untitled Project');
-    selectedClipId = null;
-    history?.reset(project);
-    engine = new PlaybackEngine(project, previewCanvas, {
-      onTimeUpdate(time: number) {
-        currentTimeEl.textContent = formatTime(time);
-        tlRenderer?.render(time);
-      },
-      onEnded()                          { syncPlayPauseButtons('paused'); },
-      onStateChange(s: EngineState)      { syncPlayPauseButtons(s); },
-    });
-    if (audioPanel) {
-      audioPanel = new AudioTrackPanel(audioContainer, engine.audioMixer, (tid: string) => {
-        if (!project || !engine) return;
-        project.modifiedAt = Date.now();
-        engine.updateProject(project);
-        void tid;
-      });
-    }
-    currentTimeEl.textContent = formatTime(0);
-    gradingPanel?.render(null);
-    tlController?.setProject(project);
-    tlRenderer?.setProject(project);
-    tlRenderer?.render(0);
-    engine.refresh();
-    refreshDuration();
-    refreshTrackLabels();
-    checkEmptyState();
-  });
-
-  openBtn.addEventListener('click',      () => fileInput.click());
-  dropHintOpen.addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change',   () => { void openFiles(fileInput.files); fileInput.value = ''; });
-
-  saveBtn.addEventListener('click',      saveProject);
-  exportBtn.addEventListener('click',    () => { void runExport(); });
-  exportCancelBtn.addEventListener('click', () => { exportAbort?.abort(); });
-
-  keybindsBtn.addEventListener('click',   () => keybindsModal.classList.remove('hidden'));
-  keybindsClose.addEventListener('click', () => keybindsModal.classList.add('hidden'));
-  keybindsModal.addEventListener('click', (e) => { if (e.target === keybindsModal) keybindsModal.classList.add('hidden'); });
-
-  const appFsSvgExpand  = '<polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line>';
-  const appFsSvgCompress = '<polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="10" y1="14" x2="3" y2="21"></line><line x1="21" y1="3" x2="14" y2="10"></line>';
-
-  document.addEventListener('fullscreenchange', () => {
-    const inner = appFsBtn.querySelector('svg');
-    if (inner) inner.innerHTML = document.fullscreenElement ? appFsSvgCompress : appFsSvgExpand;
-  });
-
-  appFsBtn.addEventListener('click', () => {
-    const editorPage = el<HTMLElement>('editor-page');
-    if (!document.fullscreenElement) {
-      void editorPage.requestFullscreen();
-    } else {
-      void document.exitFullscreen();
-    }
-  });
-
-  videoFsBtn.addEventListener('click', () => {
-    if (!document.fullscreenElement) {
-      void previewCanvasArea.requestFullscreen();
-    } else {
-      void document.exitFullscreen();
-    }
-  });
-
-  playBtn.addEventListener('click',  () => { void engine?.play(); });
-  pauseBtn.addEventListener('click', () => { engine?.pause(); });
-
-  zoomInBtn.addEventListener('click', () => {
-    timelineZoom = Math.min(timelineZoom * 1.5, 1000);
-    tlController?.setZoom(timelineZoom);
-    if (tlRenderer && tlController) {
-      tlRenderer.syncState(tlController.state);
-      tlRenderer.render(engine?.time ?? 0);
-    }
-  });
-
-  zoomOutBtn.addEventListener('click', () => {
-    timelineZoom = Math.max(timelineZoom / 1.5, 10);
-    tlController?.setZoom(timelineZoom);
-    if (tlRenderer && tlController) {
-      tlRenderer.syncState(tlController.state);
-      tlRenderer.render(engine?.time ?? 0);
-    }
-  });
-
-  // ── Add Text button ───────────────────────────────────────────────────────
-
-  const addTextBtn = document.getElementById('editor-add-text-btn') as HTMLButtonElement | null;
-  addTextBtn?.addEventListener('click', () => {
-    if (!project || !engine) return;
-    snapshot();
-
-    // Find or create a text track
-    let textTrack = project.tracks.find(t => t.kind === 'text' && !t.locked);
-    if (!textTrack) {
-      textTrack = createTextTrack('Text Track');
-      project.tracks.push(textTrack);
-    }
-
-    // Create a 3-second text clip at playhead position
-    const clipStart = engine.time;
-    const newClip   = createTextClip(textTrack.id, clipStart, 3, 'Text');
-    if (!textTrack.textClips) textTrack.textClips = [];
-    textTrack.textClips.push(newClip);
-
-    project.duration   = recomputeDuration(project);
-    project.modifiedAt = Date.now();
-
-    engine.updateProject(project);
-    engine.refresh();
-    if (tlController) tlController.setProject(project);
-    if (tlRenderer) {
-      tlRenderer.setProject(project);
-      tlRenderer.render(engine.time);
-    }
-    refreshDuration();
-    refreshTrackLabels();
-    checkEmptyState();
-
-    // Select the new text clip
-    selectedTextClipId = newClip.id;
-    showTextInspector(newClip);
-
-    showToast('Text clip added. Double-click the preview to edit text content.');
-  });
-
-  // ── Preview canvas: text clip drag-to-position and double-click to edit ───
-
-  let textDragActive   = false;
-  let textDragLastX    = 0;
-  let textDragLastY    = 0;
-  let textDragHadMove  = false;
-
-  // Convert a pointer event on the preview canvas to canvas-space coordinates.
-  function canvasPoint(e: PointerEvent): { cx: number; cy: number } {
-    const rect   = previewCanvas.getBoundingClientRect();
-    const scaleX = previewCanvas.width  / rect.width;
-    const scaleY = previewCanvas.height / rect.height;
-    return {
-      cx: (e.clientX - rect.left) * scaleX,
-      cy: (e.clientY - rect.top)  * scaleY,
+    const jump = (frames: number) => bar.step(frames * (e.shiftKey ? 10 : 1));
+    const actions: Record<string, () => void> = {
+      ' ': () => { if (engine.playing) engine.pause(); else void engine.play(); },
+      '?': () => showKeybinds(true),
+      s: split,
+      d: () => { if (mod) duplicate(); },
+      m: toggleMarkerHere,
+      delete: remove,
+      backspace: remove,
+      arrowleft: () => jump(-1),
+      arrowright: () => jump(1),
+      arrowup: () => { timeline.selectNext(-1); },
+      arrowdown: () => { timeline.selectNext(1); },
+      home: () => editor.seek(0),
+      end: () => editor.seek(project.duration),
+      escape: () => { if (!timeline.cancel() && !stage.picking) timeline.select([]); stage.cancelPicking(); },
     };
-  }
-
-  // Whether a canvas point is inside the text clip's rough bounding box.
-  function hitTestTextClip(clip: TextClip, cx: number, cy: number): boolean {
-    const halfW = Math.max(clip.style.fontSize * clip.content.length * 0.5, 60);
-    const halfH = clip.style.fontSize;
-    return (
-      cx >= clip.x - halfW && cx <= clip.x + halfW &&
-      cy >= clip.y - halfH && cy <= clip.y + halfH
-    );
-  }
-
-  previewCanvas.addEventListener('pointerdown', (e: PointerEvent) => {
-    if (textEditOverlay?.isEditing) return;
-
-    const textClip = getSelectedTextClip();
-    if (!textClip || !engine) return;
-    if (!textClipActiveAt(textClip, engine.time)) return;
-
-    const { cx, cy } = canvasPoint(e);
-    if (!hitTestTextClip(textClip, cx, cy)) return;
-
-    textDragActive  = true;
-    textDragLastX   = e.clientX;
-    textDragLastY   = e.clientY;
-    textDragHadMove = false;
-    previewCanvas.setPointerCapture(e.pointerId);
+    const action = actions[key];
+    if (!action || (key === 'd' && !mod)) return;
     e.preventDefault();
+    action();
   });
 
-  previewCanvas.addEventListener('pointermove', (e: PointerEvent) => {
-    if (!textDragActive) return;
-    const textClip = getSelectedTextClip();
-    if (!textClip || !engine) return;
-
-    const rect   = previewCanvas.getBoundingClientRect();
-    const scaleX = previewCanvas.width  / rect.width;
-    const scaleY = previewCanvas.height / rect.height;
-    const dx = (e.clientX - textDragLastX) * scaleX;
-    const dy = (e.clientY - textDragLastY) * scaleY;
-
-    textDragLastX = e.clientX;
-    textDragLastY = e.clientY;
-    textDragHadMove = true;
-
-    textClip.x += dx;
-    textClip.y += dy;
-
-    // Throttle re-render to rAF
-    requestAnimationFrame(() => {
-      if (!engine) return;
-      engine.updateProject(project!);
-      engine.refresh();
-      tlRenderer?.render(engine.time);
-      textInspectorPanel?.update(textClip);
-    });
-
-    e.preventDefault();
-  });
-
-  previewCanvas.addEventListener('pointerup', (e: PointerEvent) => {
-    if (!textDragActive) return;
-    textDragActive = false;
-    if (textDragHadMove) {
-      // Commit drag to undo history
-      snapshot();
-      if (project) project.modifiedAt = Date.now();
-    }
-    e.preventDefault();
-  });
-
-  // Double-click on preview canvas: enter in-place text edit mode
-  previewCanvas.addEventListener('dblclick', (e: MouseEvent) => {
-    if (!engine) return;
-    const textClip = getSelectedTextClip();
-    if (!textClip) return;
-    if (!textClipActiveAt(textClip, engine.time)) return;
-
-    const rect = previewCanvas.getBoundingClientRect();
-    const scaleX = previewCanvas.width  / rect.width;
-    const scaleY = previewCanvas.height / rect.height;
-    const cx = (e.clientX - rect.left) * scaleX;
-    const cy = (e.clientY - rect.top)  * scaleY;
-
-    if (!hitTestTextClip(textClip, cx, cy)) return;
-
-    if (!textEditOverlay) return;
-    void textEditOverlay.startEdit(textClip, (newContent: string) => {
-      if (!project || !engine) return;
-      snapshot();
-      textClip.content = newContent;
-      project.modifiedAt = Date.now();
-      engine.updateProject(project);
-      engine.refresh();
-      tlRenderer?.render(engine.time);
-      textInspectorPanel?.show(textClip);
-    });
-  });
-
-  // ── Delete text clips via keyboard ────────────────────────────────────────
-  // (Augment existing Delete/Backspace handler above with text clip support)
-  // Text clip deletion is handled in the keydown listener as part of a
-  // dedicated check that fires before deleteSelectedClips():
-  // We patch the keydown handler below by listening on a separate handler.
-  document.addEventListener('keydown', (e: KeyboardEvent) => {
-    if ((e.key === 'Delete' || e.key === 'Backspace') && !isInputFocused()) {
-      if (textEditOverlay?.isEditing) return;
-      const textClip = getSelectedTextClip();
-      if (!textClip || !project || !engine) return;
-
-      e.stopImmediatePropagation(); // prevent deleteSelectedClips from also firing
-      snapshot();
-
-      for (const track of project.tracks) {
-        if (track.kind === 'text' && track.textClips) {
-          track.textClips = track.textClips.filter(c => c.id !== textClip.id);
-        }
-      }
-
-      selectedTextClipId = null;
-      hideTextInspector();
-
-      project.duration   = recomputeDuration(project);
-      project.modifiedAt = Date.now();
-
-      engine.updateProject(project);
-      engine.refresh();
-      if (tlController) tlController.setProject(project);
-      if (tlRenderer) {
-        tlRenderer.setProject(project);
-        tlRenderer.render(engine.time);
-      }
-      refreshDuration();
-    }
-  }, true); // capture phase so we can stopImmediatePropagation
-
-  // ── Text clip timeline click selection ────────────────────────────────────
-  // TimelineController emits hits via onSelectionChanged(ids). Text clips
-  // have their own id namespace. We listen on a custom event the timeline
-  // controller dispatches: 'editor:textclipselect' with { textClipId }.
-  // If the TimelineController does not yet support text clip hit-testing,
-  // we also handle clicks on the timeline canvas directly here via a fallback.
-  timelineCanvas.addEventListener('editor:textclipselect' as 'click', (e: Event) => {
-    const detail = (e as CustomEvent).detail as { textClipId: string } | undefined;
-    if (!detail?.textClipId || !project) return;
-
-    for (const track of project.tracks) {
-      if (track.kind === 'text' && track.textClips) {
-        const clip = track.textClips.find(c => c.id === detail.textClipId);
-        if (clip) {
-          selectedTextClipId = clip.id;
-          selectedClipId = null; // deselect video/audio clips
-          showTextInspector(clip);
-          return;
-        }
-      }
-    }
-  });
-
-  const workspace = previewCanvas.closest('.editor-workspace') as HTMLElement | null;
-  if (workspace) {
-    workspace.addEventListener('dragover',  (e) => { e.preventDefault(); e.dataTransfer!.dropEffect = 'copy'; });
-    workspace.addEventListener('drop',      (e) => { e.preventDefault(); void openFiles(e.dataTransfer?.files ?? null); });
-  }
-
-  // ── Initial state ─────────────────────────────────────────────────────────
-  syncPlayPauseButtons('idle');
-  refreshDuration();
-  checkEmptyState();
+  // ── Start ───────────────────────────────────────────────────────────────────
+  createEngine();
+  showInspected();
+  panel.open('import');
+  page.classList.remove('ve-sheet');
+  bar.setState('idle');
+  bar.setTime(0);
+  refreshProject();
+  showScale();
+  updateButtons();
+  timeline.draw();
+  page.style.visibility = '';
 }

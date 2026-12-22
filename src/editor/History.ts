@@ -31,6 +31,14 @@ export class History {
     this.index = this.states.length - 1;
   }
 
+  canUndo(project: Project): boolean {
+    return this.index > 0 || !sameProject(project, this.states[this.index]);
+  }
+
+  canRedo(project: Project): boolean {
+    return this.index < this.states.length - 1 && sameProject(project, this.states[this.index]);
+  }
+
   /** The project before the latest edit, or null if there is none. */
   undo(project: Project): Project | null {
     this.commit(project);
@@ -45,7 +53,8 @@ export class History {
 }
 
 function sameProject(a: Project, b: Project): boolean {
-  return same({ ...a, modifiedAt: 0 }, { ...b, modifiedAt: 0 });
+  // The length follows from the clips and may not be up to date yet
+  return same({ ...a, modifiedAt: 0, duration: 0 }, { ...b, modifiedAt: 0, duration: 0 });
 }
 
 /** Deep equality of project data. Files are shared between copies, so they are compared by identity. */

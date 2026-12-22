@@ -4,6 +4,7 @@
 
 import type { TextClip } from './TextClip.ts';
 import { evaluateTextProp } from './TextClip.ts';
+import { drawSticker } from './Stickers.ts';
 
 export class TextRenderer {
   private offscreen: OffscreenCanvas;
@@ -57,6 +58,12 @@ export class TextRenderer {
     ctx.translate(x, y);
     ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(scaleX, scaleY);
+
+    if (clip.shape) {
+      drawSticker(ctx, clip.shape, style.fontSize, style.color);
+      ctx.restore();
+      return this.offscreen.transferToImageBitmap();
+    }
 
     // Apply text style
     ctx.font = fontString;

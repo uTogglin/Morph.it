@@ -5,15 +5,19 @@
 //
 // Usage:
 //   const chain = new EffectChain(1920, 1080);
-//   const bitmap = await chain.process(videoFrame, clip.effects);
+//   const bitmap = await chain.process(videoFrame, clip.effects, { width: 1920, height: 1080 });
 //   ctx2d.drawImage(bitmap, 0, 0);
 //   bitmap.close();
 //   chain.dispose();
 
 import type {
   Effect, ColorCorrectParams, BlurParams, SharpenParams, VignetteParams, CropParams,
-  TransformParams, LutParams,
+  TransformParams, LutParams, ChromaKeyParams, ConcealParams, LookParams, ClipFraming,
 } from './types.ts';
+import { DEFAULT_FRAMING } from './types.ts';
+import {
+  FRAG_PRESENT, FRAG_FRAME, FRAG_TRANSFORM, FRAG_CHROMA_KEY, FRAG_CONCEAL, FRAG_LOOK,
+} from './EffectShaders.ts';
 
 // ── Pure-logic helpers (exported for unit testing) ────────────────────────────
 
@@ -178,10 +182,11 @@ void main() {
   float sigma2 = max(u_radius * u_radius / 9.0, 1.0);
   for (int i = -r; i <= r; i++) {
     float w = exp(-float(i * i) / (2.0 * sigma2));
-    sum  += texture(u_tex, v_uv + vec2(float(i) * u_texel.x, 0.0)) * w;
+    vec4 c = texture(u_tex, v_uv + vec2(float(i) * u_texel.x, 0.0));
+    sum  += vec4(c.rgb * c.a, c.a) * w;  // Transparent pixels have no color
     wsum += w;
   }
-  o_color = sum / wsum;
+  o_color = vec4(sum.rgb / max(sum.a, 0.0001), sum.a / wsum);
 }`;
 
 // Separable Gaussian blur — vertical pass
@@ -199,10 +204,11 @@ void main() {
   float sigma2 = max(u_radius * u_radius / 9.0, 1.0);
   for (int i = -r; i <= r; i++) {
     float w = exp(-float(i * i) / (2.0 * sigma2));
-    sum  += texture(u_tex, v_uv + vec2(0.0, float(i) * u_texel.y)) * w;
+    vec4 c = texture(u_tex, v_uv + vec2(0.0, float(i) * u_texel.y));
+    sum  += vec4(c.rgb * c.a, c.a) * w;
     wsum += w;
   }
-  o_color = sum / wsum;
+  o_color = vec4(sum.rgb / max(sum.a, 0.0001), sum.a / wsum);
 }`;
 
 // Laplacian sharpening
@@ -248,7 +254,7 @@ void main() {
   o_color = vec4(col.rgb * vig, col.a);
 }`;
 
-// Crop — masks edges to black using normalized 0-1 fractions per side
+// Crop — makes edges transparent using normalized 0-1 fractions per side
 const FRAG_CROP = /* glsl */ `#version 300 es
 precision mediump float;
 uniform sampler2D u_tex;
@@ -260,45 +266,11 @@ in vec2 v_uv;
 out vec4 o_color;
 void main() {
   if (v_uv.x < u_left || v_uv.x > 1.0 - u_right ||
-      v_uv.y < u_top  || v_uv.y > 1.0 - u_bottom) {
-    o_color = vec4(0.0, 0.0, 0.0, 1.0);
+      v_uv.y > 1.0 - u_top  || v_uv.y < u_bottom) {
+    o_color = vec4(0.0);
   } else {
     o_color = texture(u_tex, v_uv);
   }
-}`;
-
-// 2D Transform — inverse-affine UV remapping in the fragment shader.
-// Uniforms are in normalized UV space (0..1); use normalizeTransformUniforms()
-// before calling runPass to convert from TransformParams pixel/degree values.
-const FRAG_TRANSFORM = /* glsl */ `#version 300 es
-precision mediump float;
-uniform sampler2D u_tex;
-uniform float u_tx;        // translation X in normalized coords
-uniform float u_ty;        // translation Y in normalized coords
-uniform float u_sx;        // scale X
-uniform float u_sy;        // scale Y
-uniform float u_rot;       // rotation in radians
-uniform float u_ax;        // anchor X (normalized, 0..1)
-uniform float u_ay;        // anchor Y (normalized, 0..1)
-in vec2 v_uv;
-out vec4 o_color;
-void main() {
-  // Move origin to anchor point
-  vec2 uv = v_uv - vec2(u_ax, u_ay);
-  // Inverse rotation
-  float c = cos(-u_rot);
-  float s = sin(-u_rot);
-  uv = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
-  // Inverse scale
-  uv = uv / vec2(u_sx, u_sy);
-  // Inverse translation (translate is applied in screen space, not texture space)
-  uv = uv + vec2(u_ax, u_ay) - vec2(u_tx, u_ty);
-  // Out-of-bounds → transparent black
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    o_color = vec4(0.0);
-    return;
-  }
-  o_color = texture(u_tex, uv);
 }`;
 
 // 3D LUT — samples a TEXTURE_3D with GPU trilinear interpolation.
@@ -372,8 +344,8 @@ export class EffectChain {
     this.onWarning = onWarning;
     this.canvas = new OffscreenCanvas(width, height);
     const gl = this.canvas.getContext('webgl2', {
-      alpha: false,
-      premultipliedAlpha: false,
+      alpha: true,
+      premultipliedAlpha: true,
       preserveDrawingBuffer: false,
     });
     if (!gl) throw new Error('WebGL2 is not available in this browser.');
@@ -392,6 +364,9 @@ export class EffectChain {
     this.scratch   = this.mkFBOEntry();
 
     this.buildProgram('identity',     VERT, FRAG_IDENTITY,      []);
+    this.buildProgram('present',      VERT, FRAG_PRESENT,       []);
+    this.buildProgram('frame',        VERT, FRAG_FRAME,
+      ['u_out','u_src','u_quarter','u_flip','u_angle','u_cut','u_fill','u_premultiply']);
     this.buildProgram('colorCorrect', VERT, FRAG_COLOR_CORRECT,
       ['u_brightness','u_contrast','u_saturation','u_hue','u_temperature','u_tint',
        'u_lift','u_gamma','u_gain']);
@@ -404,7 +379,12 @@ export class EffectChain {
       ['u_left','u_right','u_top','u_bottom']);
     // Non-essential programs — degrade gracefully if GPU rejects them
     this.tryBuildProgram('transform', VERT, FRAG_TRANSFORM,
-      ['u_tx','u_ty','u_sx','u_sy','u_rot','u_ax','u_ay']);
+      ['u_tx','u_ty','u_sx','u_sy','u_rot','u_ax','u_ay','u_opacity','u_size']);
+    this.tryBuildProgram('chromaKey', VERT, FRAG_CHROMA_KEY,
+      ['u_key','u_similarity','u_smoothness','u_spill']);
+    this.tryBuildProgram('conceal',   VERT, FRAG_CONCEAL,
+      ['u_blurred','u_mode','u_round','u_amount','u_radius','u_region','u_size']);
+    this.tryBuildProgram('look',      VERT, FRAG_LOOK,          ['u_mode','u_amount','u_size']);
     this.tryBuildProgram('lut',       VERT, FRAG_LUT,
       ['u_lut','u_opacity','u_lut_size']);
   }
@@ -412,20 +392,23 @@ export class EffectChain {
   // ── Public API ───────────────────────────────────────────────────────────
 
   /**
-   * Process a VideoFrame or ImageBitmap through the effect stack.
-   * The frame/bitmap is NOT closed here — caller is responsible.
-   * Returns an ImageBitmap for drawing to the display canvas.
+   * Place a VideoFrame or ImageBitmap in a frame of the given size, and run it through
+   * the effect stack. The frame/bitmap is NOT closed here — caller is responsible.
+   * Returns an ImageBitmap for drawing to the display canvas, transparent where the
+   * picture doesn't reach. Without a size, the picture's own is used.
    */
-  async process(frame: VideoFrame | ImageBitmap, effects: Effect[]): Promise<ImageBitmap> {
+  async process(
+    frame: VideoFrame | ImageBitmap, effects: Effect[],
+    out?: { width: number; height: number; framing?: ClipFraming },
+  ): Promise<ImageBitmap> {
     const gl = this.gl;
 
     // Resize FBOs if the frame dimensions differ from our current size
     // ImageBitmap uses .width/.height; VideoFrame uses .displayWidth/.displayHeight
     const fw = 'displayWidth' in frame ? frame.displayWidth : frame.width;
     const fh = 'displayHeight' in frame ? frame.displayHeight : frame.height;
-    if (fw !== this.width || fh !== this.height) {
-      this.resize(fw, fh);
-    }
+    const width = out?.width ?? fw, height = out?.height ?? fh;
+    if (width !== this.width || height !== this.height) this.resize(width, height);
 
     gl.viewport(0, 0, this.width, this.height);
 
@@ -437,29 +420,30 @@ export class EffectChain {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
 
+    // Without this, large sources flicker when they are made much smaller
+    const small = Math.min(width / fw, height / fh) < 0.55;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, small ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    if (small) gl.generateMipmap(gl.TEXTURE_2D);
+
     const enabledEffects = filterEnabledEffects(effects);
+    const framing = out?.framing ?? DEFAULT_FRAMING;
+    const placement = {
+      u_out: [width, height], u_src: [fw, fh], u_quarter: framing.rotate / 90,
+      u_flip: [framing.flipX ? -1 : 1, framing.flipY ? -1 : 1], u_angle: framing.straighten * Math.PI / 180,
+      u_cut: [framing.left, framing.right, framing.top, framing.bottom], u_fill: framing.fill ? 1 : 0,
+    };
 
     if (enabledEffects.length === 0) {
-      // Fast path: blit source directly to canvas (null = default framebuffer)
-      this.runPass('identity', this.sourceTex, null, {});
+      // Fast path: draw directly to canvas (null = default framebuffer)
+      this.runPass('frame', this.sourceTex, null, { ...placement, u_premultiply: 1 });
     } else {
-      let readTex  = this.sourceTex;
-      let writeFBO = this.fbo.fbo[0];
-      let writeTex = this.fbo.tex[0];
-      let pingpong = 0;
-
+      this.runPass('frame', this.sourceTex, this.fbo.fbo[0], { ...placement, u_premultiply: 0 });
+      let current = 0;
       for (const effect of enabledEffects) {
-        this.runEffect(effect, readTex, writeFBO);
-
-        // Swap ping-pong: next read comes from what we just wrote
-        pingpong ^= 1;
-        readTex  = writeTex;
-        writeFBO = this.fbo.fbo[pingpong];
-        writeTex = this.fbo.tex[pingpong];
+        this.runEffect(effect, this.fbo.tex[current], this.fbo.fbo[current ^ 1]);
+        current ^= 1;
       }
-
-      // Blit the final result (readTex) to the canvas
-      this.runPass('identity', readTex, null, {});
+      this.runPass('present', this.fbo.tex[current], null, {});
     }
 
     // Transfer canvas pixels to an ImageBitmap and return it
@@ -571,8 +555,37 @@ export class EffectChain {
       }
       case 'transform': {
         const t = p as TransformParams;
-        const uniforms = normalizeTransformUniforms(t, this.width, this.height);
-        this.runPass('transform', readTex, writeFBO, uniforms);
+        this.runPass('transform', readTex, writeFBO, {
+          ...normalizeTransformUniforms(t, this.width, this.height),
+          u_opacity: t.opacity ?? 1,
+          u_size: [this.width, this.height],
+        });
+        break;
+      }
+      case 'chromaKey': {
+        const k = p as ChromaKeyParams;
+        this.runPass('chromaKey', readTex, writeFBO, {
+          u_key: [k.r, k.g, k.b], u_similarity: k.similarity, u_smoothness: k.smoothness, u_spill: k.spill,
+        });
+        break;
+      }
+      case 'conceal': {
+        const c = p as ConcealParams;
+        const radius = Math.round(c.amount * this.height * 0.05);
+        if (c.mode === 0) {
+          this.runPass('blurH', readTex, this.scratch.fbo, { u_radius: radius, u_texel: [1 / this.width, 1 / this.height] });
+        }
+        this.runPass('conceal', readTex, writeFBO, {
+          u_mode: c.mode, u_round: c.round, u_amount: c.amount, u_radius: radius,
+          u_region: [c.x, c.y, c.w, c.h], u_size: [this.width, this.height],
+        }, { name: 'u_blurred', tex: this.scratch.tex });
+        break;
+      }
+      case 'look': {
+        const l = p as LookParams;
+        this.runPass('look', readTex, writeFBO, {
+          u_mode: l.mode, u_amount: l.amount, u_size: [this.width, this.height],
+        });
         break;
       }
       case 'lut': {
@@ -653,9 +666,11 @@ export class EffectChain {
     srcTex: WebGLTexture,
     destFBO: WebGLFramebuffer | null,
     uniforms: Record<string, number | number[]>,
+    second?: { name: string; tex: WebGLTexture },
   ): void {
     const gl = this.gl;
-    const prog = this.programs.get(name);
+    // An effect that this GPU can't do leaves the picture as it is
+    const prog = this.programs.get(name) ?? this.programs.get('identity');
     if (!prog) return;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, destFBO);
@@ -669,6 +684,13 @@ export class EffectChain {
     // Use != null (not !== undefined) — getUniformLocation returns null for
     // inactive uniforms, and calling uniform1i(null, 0) is a GL error.
     if (uTex != null) gl.uniform1i(uTex, 0);
+
+    const secondLoc = second && prog.uniforms.get(second.name);
+    if (second && secondLoc != null) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, second.tex);
+      gl.uniform1i(secondLoc, 1);
+    }
 
     // Set remaining uniforms
     for (const [key, val] of Object.entries(uniforms)) {

@@ -1,6 +1,6 @@
 // ── GraphEditorPanel ───────────────────────────────────────────────────────────
-// SVG-based keyframe curve editor. Renders below the timeline as a bottom panel.
-// Syncs time axis with TimelineController.state (scrollX, zoom, playheadTime).
+// SVG-based keyframe curve editor. Its time axis counts like the keyframes, from the
+// start of the clip; the host gives the visible part (scrollX, zoom, playheadTime).
 // Supports:
 //   • Property selector list on the left
 //   • SVG curve rendering (cubic bezier between keyframes)
@@ -9,13 +9,18 @@
 //   • Resizable panel via top drag handle
 
 import type { Clip, Keyframe, KeyframeTrack } from './types.ts';
-import type { TimelineState } from './TimelineController.ts';
+
+export interface GraphView {
+  scrollX: number;       // seconds at the left edge
+  zoom: number;          // pixels per second
+  playheadTime: number;  // seconds
+}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const PANEL_BG          = '#1e1e1e';
 const GRID_COLOR        = 'rgba(255,255,255,0.1)';
-const CURVE_COLOR       = '#4fc3f7';
+const CURVE_COLOR       = '#b794f6';
 const DIAMOND_COLOR     = '#f5a623';
 const DIAMOND_SELECTED  = '#ffd54f';
 const HANDLE_COLOR      = '#ffffff';
@@ -51,7 +56,8 @@ export class GraphEditorPanel {
 
   private currentTrack: KeyframeTrack | null = null;
   private currentClip: Clip | null = null;
-  private timelineState: TimelineState;
+  private timelineState: GraphView;
+  private onSelect: () => void;
   private onChange: () => void;
 
   private _visible = false;
@@ -69,9 +75,11 @@ export class GraphEditorPanel {
 
   constructor(
     parentEl: HTMLElement,
-    timelineState: TimelineState,
+    timelineState: GraphView,
     onChange: () => void,
+    onSelect: () => void = () => {},
   ) {
+    this.onSelect = onSelect;
     this.timelineState = timelineState;
     this.onChange = onChange;
 
@@ -188,6 +196,21 @@ export class GraphEditorPanel {
   hide(): void {
     this._visible = false;
     this.container.style.display = 'none';
+  }
+
+  /** The property that is shown. */
+  get property(): string | null {
+    return this.currentTrack?.property ?? null;
+  }
+
+  /** The keyframe that was clicked last. */
+  get selected(): Keyframe | null {
+    return this.currentTrack?.keyframes[this.selectedKfIndex] ?? null;
+  }
+
+  select(keyframe: Keyframe | null): void {
+    this.selectedKfIndex = keyframe && this.currentTrack ? this.currentTrack.keyframes.indexOf(keyframe) : -1;
+    this.refresh();
   }
 
   refresh(): void {
@@ -309,27 +332,22 @@ export class GraphEditorPanel {
 
   // ── Coordinate helpers ────────────────────────────────────────────────────
 
-  /** Timeline time → SVG X pixel, accounting for clip start, scroll, zoom. */
+  /** Time → SVG X pixel, accounting for scroll and zoom. */
   private timeToSvgX(time: number, _w: number): number {
     const { scrollX, zoom } = this.timelineState;
-    const absTime = this.currentClip
-      ? this.currentClip.timelineStart + time
-      : time;
-    return (absTime - scrollX) * zoom;
+    return (time - scrollX) * zoom;
   }
 
   /** Keyframe t (clip-relative) → SVG X pixel. */
   private kfTimeToSvgX(kfT: number, _w: number): number {
     const { scrollX, zoom } = this.timelineState;
-    const absTime = (this.currentClip?.timelineStart ?? 0) + kfT;
-    return (absTime - scrollX) * zoom;
+    return (kfT - scrollX) * zoom;
   }
 
   /** SVG X pixel → keyframe t (clip-relative). */
   private svgXToKfTime(x: number): number {
     const { scrollX, zoom } = this.timelineState;
-    const absTime = x / zoom + scrollX;
-    return absTime - (this.currentClip?.timelineStart ?? 0);
+    return x / zoom + scrollX;
   }
 
   /** Value → SVG Y pixel (inverted: higher value = smaller Y). */
@@ -441,18 +459,16 @@ export class GraphEditorPanel {
       d = `M ${x0} ${y0} L ${x1} ${y1}`;
     } else {
       // Bezier: compute control points from handleOut / handleIn offsets
-      // handleOut of kf0 is [dt, dv] offset → absolute position in time/value space
-      const dt = kf1.t - kf0.t; // time span for this segment
+      // Both are offsets in seconds and in the property's unit, like in KeyframeEngine
 
       // Control point 1: kf0 position + handleOut offset
-      // handleOut[0] is time offset (clamped to [0,1] range → in seconds)
-      const cp1t = kf0.t + kf0.handleOut[0] * dt;
+      const cp1t = kf0.t + kf0.handleOut[0];
       const cp1v = kf0.value + kf0.handleOut[1];
       const cp1x = this.kfTimeToSvgX(cp1t, w);
       const cp1y = this.valueToSvgY(cp1v, h, minV, maxV);
 
       // Control point 2: kf1 position + handleIn offset (handleIn is offset from kf1)
-      const cp2t = kf1.t + kf1.handleIn[0] * dt;
+      const cp2t = kf1.t + kf1.handleIn[0];
       const cp2v = kf1.value + kf1.handleIn[1];
       const cp2x = this.kfTimeToSvgX(cp2t, w);
       const cp2y = this.valueToSvgY(cp2v, h, minV, maxV);
@@ -488,14 +504,12 @@ export class GraphEditorPanel {
 
     // Bezier handles (only for bezier interpolation)
     if (kf.interpolation === 'bezier') {
-      // Determine segment durations for scaling handle offsets
       const prevKf = index > 0 ? kfs[index - 1] : null;
       const nextKf = index < kfs.length - 1 ? kfs[index + 1] : null;
 
       // handleOut (right handle)
       if (nextKf !== null) {
-        const dt = nextKf.t - kf.t;
-        const hOutT = kf.t + kf.handleOut[0] * dt;
+        const hOutT = kf.t + kf.handleOut[0];
         const hOutV = kf.value + kf.handleOut[1];
         const hx = this.kfTimeToSvgX(hOutT, w);
         const hy = this.valueToSvgY(hOutV, h, minV, maxV);
@@ -523,8 +537,7 @@ export class GraphEditorPanel {
 
       // handleIn (left handle)
       if (prevKf !== null) {
-        const dt = kf.t - prevKf.t;
-        const hInT = kf.t + kf.handleIn[0] * dt;
+        const hInT = kf.t + kf.handleIn[0];
         const hInV = kf.value + kf.handleIn[1];
         const hx = this.kfTimeToSvgX(hInT, w);
         const hy = this.valueToSvgY(hInV, h, minV, maxV);
@@ -581,7 +594,7 @@ export class GraphEditorPanel {
   ): void {
     circle.addEventListener('pointerdown', (e: PointerEvent) => {
       e.stopPropagation();
-      circle.setPointerCapture(e.pointerId);
+      this.svgEl.setPointerCapture(e.pointerId); // The circle is replaced while drawing
 
       const kf = kfs[kfIndex];
       const prevKf = handle === 'in'  && kfIndex > 0 ? kfs[kfIndex - 1] : null;
@@ -599,30 +612,28 @@ export class GraphEditorPanel {
           // dt of this segment
           const segDt = refKf.t - kf.t;
           const rawDt = newT - kf.t;
-          // Normalize and clamp time component to [0, 1] (Pitfall 6 from research)
-          const normDt = segDt !== 0 ? rawDt / segDt : 0;
-          kf.handleOut = [Math.max(0, Math.min(1, normDt)), newV - kf.value];
+          // Within the segment, so that time never runs backwards
+          kf.handleOut = [Math.max(0, Math.min(segDt, rawDt)), newV - kf.value];
         } else if (handle === 'in' && refKf) {
           const segDt = kf.t - refKf.t;
           const rawDt = newT - kf.t;
-          const normDt = segDt !== 0 ? rawDt / segDt : 0;
-          // handleIn offset is typically negative dt (pointing left)
-          kf.handleIn = [Math.max(-1, Math.min(0, normDt)), newV - kf.value];
+          // Points left, so its time is negative
+          kf.handleIn = [Math.max(-segDt, Math.min(0, rawDt)), newV - kf.value];
         }
 
         this.renderSvg();
       };
 
       const onUp = () => {
-        circle.removeEventListener('pointermove', onMove);
-        circle.removeEventListener('pointerup', onUp);
-        circle.removeEventListener('pointercancel', onUp);
+        this.svgEl.removeEventListener('pointermove', onMove);
+        this.svgEl.removeEventListener('pointerup', onUp);
+        this.svgEl.removeEventListener('pointercancel', onUp);
         this.onChange();
       };
 
-      circle.addEventListener('pointermove', onMove);
-      circle.addEventListener('pointerup',   onUp);
-      circle.addEventListener('pointercancel', onUp);
+      this.svgEl.addEventListener('pointermove', onMove);
+      this.svgEl.addEventListener('pointerup',   onUp);
+      this.svgEl.addEventListener('pointercancel', onUp);
     });
   }
 
@@ -639,10 +650,12 @@ export class GraphEditorPanel {
   ): void {
     diamond.addEventListener('pointerdown', (e: PointerEvent) => {
       e.stopPropagation();
-      diamond.setPointerCapture(e.pointerId);
 
       this.selectedKfIndex = kfIndex;
       this.renderSvg();
+      this.onSelect();
+      // Drawing again replaced the diamond, so the rest of the drag is followed on the drawing
+      this.svgEl.setPointerCapture(e.pointerId);
 
       const onMove = (ev: PointerEvent) => {
         const svgPoint = this.clientToSvg(ev.clientX, ev.clientY);
@@ -652,7 +665,7 @@ export class GraphEditorPanel {
         const newV = this.svgYToValue(svgPoint.y, h, minV, maxV);
 
         // Clamp time so keyframe cannot pass its neighbors
-        const prevT = kfIndex > 0 ? kfs[kfIndex - 1].t : -Infinity;
+        const prevT = kfIndex > 0 ? kfs[kfIndex - 1].t : -0.001;
         const nextT = kfIndex < kfs.length - 1 ? kfs[kfIndex + 1].t : Infinity;
         const clampedT = Math.max(prevT + 0.001, Math.min(nextT - 0.001, newT));
 
@@ -663,9 +676,9 @@ export class GraphEditorPanel {
       };
 
       const onUp = () => {
-        diamond.removeEventListener('pointermove', onMove);
-        diamond.removeEventListener('pointerup', onUp);
-        diamond.removeEventListener('pointercancel', onUp);
+        this.svgEl.removeEventListener('pointermove', onMove);
+        this.svgEl.removeEventListener('pointerup', onUp);
+        this.svgEl.removeEventListener('pointercancel', onUp);
         // Re-sort keyframes by t to maintain invariant
         if (this.currentTrack) {
           this.currentTrack.keyframes.sort((a, b) => a.t - b.t);
@@ -674,9 +687,9 @@ export class GraphEditorPanel {
         this.renderSvg();
       };
 
-      diamond.addEventListener('pointermove', onMove);
-      diamond.addEventListener('pointerup',   onUp);
-      diamond.addEventListener('pointercancel', onUp);
+      this.svgEl.addEventListener('pointermove', onMove);
+      this.svgEl.addEventListener('pointerup',   onUp);
+      this.svgEl.addEventListener('pointercancel', onUp);
     });
   }
 

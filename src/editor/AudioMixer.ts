@@ -33,6 +33,7 @@ interface TrackNodes {
 
 interface MediaSourceEntry {
   node:    MediaElementAudioSourceNode;
+  gain:    GainNode;   // the clip's own volume
   trackId: string;
 }
 
@@ -103,8 +104,8 @@ export class AudioMixer {
     // MediaElementAudioSourceNode entries don't remain as stale orphans.
     for (const [videoEl, entry] of this.mediaSources) {
       if (entry.trackId === id) {
-        entry.node.disconnect(t.trackGain);
-        this.mediaSources.delete(videoEl);
+        entry.gain.disconnect(t.trackGain);
+        entry.trackId = ''; // An element can only get one source node, so it's kept
       }
     }
     t.trackGain.disconnect();
@@ -136,14 +137,21 @@ export class AudioMixer {
       if (existing.trackId === trackId) return; // already on the right track
       // M5 fix: disconnect from the old track's gain node specifically
       const oldTrack = this.tracks.get(existing.trackId);
-      if (oldTrack) existing.node.disconnect(oldTrack.trackGain);
+      if (oldTrack) existing.gain.disconnect(oldTrack.trackGain);
       existing.trackId = trackId;
-      existing.node.connect(t.trackGain);
+      existing.gain.connect(t.trackGain);
     } else {
       const node = this.ctx.createMediaElementSource(videoEl);
-      node.connect(t.trackGain);
-      this.mediaSources.set(videoEl, { node, trackId });
+      const gain = this.ctx.createGain();
+      node.connect(gain).connect(t.trackGain);
+      this.mediaSources.set(videoEl, { node, gain, trackId });
     }
+  }
+
+  /** Volume of a single clip, on top of its track's. */
+  setElementGain(videoEl: HTMLVideoElement, value: number): void {
+    const gain = this.mediaSources.get(videoEl)?.gain.gain;
+    if (gain && Math.abs(gain.value - value) > 1e-4) gain.setTargetAtTime(value, this.ctx.currentTime, 0.005);
   }
 
   /**
@@ -153,9 +161,8 @@ export class AudioMixer {
   disconnectVideoElement(videoEl: HTMLVideoElement): void {
     const entry = this.mediaSources.get(videoEl);
     if (!entry) return;
-    const t = this.tracks.get(entry.trackId);
-    if (t) entry.node.disconnect(t.trackGain);
-    else    entry.node.disconnect(); // fallback if track was already removed
+    entry.node.disconnect();
+    entry.gain.disconnect();
     this.mediaSources.delete(videoEl);
   }
 
@@ -224,6 +231,7 @@ export class AudioMixer {
     // Disconnect all media sources before removing tracks
     for (const entry of this.mediaSources.values()) {
       entry.node.disconnect();
+      entry.gain.disconnect();
     }
     this.mediaSources.clear();
     for (const id of [...this.tracks.keys()]) this.removeTrack(id);

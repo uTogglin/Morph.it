@@ -45,6 +45,13 @@ export interface Project {
   sampleRate: number;      // audio sample rate (44100 or 48000)
   tracks: Track[];
   duration: number;        // total timeline duration in seconds (computed from clips)
+  markers?: Marker[];
+}
+
+/** A flag on the ruler. */
+export interface Marker {
+  id: string;
+  t: number;               // seconds
 }
 
 // ── Track ─────────────────────────────────────────────────────────────────────
@@ -60,6 +67,10 @@ export interface Track {
   pan: number;             // -1.0 (L) to 1.0 (R), audio tracks only
   eq?: EQBand[];           // audio tracks only; missing = flat
   linkedTrackId?: string;  // ID of a paired track (video↔audio)
+  /** The sound of the paired video track. Has no row of its own in the timeline. */
+  embedded?: boolean;
+  /** Clips stay where they are when the main track's clips move. */
+  unlinked?: boolean;
   clips: Clip[];
   adjustmentClips?: AdjustmentClip[];  // only used when kind === 'adjustment'
   textClips?: TextClip[];              // only used when kind === 'text'
@@ -95,7 +106,33 @@ export interface Clip {
   audioGain: number;       // 0.0–2.0 per-clip audio gain
   effects: Effect[];
   linkedClipId?: string;   // ID of a paired clip on the linked track
+  mediaDuration?: number;  // length of the source file (seconds)
+  framing?: ClipFraming;
+  transitionIn?: ClipTransition;  // from the clip that ends where this one starts
+  fadeIn?: number;         // sound, seconds on the timeline
+  fadeOut?: number;
   keyframeTracks: KeyframeTrack[];  // empty array = no animation
+}
+
+/** How the source picture is placed in the frame, before any effect. */
+export interface ClipFraming {
+  rotate: 0 | 90 | 180 | 270;  // clockwise
+  flipX: boolean;
+  flipY: boolean;
+  straighten: number;          // degrees; zooms in so that no corner is empty
+  /** Fractions cut off each side of the turned picture. */
+  left: number; right: number; top: number; bottom: number;
+  /** Fill the frame and cut off the rest, instead of leaving bars. */
+  fill: boolean;
+}
+
+export const DEFAULT_FRAMING: ClipFraming = {
+  rotate: 0, flipX: false, flipY: false, straighten: 0, left: 0, right: 0, top: 0, bottom: 0, fill: false,
+};
+
+export interface ClipTransition {
+  kind: string;                // see Transitions.ts
+  duration: number;            // seconds, half before and half after the cut
 }
 
 /** How long the clip occupies on the timeline, accounting for speed. */
@@ -120,13 +157,17 @@ export function clipSourceTime(clip: Clip, timelineT: number): number {
 
 // ── Effects ───────────────────────────────────────────────────────────────────
 
-export type EffectKind = 'colorCorrect' | 'lut' | 'blur' | 'sharpen' | 'vignette' | 'transform' | 'crop';
+export type EffectKind =
+  | 'colorCorrect' | 'lut' | 'blur' | 'sharpen' | 'vignette' | 'transform' | 'crop'
+  | 'chromaKey' | 'conceal' | 'look';
 
 export interface Effect {
   id: string;
   kind: EffectKind;
   enabled: boolean;
   params: EffectParams;
+  /** The tool and preset that made it, e.g. "anim:hill", so that the tool can replace it. */
+  tag?: string;
 }
 
 // Color correction — the primary grading effect
@@ -186,7 +227,33 @@ export interface TransformParams {
   rotation: number;        // degrees
   anchorX: number;         // 0.0–1.0 (normalized anchor point)
   anchorY: number;
+  opacity?: number;        // 0.0–1.0, missing = 1
 }
+
+// Makes a color transparent
+export interface ChromaKeyParams {
+  r: number; g: number; b: number;  // 0.0–1.0
+  similarity: number;      // 0.0–1.0
+  smoothness: number;      // 0.0–1.0
+  spill: number;           // 0.0–1.0
+}
+
+// Changes a region (or, for the spotlight, everything else)
+export interface ConcealParams {
+  mode: number;            // see CONCEAL_MODES
+  x: number; y: number;    // center, fraction of the frame
+  w: number; h: number;    // size, fraction of the frame
+  round: number;           // 0 = rectangle, 1 = ellipse
+  amount: number;          // 0.0–1.0
+}
+export const CONCEAL_MODES = ['Blur', 'Pixelate', 'Spotlight'];
+
+// Simple stylized looks
+export interface LookParams {
+  mode: number;            // see LOOK_MODES
+  amount: number;          // 0.0–1.0
+}
+export const LOOK_MODES = ['Mirror', 'Flip', 'Pixels', 'Poster', 'Negative', 'Lines', 'Kaleidoscope', 'Sketch'];
 
 export type EffectParams =
   | ColorCorrectParams
@@ -195,7 +262,10 @@ export type EffectParams =
   | SharpenParams
   | VignetteParams
   | TransformParams
-  | CropParams;
+  | CropParams
+  | ChromaKeyParams
+  | ConcealParams
+  | LookParams;
 
 // ── Factory functions ─────────────────────────────────────────────────────────
 
@@ -273,7 +343,7 @@ export function createVignetteEffect(): Effect {
 }
 
 export function createTransformEffect(): Effect {
-  const params: TransformParams = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, anchorX: 0.5, anchorY: 0.5 };
+  const params: TransformParams = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, anchorX: 0.5, anchorY: 0.5, opacity: 1 };
   return { id: crypto.randomUUID(), kind: 'transform', enabled: true, params };
 }
 
@@ -285,6 +355,20 @@ export function createLutEffect(): Effect {
 export function createCropEffect(): Effect {
   const params: CropParams = { left: 0, right: 0, top: 0, bottom: 0 };
   return { id: crypto.randomUUID(), kind: 'crop', enabled: true, params };
+}
+
+export function createChromaKeyEffect(): Effect {
+  const params: ChromaKeyParams = { r: 0, g: 0.8, b: 0.2, similarity: 0.25, smoothness: 0.08, spill: 0.15 };
+  return { id: crypto.randomUUID(), kind: 'chromaKey', enabled: true, params };
+}
+
+export function createConcealEffect(mode = 0): Effect {
+  const params: ConcealParams = { mode, x: 0.5, y: 0.5, w: 0.3, h: 0.35, round: 0, amount: 0.6 };
+  return { id: crypto.randomUUID(), kind: 'conceal', enabled: true, params };
+}
+
+export function createLookEffect(mode = 0, amount = 0.5): Effect {
+  return { id: crypto.randomUUID(), kind: 'look', enabled: true, params: { mode, amount } satisfies LookParams };
 }
 
 export function createAdjustmentTrack(name = 'Adjustment Layer'): Track {
@@ -342,12 +426,15 @@ export function recomputeDuration(project: Project): number {
 export function cloneProject(p: Project): Project {
   return {
     ...p,
+    markers: p.markers?.map(m => ({ ...m })),
     tracks: p.tracks.map(t => ({
       ...t,
       eq: t.eq?.map(band => ({ ...band })),
       clips: t.clips.map(c => ({
         ...c,
         // sourceFile is deliberately shared — Files are immutable
+        framing: c.framing && { ...c.framing },
+        transitionIn: c.transitionIn && { ...c.transitionIn },
         effects: c.effects.map(e => ({
           ...e,
           // structuredClone correctly deep-copies typed arrays (Float32Array in LutParams)

@@ -23,8 +23,15 @@ import type {
   VignetteParams,
   TransformParams,
   LutParams,
+  ConcealParams,
+  LookParams,
 } from './types.ts';
 import {
+  CONCEAL_MODES,
+  LOOK_MODES,
+  createChromaKeyEffect,
+  createConcealEffect,
+  createLookEffect,
   createColorCorrectEffect,
   createBlurEffect,
   createSharpenEffect,
@@ -33,7 +40,9 @@ import {
   createCropEffect,
 } from './types.ts';
 import { loadCubeLutFile } from './LutParser.ts';
-import { addKeyframe, removeKeyframe } from './KeyframeEngine.ts';
+import { addKeyframe, evaluateTrack, removeKeyframe } from './KeyframeEngine.ts';
+import { addPictureEffect } from './Filters.ts';
+import { presetName } from './PresetNames.ts';
 
 export type PanelChangeCallback = (clip: Clip) => void;
 export type KeyframeSelectCallback = (clip: Clip, property: string) => void;
@@ -97,6 +106,25 @@ const TRANSFORM_PARAMS: Record<string, ParamMeta> = {
   rotation: { label: 'Rotation',  min: -180,  max: 180,  step: 0.5  },
   anchorX:  { label: 'Anchor X',  min: 0,     max: 1,    step: 0.01 },
   anchorY:  { label: 'Anchor Y',  min: 0,     max: 1,    step: 0.01 },
+  opacity:  { label: 'Opacity',   min: 0,     max: 1,    step: 0.01 },
+};
+
+const CHROMA_KEY_PARAMS: Record<string, ParamMeta> = {
+  similarity: { label: 'Similarity', min: 0, max: 1, step: 0.01 },
+  smoothness: { label: 'Smoothness', min: 0, max: 1, step: 0.01 },
+  spill:      { label: 'Spill',      min: 0, max: 1, step: 0.01 },
+};
+
+const CONCEAL_PARAMS: Record<string, ParamMeta> = {
+  x:      { label: 'Center X', min: 0,    max: 1, step: 0.01 },
+  y:      { label: 'Center Y', min: 0,    max: 1, step: 0.01 },
+  w:      { label: 'Width',    min: 0.02, max: 1, step: 0.01 },
+  h:      { label: 'Height',   min: 0.02, max: 1, step: 0.01 },
+  amount: { label: 'Strength', min: 0,    max: 1, step: 0.01 },
+};
+
+const LOOK_PARAMS: Record<string, ParamMeta> = {
+  amount: { label: 'Amount', min: 0, max: 1, step: 0.01 },
 };
 
 const CROP_PARAMS: Record<string, ParamMeta> = {
@@ -116,7 +144,7 @@ function ensureDiamondStyles(): void {
   style.id = KEYFRAME_DIAMOND_STYLE_ID;
   style.textContent = `
     .keyframe-toggle {
-      width: 10px; height: 10px;
+      width: 10px; height: 10px; padding: 0;
       transform: rotate(45deg);
       border: 1.5px solid #f5a623;
       background: transparent;
@@ -276,6 +304,20 @@ function buildGenericSection(
   return wrapper;
 }
 
+function buildModeRow(params: { mode: number }, modes: string[], onChange: () => void): HTMLElement {
+  const row = document.createElement('label');
+  row.className = 'cgp-row';
+  const label = document.createElement('span');
+  label.className = 'cgp-label';
+  label.textContent = 'Type';
+  const select = document.createElement('select');
+  select.className = 'cgp-select';
+  modes.forEach((name, i) => select.add(new Option(name, String(i), false, i === params.mode)));
+  select.addEventListener('change', () => { params.mode = Number(select.value); onChange(); });
+  row.append(label, select);
+  return row;
+}
+
 // ── Effect type label ─────────────────────────────────────────────────────────
 
 const EFFECT_LABELS: Record<string, string> = {
@@ -286,6 +328,9 @@ const EFFECT_LABELS: Record<string, string> = {
   vignette:     'Vignette',
   transform:    'Transform',
   crop:         'Crop',
+  chromaKey:    'Chroma Key',
+  conceal:      'Region',
+  look:         'Look',
 };
 
 // ── Eye icon SVGs ─────────────────────────────────────────────────────────────
@@ -305,6 +350,9 @@ const EYE_CLOSED_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="no
 let dragSourceIndex = -1;
 
 // ── Context menu ──────────────────────────────────────────────────────────────
+
+/** Menus must be inside the editor to be visible in fullscreen. */
+const menuParent = (): HTMLElement => document.getElementById('editor-page') ?? document.body;
 
 function showContextMenu(
   x: number,
@@ -330,7 +378,7 @@ function showContextMenu(
     menu.appendChild(itemEl);
   }
 
-  document.body.appendChild(menu);
+  menuParent().appendChild(menu);
 
   // Dismiss on click-outside (capturing phase)
   const dismiss = (e: PointerEvent | KeyboardEvent) => {
@@ -404,6 +452,9 @@ export class ColorGradingPanel {
   private _clip: Clip | null = null;
   private _trackKind: 'video' | 'audio' = 'video';
   private _playheadTime = 0;
+  /** Changes the speed, which also moves other clips. */
+  onSpeed: ((clip: Clip, speed: number) => void) | undefined;
+  private _values = new Map<string, (track: KeyframeTrack) => void>();
   /** All diamond toggle elements keyed by "<effectId>.<paramKey>" for fast refresh. */
   private _diamonds = new Map<string, HTMLElement>();
 
@@ -422,6 +473,7 @@ export class ColorGradingPanel {
   /**
    * Update the current playhead time and refresh diamond fill states.
    * Called by the host (editor-page.ts) on every time update.
+   * @param t Position in the clip, as keyframes count it (see keyframeTime).
    */
   updatePlayheadTime(t: number): void {
     this._playheadTime = t;
@@ -432,6 +484,7 @@ export class ColorGradingPanel {
       const hasKfAtTime = track?.keyframes.some(kf => Math.abs(kf.t - t) < 1e-6) ?? false;
       diamond.classList.toggle('active', hasKfAtTime);
       diamond.title = hasKfAtTime ? 'Remove keyframe' : 'Add keyframe';
+      if (track) this._values.get(property)?.(track);
     }
   }
 
@@ -440,6 +493,7 @@ export class ColorGradingPanel {
     this._clip = clip;
     this._trackKind = trackKind;
     this._diamonds.clear();
+    this._values.clear();
     this.container.innerHTML = '';
     ensureDiamondStyles();
 
@@ -490,9 +544,9 @@ export class ColorGradingPanel {
     document.querySelector('.cgp-add-menu')?.remove();
 
     const categories: { label: string; effects: string[] }[] = [
-      { label: 'Color',     effects: ['colorCorrect', 'lut'] },
+      { label: 'Color',     effects: ['colorCorrect', 'lut', 'chromaKey'] },
       { label: 'Transform', effects: ['transform', 'crop'] },
-      { label: 'Stylize',   effects: ['blur', 'sharpen', 'vignette'] },
+      { label: 'Stylize',   effects: ['blur', 'sharpen', 'vignette', 'look', 'conceal'] },
     ];
 
     const menu = document.createElement('div');
@@ -517,19 +571,13 @@ export class ColorGradingPanel {
 
     // Position below the anchor button
     const rect = anchorBtn.getBoundingClientRect();
-    const container = anchorBtn.closest('.editor-inspector, [class*="inspector"]') as HTMLElement | null;
-    if (container) {
-      const containerRect = container.getBoundingClientRect();
-      menu.style.position = 'fixed';
-      menu.style.left = `${rect.left}px`;
-      menu.style.top  = `${rect.bottom + 4}px`;
-    } else {
-      menu.style.position = 'fixed';
-      menu.style.left = `${rect.left}px`;
-      menu.style.top  = `${rect.bottom + 4}px`;
-    }
+    menu.style.position = 'fixed';
+    menu.style.left = `${rect.left}px`;
+    menu.style.top  = `${rect.bottom + 4}px`;
 
-    document.body.appendChild(menu);
+    menuParent().appendChild(menu);
+    const height = menu.offsetHeight;
+    if (rect.bottom + 4 + height > innerHeight) menu.style.top = `${Math.max(4, innerHeight - height - 4)}px`;
 
     // Dismiss on click-outside
     setTimeout(() => {
@@ -550,6 +598,9 @@ export class ColorGradingPanel {
       case 'vignette':     effect = createVignetteEffect();     break;
       case 'transform':    effect = createTransformEffect();    break;
       case 'crop':         effect = createCropEffect();         break;
+      case 'chromaKey':    effect = createChromaKeyEffect();    break;
+      case 'conceal':      effect = createConcealEffect();      break;
+      case 'look':         effect = createLookEffect();         break;
       case 'lut':
         effect = {
           id:      crypto.randomUUID(),
@@ -560,7 +611,9 @@ export class ColorGradingPanel {
         break;
       default: return;
     }
-    clip.effects.push(effect);
+    // Movements come last, so that the others change the picture and not its surroundings
+    if (kind === 'transform' || kind === 'crop') clip.effects.push(effect);
+    else addPictureEffect(clip, effect);
     if (clip.effects.length >= 6) {
       this.onWarning?.('Performance may degrade with many effects');
     }
@@ -606,13 +659,12 @@ export class ColorGradingPanel {
 
     // Speed slider
     const onPropChange = () => this.onChange(clip);
+    const speed = { speed: clip.speed };
     body.appendChild(
-      makeSliderRow(
-        clip as unknown as Record<string, unknown>,
-        'speed',
-        { label: 'Speed', min: 0.1, max: 4.0, step: 0.01 },
-        onPropChange,
-      )
+      makeSliderRow(speed, 'speed', { label: 'Speed', min: 0.1, max: 4.0, step: 0.01 }, () => {
+        if (this.onSpeed) this.onSpeed(clip, speed.speed); else clip.speed = speed.speed;
+        this.onChange(clip);
+      })
     );
 
     // Audio gain slider — only show for audio clips (video clips have a linked audio clip)
@@ -687,7 +739,7 @@ export class ColorGradingPanel {
     // Title
     const title = document.createElement('span');
     title.className = 'cgp-card-title';
-    title.textContent = EFFECT_LABELS[effect.kind] ?? effect.kind;
+    title.textContent = presetName(effect) ?? EFFECT_LABELS[effect.kind] ?? effect.kind;
 
     // Card summary
     const summary = document.createElement('span');
@@ -744,6 +796,17 @@ export class ColorGradingPanel {
         break;
       case 'crop':
         body.appendChild(this.buildKeyframeGenericSection(effect, CROP_PARAMS, makeKfRow));
+        break;
+      case 'chromaKey':
+        body.appendChild(this.buildKeyframeGenericSection(effect, CHROMA_KEY_PARAMS, makeKfRow));
+        break;
+      case 'conceal':
+        body.appendChild(buildModeRow(effect.params as ConcealParams, CONCEAL_MODES, onParamChange));
+        body.appendChild(this.buildKeyframeGenericSection(effect, CONCEAL_PARAMS, makeKfRow));
+        break;
+      case 'look':
+        body.appendChild(buildModeRow(effect.params as LookParams, LOOK_MODES, onParamChange));
+        body.appendChild(this.buildKeyframeGenericSection(effect, LOOK_PARAMS, makeKfRow));
         break;
     }
 
@@ -823,13 +886,36 @@ export class ColorGradingPanel {
     meta: ParamMeta,
     onChange: () => void,
   ): HTMLElement {
-    const row = makeSliderRow(params, key, meta, onChange);
-
     const property = effect.id + '.' + key;
+    const trackOf = () => clip.keyframeTracks.find(kt => kt.property === property);
+    const row = makeSliderRow(params, key, meta, () => {
+      // An animated value is changed at the playhead
+      const track = trackOf();
+      if (track) {
+        const old = track.keyframes.find(k => Math.abs(k.t - this._playheadTime) < 1e-6);
+        const value = params[key] as number;
+        if (old) old.value = value;
+        else addKeyframe(track, { t: this._playheadTime, value, interpolation: 'linear', handleOut: [0, 0], handleIn: [0, 0] });
+      }
+      onChange();
+    });
+
+    const range = row.querySelector<HTMLInputElement>('input')!;
+    const text = row.querySelector('.cgp-value')!;
+    const showValue = (track: KeyframeTrack) => {
+      if (track.keyframes.length === 0) return;
+      const value = evaluateTrack(track, this._playheadTime);
+      range.value = String(value);
+      text.textContent = value.toFixed(meta.step < 1 ? 2 : 0);
+    };
+    this._values.set(property, showValue);
+    if (trackOf()) showValue(trackOf()!);
 
     // Create diamond toggle
-    const diamond = document.createElement('div');
+    const diamond = document.createElement('button');
+    diamond.type = 'button';
     diamond.className = 'keyframe-toggle';
+    diamond.setAttribute('aria-label', `Keyframe: ${meta.label}`);
 
     // Determine initial state
     const track = clip.keyframeTracks.find(kt => kt.property === property);
@@ -859,7 +945,7 @@ export class ColorGradingPanel {
           diamond.title = 'Add keyframe';
         } else {
           // Track exists but no keyframe at current time — add one, then fire onKeyframeSelect
-          const currentValue = params[key] as number ?? 0;
+          const currentValue = evaluateTrack(currentTrack, t);
           const keyframe: Keyframe = {
             t,
             value: currentValue,

@@ -4,6 +4,7 @@
 
 import type { TextClip } from './TextClip.ts';
 import { TEXT_PRESETS, applyTextPreset, type TextPreset } from './TextPresets.ts';
+import { removeTextMotion } from './MotionPresets.ts';
 import { fetchFontsourceList, loadFontsourceFont, type FontEntry } from './FontPicker.ts';
 
 // ── Styles ────────────────────────────────────────────────────────────────────
@@ -77,11 +78,11 @@ export class TextInspectorPanel {
 
     const title = document.createElement('div');
     title.style.cssText = 'font-size:13px;font-weight:bold;color:#ccc;margin-bottom:14px;border-bottom:1px solid #333;padding-bottom:8px';
-    title.textContent = 'Text Clip';
+    title.textContent = clip.shape ? clip.content : 'Text Clip';
     panel.appendChild(title);
 
     // Content (editable textarea)
-    panel.appendChild(this._section('Content', (() => {
+    if (!clip.shape) panel.appendChild(this._section('Content', (() => {
       const textarea = document.createElement('textarea');
       textarea.style.cssText =
         INPUT_STYLE + ';resize:vertical;min-height:40px;max-height:80px;font-size:13px;white-space:pre-wrap';
@@ -96,7 +97,7 @@ export class TextInspectorPanel {
     })()));
 
     // Font family + datalist
-    panel.appendChild(this._section('Font Family', (() => {
+    if (!clip.shape) panel.appendChild(this._section('Font Family', (() => {
       const fontInput = document.createElement('input');
       fontInput.type = 'text';
       fontInput.value = clip.style.fontFamily;
@@ -141,7 +142,7 @@ export class TextInspectorPanel {
         const fontId = entry?.id ?? family.toLowerCase().replace(/\s+/g, '-');
         const weight = clip.style.fontWeight;
         const style  = clip.style.fontStyle;
-        loadFontsourceFont(fontId, family, weight, style).catch(() => {/* best-effort */});
+        loadFontsourceFont(fontId, family, weight, style).then(() => this.onChange(clip)).catch(() => {/* best-effort */});
         clip.style.fontFamily = family;
         this.onChange(clip);
       });
@@ -155,7 +156,7 @@ export class TextInspectorPanel {
     })()));
 
     // Font weight + style in a row
-    panel.appendChild(this._section('Weight / Style', (() => {
+    if (!clip.shape) panel.appendChild(this._section('Weight / Style', (() => {
       const weightSel = document.createElement('select');
       weightSel.style.cssText = SELECT_STYLE + ';width:48%;margin-right:4%';
       for (const w of [100, 200, 300, 400, 500, 600, 700, 800, 900]) {
@@ -168,6 +169,7 @@ export class TextInspectorPanel {
       weightSel.addEventListener('change', () => {
         clip.style.fontWeight = Number(weightSel.value);
         this.onChange(clip);
+        this._loadFont(clip);
       });
 
       const styleSel = document.createElement('select');
@@ -182,6 +184,7 @@ export class TextInspectorPanel {
       styleSel.addEventListener('change', () => {
         clip.style.fontStyle = styleSel.value as 'normal' | 'italic';
         this.onChange(clip);
+        this._loadFont(clip);
       });
 
       this.inputs.weightSel = weightSel;
@@ -195,17 +198,18 @@ export class TextInspectorPanel {
     })()));
 
     // Font size
-    panel.appendChild(this._section('Font Size (px)', (() => {
+    panel.appendChild(this._section(clip.shape ? 'Size (px)' : 'Font Size (px)', (() => {
       const sizeInput = document.createElement('input');
       sizeInput.type = 'number';
       sizeInput.min  = '8';
-      sizeInput.max  = '200';
+      const max = clip.shape ? 2000 : 400;
+      sizeInput.max  = String(max);
       sizeInput.step = '1';
       sizeInput.value = String(clip.style.fontSize);
       sizeInput.style.cssText = NUMBER_STYLE;
       sizeInput.addEventListener('input', () => {
         const v = Number(sizeInput.value);
-        if (v >= 8 && v <= 200) {
+        if (v >= 8 && v <= max) {
           clip.style.fontSize = v;
           this.onChange(clip);
         }
@@ -259,7 +263,7 @@ export class TextInspectorPanel {
     })()));
 
     // Alignment
-    panel.appendChild(this._section('Alignment', (() => {
+    if (!clip.shape) panel.appendChild(this._section('Alignment', (() => {
       const row = document.createElement('div');
       row.style.cssText = ROW_STYLE;
 
@@ -314,7 +318,7 @@ export class TextInspectorPanel {
     })()));
 
     // Preset
-    panel.appendChild(this._section('Animation Preset', (() => {
+    if (!clip.shape) panel.appendChild(this._section('Animation Preset', (() => {
       const presetSel = document.createElement('select');
       presetSel.style.cssText = SELECT_STYLE;
 
@@ -339,6 +343,7 @@ export class TextInspectorPanel {
             t => !PRESET_PROPS.has(t.property),
           );
         } else {
+          removeTextMotion(clip);
           applyTextPreset(clip, val, this.projectWidth);
         }
         this.onChange(clip);
@@ -349,6 +354,13 @@ export class TextInspectorPanel {
     })()));
 
     this.container.appendChild(panel);
+  }
+
+  /** Each weight and style of a web font is a file of its own. */
+  private _loadFont(clip: TextClip): void {
+    const { fontFamily, fontWeight, fontStyle } = clip.style;
+    const entry = this.fontEntries.find(fe => fe.family === fontFamily);
+    if (entry) loadFontsourceFont(entry.id, fontFamily, fontWeight, fontStyle).then(() => this.onChange(clip)).catch(() => {/* the browser imitates it */});
   }
 
   // ── hide ──────────────────────────────────────────────────────────────────

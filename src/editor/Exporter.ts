@@ -13,15 +13,14 @@ import {
   AudioBufferSource, BlobSource, CanvasSource, Input, MP4, Mp4OutputFormat, NullTarget, Output,
   Quality, WEBM, WebMOutputFormat, canEncodeAudio,
 } from 'mediabunny';
-import type { Project, Clip } from './types.ts';
-import { clipActiveAt, clipSourceTime, adjustmentClipActiveAt, cloneProject } from './types.ts';
+import type { Project } from './types.ts';
+import { cloneProject } from './types.ts';
 import { EffectChain } from './EffectChain.ts';
 import { ClipFrames, ExportMedia, SourceError } from './ExportDecoder.ts';
 import { ProjectAudio } from './AudioExport.ts';
 import { BlobWriter } from './MediaFile.ts';
-import { evaluateEffectParam } from './KeyframeEngine.ts';
+import { clipsOf, compose, layersAt, sourceTimeAt, visibleRange } from './Compositor.ts';
 import { TextRenderer } from './TextRenderer.ts';
-import { textClipActiveAt } from './TextClip.ts';
 
 export type ExportFormat  = 'mp4' | 'webm';
 export type ExportQuality = 'high' | 'standard' | 'small';
@@ -400,10 +399,10 @@ class Render {
     this.check();
   }
 
-  // ── Compositing (same steps as PlaybackEngine.renderFrame) ──────────────────
+  // ── Compositing ─────────────────────────────────────────────────────────────
 
   private async renderFrame(i: number, totalFrames: number): Promise<void> {
-    const { project, ctx, canvas, effectChain } = this;
+    const { project, ctx, effectChain } = this;
     const { width, height, frameRate } = project;
     const t = i / frameRate;
 
@@ -411,80 +410,41 @@ class Render {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, width, height);
 
-    // Phase 1 — video clips, bottom track first. All clips decode at the same time.
-    const layers: { clip: Clip; srcTime: number; frame: Promise<VideoFrame> }[] = [];
-    const inUse = new Set<string>();
-    for (const track of project.tracks) {
-      if (track.kind !== 'video' || track.muted) continue;
-      for (const clip of track.clips) {
-        if (!clipActiveAt(clip, t)) continue;
-        inUse.add(clip.id);
-        let frames = this.frames.get(clip.id);
-        if (!frames) {
-          const times: number[] = [];
-          for (let j = i; j < totalFrames && clipActiveAt(clip, j / frameRate); j++) times.push(clipSourceTime(clip, j / frameRate));
-          this.frames.set(clip.id, frames = new ClipFrames(this.media, clip.sourceFile, times));
-        }
-        layers.push({ clip, srcTime: clipSourceTime(clip, t), frame: frames.next() });
-      }
-    }
+    // All clips decode at the same time
+    const layers = layersAt(project, t);
+    const clips = clipsOf(layers);
     for (const [id, frames] of this.frames) {
-      if (!inUse.has(id)) { frames.dispose(); this.frames.delete(id); }
+      if (!clips.some(c => c.id === id)) { frames.dispose(); this.frames.delete(id); }
     }
-
-    const results = await Promise.allSettled(layers.map(l => l.frame));
+    const results = await Promise.allSettled(clips.map(clip => {
+      let frames = this.frames.get(clip.id);
+      if (!frames) {
+        const track = project.tracks.find(tr => tr.clips.includes(clip))!;
+        const { to } = visibleRange(track, clip);
+        const times: number[] = [];
+        // A little more than needed, in case of rounding
+        for (let j = i; j < totalFrames && j / frameRate < to + 0.1; j++) times.push(sourceTimeAt(clip, j / frameRate));
+        this.frames.set(clip.id, frames = new ClipFrames(this.media, clip.sourceFile, times));
+      }
+      return frames.next();
+    }));
     try {
       this.check();
-      for (let l = 0; l < layers.length; l++) {
-        const result = results[l];
+      const frameOf = new Map<string, VideoFrame>();
+      results.forEach((result, c) => {
         if (result.status === 'rejected') throw result.reason;
-        const { clip, srcTime } = layers[l];
-        const bitmap = await effectChain.process(result.value, animate(clip.effects, clip, srcTime - clip.sourceStart));
-        ctx.drawImage(bitmap, 0, 0, width, height);
-        bitmap.close();
-        this.check();
-      }
+        frameOf.set(clips[c].id, result.value);
+      });
+      await compose(ctx, project, t, layers, clip => frameOf.get(clip.id), effectChain, this.textRenderer, {
+        check: () => this.check(),
+      });
     } finally {
       for (const result of results) if (result.status === 'fulfilled') result.value.close();
-    }
-
-    // Phase 2 — adjustment layers on the composited result
-    const adjustments = project.tracks
-      .filter(tr => tr.kind === 'adjustment' && !tr.muted)
-      .flatMap(tr => tr.adjustmentClips ?? [])
-      .filter(clip => adjustmentClipActiveAt(clip, t));
-    for (const clip of adjustments) {
-      const composite = await createImageBitmap(canvas);
-      const bitmap = await effectChain.process(composite, animate(clip.effects, clip, t - clip.timelineStart));
-      composite.close();
-      ctx.drawImage(bitmap, 0, 0, width, height);
-      bitmap.close();
-      this.check();
-    }
-
-    // Phase 3 — text on top of everything
-    for (const track of project.tracks) {
-      if (track.kind !== 'text' || track.muted) continue;
-      for (const clip of track.textClips ?? []) {
-        if (!textClipActiveAt(clip, t)) continue;
-        const bitmap = this.textRenderer.render(clip, t - clip.timelineStart);
-        ctx.drawImage(bitmap, 0, 0);
-        bitmap.close();
-      }
     }
 
     // After a GPU reset the canvases silently stay black
     if (effectChain.contextLost || ctx.isContextLost?.()) throw new Error('the graphics driver was reset');
   }
-}
-
-/** Applies keyframes to the effects' parameters. */
-function animate(effects: Clip['effects'], clip: Pick<Clip, 'keyframeTracks'>, time: number): Clip['effects'] {
-  return effects.map(e =>
-    clip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
-      ? { ...e, params: evaluateEffectParam(e, clip as Clip, time) }
-      : e
-  );
 }
 
 /** Reads the finished file back, and throws if something is missing. */

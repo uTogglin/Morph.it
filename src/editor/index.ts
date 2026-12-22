@@ -57,10 +57,8 @@ export { AudioMixer } from './AudioMixer.ts';
 export type { EngineState, PlaybackEngineOptions } from './PlaybackEngine.ts';
 export { PlaybackEngine, computeTimelineDuration } from './PlaybackEngine.ts';
 
-export type { TimelineState, TimelineCallbacks } from './TimelineController.ts';
-export { TimelineController, TRACK_HEADER_WIDTH, RULER_HEIGHT, TRACK_HEIGHT } from './TimelineController.ts';
-
-export { TimelineRenderer } from './TimelineRenderer.ts';
+export type { TimelineHost } from './timeline/Timeline.ts';
+export { Timeline } from './timeline/Timeline.ts';
 
 export type { ParsedLut } from './LutParser.ts';
 export { parseCubeLut, loadCubeLutFile } from './LutParser.ts';
@@ -73,7 +71,7 @@ export type { ExportOptions, ExportResult } from './Exporter.ts';
 export { openExportDialog } from './ExportDialog.ts';
 
 export { WaveformCache }   from './WaveformCache.ts';
-export { ThumbnailCache } from './ThumbnailCache.ts';
+export { Filmstrip } from './Filmstrip.ts';
 
 export type { AudioPanelChangeCallback } from './AudioTrackPanel.ts';
 export { AudioTrackPanel } from './AudioTrackPanel.ts';

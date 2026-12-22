@@ -2,15 +2,19 @@
 // Lazily decodes audio from source Files and caches per-pixel peak amplitude
 // data for timeline waveform drawing.
 //
-// Usage (from TimelineRenderer):
+// Usage (from TimelinePainter):
 //   const cache = new WaveformCache();
 //   // In drawClip:
 //   const peaks = cache.getPeaks(clip.id);
 //   if (peaks) { /* draw */ }
 //   else cache.requestDecode(clip.id, clip.sourceFile, redrawCallback);
 
-/** Peak resolution: number of amplitude samples stored per clip. */
+/** Number of amplitude samples stored per file: at least this, for long files more. */
 const PEAK_RESOLUTION = 2000;
+const PEAKS_PER_SECOND = 25;
+const MAX_PEAKS = 90_000;
+/** Files that are read at the same time. */
+const MAX_DECODES = 2;
 
 type DecodeState =
   | { status: 'pending' }
@@ -22,6 +26,8 @@ export class WaveformCache {
   /** Shared by all clips of a file, e.g. after splitting. */
   private _files    = new WeakMap<File, Promise<{ peaks: Float32Array; duration: number }>>();
   private _ctx: AudioContext | null = null;
+  private _running = 0;
+  private _waiting: (() => void)[] = [];
 
   private getAudioContext(): AudioContext {
     if (!this._ctx || this._ctx.state === 'closed') {
@@ -50,13 +56,13 @@ export class WaveformCache {
    * Start async decoding for a clip if not already started.
    * `onReady` is called once the peaks are computed — typically triggers a redraw.
    */
-  requestDecode(clipId: string, file: File, onReady: () => void): void {
+  requestDecode(clipId: string, file: File, onReady: () => void, seconds = 0): void {
     if (this._cache.has(clipId)) return; // already decoding or done
 
     this._cache.set(clipId, { status: 'pending' });
 
     let decoding = this._files.get(file);
-    if (!decoding) this._files.set(file, decoding = this._decode(file));
+    if (!decoding) this._files.set(file, decoding = this._queue(file, seconds));
     decoding.then((result) => {
       this._cache.set(clipId, { status: 'ready', ...result });
       onReady();
@@ -83,11 +89,22 @@ export class WaveformCache {
 
   // ── Private: decode + compute peaks ─────────────────────────────────────────
 
-  private async _decode(file: File): Promise<{ peaks: Float32Array; duration: number }> {
+  private async _queue(file: File, seconds: number): Promise<{ peaks: Float32Array; duration: number }> {
+    while (this._running >= MAX_DECODES) await new Promise<void>(resolve => this._waiting.push(resolve));
+    this._running++;
+    try {
+      return await this._decode(file, Math.min(MAX_PEAKS, Math.max(PEAK_RESOLUTION, Math.round(seconds * PEAKS_PER_SECOND))));
+    } finally {
+      this._running--;
+      this._waiting.shift()?.();
+    }
+  }
+
+  private async _decode(file: File, count: number): Promise<{ peaks: Float32Array; duration: number }> {
     // Streams the file. What mediabunny can't decode is left to the browser below.
     try {
       const { computeFilePeaks } = await import('./MediaFile.ts');
-      const result = await computeFilePeaks(file, PEAK_RESOLUTION);
+      const result = await computeFilePeaks(file, count);
       if (result) return result;
     } catch (e) {
       console.warn('[WaveformCache] Streaming decode failed:', e);
