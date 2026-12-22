@@ -23,7 +23,7 @@
 .batch-file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .batch-file-status { flex: none; font-size: 14px; }
 .batch-file-row :is(.batch-file-icon, .batch-file-status) { color: var(--q); }
-.batch-file-done :is(.batch-file-icon, .batch-file-status) { color: var(--color-success); }
+.batch-file-done :is(.batch-file-icon, .batch-file-status) { color: light-dark(#1c7a55, #66d6a8); }
 .batch-file-failed :is(.batch-file-icon, .batch-file-status) { color: var(--bad); }
 .batch-file-converting :is(.batch-file-icon, .batch-file-status) { color: var(--r); }
 #popup .batch-skip-btn { min-height: 32px; margin: 0; padding: 0 12px; font-size: 14px; }
