@@ -5,7 +5,7 @@ import type { Point, Quad } from "./detect.ts";
 import type { OcrBox } from "./types.ts";
 
 export interface Item { text: string; quad: Quad }
-interface Placed extends OcrBox { text: string }
+interface Placed extends OcrBox, Item {}
 
 const median = (values: number[]) => values.sort((a, b) => a - b)[values.length >> 1] ?? 0;
 const height = (items: Placed[]) => median(items.map(i => i.y1 - i.y0));
@@ -18,7 +18,7 @@ function straighten(items: Item[]): Placed[] {
   const turn = ([x, y]: Point): Point => [x * cos + y * sin, y * cos - x * sin];
   return items.map(({ text, quad }) => {
     const [a, b, c, d] = quad.map(turn);
-    return { text, x0: (a[0] + d[0]) / 2, x1: (b[0] + c[0]) / 2, y0: (a[1] + b[1]) / 2, y1: (c[1] + d[1]) / 2 };
+    return { text, quad, x0: (a[0] + d[0]) / 2, x1: (b[0] + c[0]) / 2, y0: (a[1] + b[1]) / 2, y1: (c[1] + d[1]) / 2 };
   });
 }
 
@@ -73,17 +73,23 @@ function splitColumns(items: Placed[]): Placed[][] | null {
   return found ? blocks : null;
 }
 
-/** Plain text in reading order, with a blank line where the page leaves a gap. */
-export function toText(items: Item[]): string {
+/** Plain text in reading order, with a blank line where the page leaves a gap, and the boxes of each of its lines. */
+export function toText(items: Item[]): { text: string; places: Quad[][] } {
   const placed = straighten(items);
+  const places: Quad[][] = [];
   let text = "", bottom: number | null = null;
   for (const block of splitColumns(placed) ?? [placed]) {
     for (const row of toRows(block)) {
       const top = Math.min(...row.map(i => i.y0)), gap = bottom === null ? 0 : top - bottom;
-      if (text) text += gap > 0.8 * height(row) || gap < -2 * height(row) ? "\n\n" : "\n";
+      if (text) {
+        const apart = gap > 0.8 * height(row) || gap < -2 * height(row);
+        text += apart ? "\n\n" : "\n";
+        if (apart) places.push([]);
+      }
+      places.push(row.map(i => i.quad));
       text += row.map(i => i.text).join(" ");
       bottom = Math.max(...row.map(i => i.y1));
     }
   }
-  return text;
+  return { text, places };
 }
