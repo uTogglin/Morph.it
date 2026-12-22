@@ -2,6 +2,8 @@
 #quick-image-page { position: relative; }
 #quick-image-page .im { display: grid; grid-template-columns: 150px minmax(0,1fr) 226px; gap: 0 44px; grid-template-rows: minmax(0,1fr); max-width: 1720px; height: max(620px, calc(100dvh - var(--nav))); margin: 0 auto; padding: 0 40px; }
 
+#qi-start-note:not(:empty) { margin-bottom: 14px; }
+
 /* the pictures on the table */
 #quick-image-page .shelf { display: flex; flex-direction: column; padding: 34px 0 30px; min-height: 0; }
 #quick-image-page :is(.shelf,.tools)>h2, #quick-image-page .behind h2 { font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
@@ -165,7 +167,9 @@
   #quick-image-page .shelf { grid-column: 1/-1; flex-direction: row; align-items: center; gap: 14px; padding: 16px 0 0; min-width: 0; }
   #quick-image-page .shelf h2 { display: none; }
   #qi-shelf { display: flex; gap: 16px; margin: -12px 0 -12px -10px; padding: 12px 10px; overflow: auto hidden; scrollbar-width: none; min-width: 0; }
-  #qi-shelf .slide { width: 104px; flex: none; padding: 7px; }
+  /* a strip that scrolls would cut the glow off in a straight line */
+  #qi-shelf .slide { width: 104px; flex: none; padding: 7px; --spill: 0; }
+  #qi-shelf .slide::after { box-shadow: inset 0 1px 0 var(--edge), inset 0 0 0 1px #ffffff0d, 0 2px 6px -1px var(--sh); }
   #qi-shelf .slide :is(img,.win) { height: 62px; }
   #qi-shelf figcaption { display: none; }
   #quick-image-page .addb { height: 76px; padding: 0 20px; flex: none; }
@@ -200,6 +204,7 @@
   #qi-ops :is(.low,.low.two) { padding: 0; }
   #qi-ops .low.two { grid-template-columns: 1fr auto; }
   #qi-ops h3 { margin-bottom: 6px; }
+  #qi-ops .scale { height: 44px; margin: -6px 0; }
   #qi-ops .by { width: auto; }
   #qi-ops .wh .st-hex { flex: 1; width: 0; }
   #qi-ops .end .now { line-height: 24px; }

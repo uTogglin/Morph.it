@@ -331,7 +331,9 @@ function drawShelf() {
       <button type="button" class="off" data-off="${pic.id}" aria-label="Take ${name} off the table">${icon("x")}</button></figure>`);
     return el;
   }));
-  $("shelf").querySelector(".chosen")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  // Only the shelf: scrollIntoView would move the page too
+  const shelf = $("shelf"), chosen = shelf.querySelector(".chosen")?.getBoundingClientRect(), box = shelf.getBoundingClientRect();
+  if (chosen) shelf.scrollBy(Math.min(0, chosen.left - box.left) || Math.max(0, chosen.right - box.right), Math.min(0, chosen.top - box.top) || Math.max(0, chosen.bottom - box.bottom));
   if (focused) page.querySelector<HTMLElement>(`[data-pic="${focused}"]`)?.focus({ preventScroll: true });
 }
 
@@ -647,7 +649,7 @@ function savePopup(pic: Pic) {
   const names = Object.keys(FORMATS) as Format[];
   const list = choice({
     label: "Format", look: "list", value: format,
-    options: names.map(f => [f, FORMATS[f][0], f === "jpg" && !(step.clear && !step.colour) ? "Small, for photos" : f !== "jpg" && !step.clear ? (f === "webp" ? "Smallest" : "Exact, larger") : FORMATS[f][2]] as const),
+    options: names.map(f => [f, FORMATS[f][0], f === "jpg" && !(step.clear && !step.colour) ? "Small, for photos" : f !== "jpg" && !step.clear ? (f === "webp" ? "Small, for websites" : "Exact, larger") : FORMATS[f][2]] as const),
     onChange(v) { format = v; button.textContent = `Save as ${FORMATS[v][0]}`; },
   });
   const popup = openPop(`<h2>Save picture</h2><div class="list"></div><button type="button" class="st-link">Another format, on the Convert page</button><div class="why"></div>

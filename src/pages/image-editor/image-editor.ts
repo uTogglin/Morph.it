@@ -127,7 +127,7 @@ const FORMATS = {
   png: ["PNG", "One flat picture, sharp, see-through areas kept", "image/png"],
   psd: ["PSD", "Keeps all layers, to go on later", "image/vnd.adobe.photoshop"],
   jpg: ["JPG", "Small, opens everywhere", "image/jpeg"],
-  webp: ["WebP", "Smallest, for websites", "image/webp"],
+  webp: ["WebP", "Small, for websites", "image/webp"],
   tiff: ["TIFF", "Full quality for printing", "image/tiff"],
 } as const;
 type Format = keyof typeof FORMATS;
