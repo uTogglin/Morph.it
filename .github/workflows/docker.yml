@@ -39,12 +39,24 @@ jobs:
             type=ref,event=tag
 
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          arguments: |
+          build-args: |
             VITE_COMMIT_SHA=${{ github.sha }}
           file: docker/Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Check that the image serves the site
+        run: |
+          image=$(echo "ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}" | tr '[:upper:]' '[:lower:]')
+          docker run -d -p 8080:80 "$image"
+          sleep 3
+          page=$(curl -fsS http://localhost:8080/)
+          echo "$page" | grep -q "<title>Morph.it"
+          script=$(echo "$page" | grep -oE '/assets/index-[^"]+\.js' | head -1)
+          curl -fsS -o /dev/null "http://localhost:8080$script"
+          curl -fsS -o /dev/null http://localhost:8080/cache.json

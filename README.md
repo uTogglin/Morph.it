@@ -186,7 +186,15 @@ bun run cache:build   # optional: stores the list of formats, so the first start
 
 Then serve the folder `dist` at the root of a domain. `bun run preview` shows the result on your computer.
 
-`bun run desktop:start` builds and opens the desktop version with Electron. The files in [docker/](docker) come from the original project and haven't been adapted to the present addresses of the site.
+`bun run desktop:start` builds and opens the desktop version with Electron.
+
+With Docker, a finished image is at `ghcr.io/utogglin/morph.it`:
+
+```sh
+docker run -p 8080:80 ghcr.io/utogglin/morph.it:latest
+```
+
+Then open `http://localhost:8080`. `bun run docker` builds the image from the source instead.
 
 ## Built with
 
