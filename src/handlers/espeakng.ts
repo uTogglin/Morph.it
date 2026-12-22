@@ -2,7 +2,7 @@ import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 import { SimpleTTS } from "./espeakng.js/js/espeakng-simple.js";
-import { WaveFile } from "wavefile";
+import { buildWav } from "../utils/build-wav.ts";
 
 export class espeakngHandler implements FormatHandler {
   public name: string = "espeakng";
@@ -46,19 +46,20 @@ export class espeakngHandler implements FormatHandler {
   ): Promise<FileData[]> {
     const tts = await this.getTTS();
     return Promise.all(inputFiles.map(async(file) => {
-      const audio = await new Promise<AudioBuffer>(resolve => {
-        tts.speak(new TextDecoder().decode(file.bytes), (audio: Float32Array, sampleRate: number) => {
-          resolve(SimpleTTS.createAudioBuffer(audio, tts.sampleRate) as AudioBuffer);
+      const samples = await new Promise<Float32Array>((resolve, reject) => {
+        tts.speak(new TextDecoder().decode(file.bytes), (audio: Float32Array | null) => {
+          if (audio) resolve(audio);
+          else reject(new Error("eSpeak NG gave no audio"));
         })
       });
-      const samples = audio.getChannelData(0);
-      const wav = new WaveFile();
       // Increasing pitch doesn't seem to do anything, so instead we
       // decrease playback rate and increase playback sample rate
-      wav.fromScratch(1, tts.sampleRate * 1.4, "32f", samples);
       return {
         name: getBaseName(file.name)+".wav",
-        bytes: wav.toBuffer()
+        bytes: buildWav(
+          new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength),
+          Math.round(tts.sampleRate * 1.4), 1, 32, true
+        )
       }
     }))
   }

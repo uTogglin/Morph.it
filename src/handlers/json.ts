@@ -3,6 +3,7 @@ import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 import parseXML from "./envelope/parseXML.js";
 import * as yaml from "yaml";
+import { parse, unparse } from "papaparse";
 
 /// Converts things to JSON
 export class toJsonHandler implements FormatHandler {
@@ -13,6 +14,8 @@ export class toJsonHandler implements FormatHandler {
     CommonFormats.CSV.builder("csv").allowFrom(),
     CommonFormats.XML.builder("xml").allowFrom(),
     CommonFormats.YML.builder("yaml").allowFrom(),
+    CommonFormats.JSONL.builder("jsonl").allowFrom(),
+    CommonFormats.TSV.builder("tsv").allowFrom(),
     CommonFormats.JSON.supported("json", false, true, true)
   ];
 
@@ -30,30 +33,26 @@ export class toJsonHandler implements FormatHandler {
       const text = new TextDecoder().decode(file.bytes);
       let object: any;
       switch(inputFormat.mime) {
-        case "text/csv": {
-          const data = text.split(/\r?\n/).map(x => {
-            const arr = [...x.matchAll(/(?:(?:"(?:[^"]|"")*")|[^,]*)(?:,|$)/g)].map(([x]) => {
-              if(x.endsWith(","))
-                x = x.substring(0, x.length-1);
-              if(x.endsWith("\""))
-                x = x.substring(1, x.length-1);
-              return x;
-            });
-            arr.pop(); // remove empty final match that exists for some reason (I'm not good at regex)
-            return arr;
-          });
-          data.pop(); // remove empty end entry
-          const keys = data.shift() ?? [];
-          object = [];
-          for(const entry of data) {
-            let jsonEntry: any = {};
-            for(let i = 0; i < entry.length; i++) {
-              jsonEntry[i < keys.length ? keys[i] : `column${i+1}`] = entry[i];
-            }
-            object.push(jsonEntry);
+        case "text/csv":
+        case "text/tab-separated-values":
+          object = parse<Record<string, string>>(text, {
+            header: true,
+            // Undefined lets the parser tell commas, semicolons and tabs apart
+            delimiter: inputFormat.internal === "tsv" ? "\t" : undefined,
+            skipEmptyLines: true
+          }).data;
+          // Cells past the header row
+          for(const row of object) {
+            const extra = row.__parsed_extra as unknown as string[] | undefined;
+            if(!extra) continue;
+            delete row.__parsed_extra;
+            const width = Object.keys(row).length;
+            extra.forEach((cell, i) => row[`column${width+i+1}`] = cell);
           }
           break;
-        }
+        case "application/jsonl":
+          object = text.split("\n").filter(line => line.trim()).map(line => JSON.parse(line));
+          break;
         case "application/xml":
           object = parseXML(text);
           break;
@@ -80,6 +79,8 @@ export class fromJsonHandler {
     CommonFormats.CSV.builder("csv").allowTo(),
     CommonFormats.XML.builder("xml").allowTo(),
     CommonFormats.YML.builder("yaml").allowTo(),
+    CommonFormats.JSONL.builder("jsonl").allowTo(),
+    CommonFormats.TSV.builder("tsv").allowTo(),
     CommonFormats.JSON.supported("json", true, false)
   ];
 
@@ -97,49 +98,33 @@ export class fromJsonHandler {
       let object = JSON.parse(new TextDecoder().decode(file.bytes));
       let text = "";
       switch(outputFormat.mime) {
-        case "text/csv": {
-          let keys: string[] = [];
-          function csvEscape(str: string): string {
-            if(/[",\r\n]/.test(str))
-              return `"${str.replaceAll("\"", "\"\"")}"`;
-            return str;
-          }
+        case "text/csv":
+        case "text/tab-separated-values": {
           if(!Array.isArray(object)) {
-            // turn into array
-            let newObject: any = [];
-            for(const [k, v] of Object.entries(object)) {
-              if(v != null && typeof v == "object" && !Array.isArray(v)) {
-                (v as any)._key = k;
-                newObject.push(v);
-              }
-              else {
-                newObject.push({_key: k, _value: v});
-              }
-            }
-            object = newObject;
+            object = object === null || typeof object != "object" ? [object] :
+              Object.entries(object).map(([key, value]) => ({
+                _key: key,
+                ...(value && typeof value == "object" && !Array.isArray(value) ? value : { _value: value })
+              }));
           }
-          const keySet = new Set<string>();
-          for(const value of object) {
-            if(value === null || typeof value != "object" || Array.isArray(value)) {
-              keySet.add("_value");
-              continue;
-            }
-            for(const key of Object.keys(value)) {
-              if(!keySet.has(key))
-                keySet.add(key);
-            }
-          }
-          keys = [...keySet].sort();
-          text += keys.map(x => csvEscape(x)).join(",")+"\n";
-          for(const value of object) {
-            text += keys.map(key => {
-              if(value === null || typeof value != "object" || Array.isArray(value))
-                return key == "_value" ? value ?? "" : "";
-              return value[key] ?? "";
-            }).map(x => csvEscape(typeof x == "string" ? x : JSON.stringify(x))).join(",")+"\n";
+          const rows: Record<string, unknown>[] = object.map((row: any) => {
+            const cells = row && typeof row == "object" && !Array.isArray(row) ? row : { _value: row };
+            return Object.fromEntries(Object.entries(cells).map(([key, value]) =>
+              [key, value && typeof value == "object" ? JSON.stringify(value) : value]));
+          });
+          const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
+          if(columns.length) {
+            text = unparse(rows, {
+              columns,
+              delimiter: outputFormat.internal === "tsv" ? "\t" : ",",
+              newline: "\n"
+            }) + "\n";
           }
           break;
         }
+        case "application/jsonl":
+          text = (Array.isArray(object) ? object : [object]).map(row => JSON.stringify(row) + "\n").join("");
+          break;
         case "application/xml": {
           function xmlEscape(str: string): string {
             return str

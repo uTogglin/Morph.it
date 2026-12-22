@@ -28,7 +28,10 @@ export enum ScoringType {
 	SLIDER_HEAD,
 	SLIDER_TAIL,
 	BURST_SLIDER_HEAD,
-	BURST_SLIDER_ELEMENT
+	BURST_SLIDER_ELEMENT,
+	ARC_HEAD_ARC_TAIL,
+	CHAIN_HEAD_ARC_TAIL,
+	CHAIN_LINK_ARC_HEAD
 }
 
 export enum Saber {
@@ -44,6 +47,8 @@ export enum CutType {
 }
 
 export enum NoteColor {
+	/** Bombs */
+	NONE = -1,
 	LEFT = 0,
 	RIGHT = 1
 }
@@ -215,7 +220,7 @@ export class Replay {
 		function long(): BigInt {
 			const lower = int();
 			const upper = int();
-			return BigInt(upper)*BigInt("0x100000000") + BigInt(lower);
+			return BigInt(upper)*BigInt("0x100000000") + BigInt(lower >>> 0);
 		}
 
 		function float(): number {
@@ -233,7 +238,8 @@ export class Replay {
 		function string(): string {
 			const length = int();
 			pos += length;
-			return new TextDecoder().decode(new Uint8Array(data.buffer, pos-length, length));
+			if(length < 0 || pos > data.length) raise("Unexpected EOF");
+			return new TextDecoder().decode(data.subarray(pos-length, pos));
 		}
 		function vector(): Vector3 {
 			return new THREE.Vector3(float(), float(), float());
@@ -310,11 +316,14 @@ export class Replay {
 		this.notes = [];
 		const noteCount = int();
 		for(let i = 0; i < noteCount; i++) {
-			const id = int();
+			let id = int();
+			// Bombs have colour -1, which borrows from the digits above it
+			const isBomb = Math.floor(id/10)%10 === 9;
+			if(isBomb) id += 10;
 			const scoringType = Math.floor(id/10000);
 			const lineIndex = Math.floor(id/1000)%10;
 			const lineLayer = Math.floor(id/100)%10;
-			const color = Math.floor(id/10)%10 as NoteColor;
+			const color = isBomb ? NoteColor.NONE : Math.floor(id/10)%10 as NoteColor;
 			const cutDirection = id%10 as CutDirection;
 			const time = float();
 			const spawnTime = float();

@@ -40,7 +40,7 @@ const LOG_FREQUENCY = 5000;
 /** Yield to the browser event loop every this many iterations to stay responsive */
 const YIELD_EVERY = 4000;
 /** Hard cap on search iterations — avoids infinite hang when no route exists. */
-const MAX_SEARCH_ITERATIONS = 100_000;
+const MAX_SEARCH_ITERATIONS = 200_000;
 
 export interface Node {
     identifier: string;
@@ -93,6 +93,8 @@ export class TraversionGraph {
         { categories: ["text", "image", "audio"], cost: 15 }, // Text to audio through an image is likely not what the user wants
         { categories: ["image", "video", "audio"], cost: 10000 }, // Converting from image to audio through video is especially lossy
         { categories: ["audio", "video", "image"], cost: 10000 }, // Converting from audio to image through video is especially lossy
+        { categories: ["text", "image", "document"], cost: 1.2 }, // A picture of a page has no text left to select or edit
+        { categories: ["text", "image", "archive"], cost: 1.2 }, // Same: the archive would hold only a picture of the page
     ];
 
     public addCategoryChangeCost(from: string, to: string, cost: number, handler?: string, updateIfExists: boolean = true) : boolean {
@@ -160,7 +162,7 @@ export class TraversionGraph {
     /** Cached map of handler name → handler object for O(1) lookup */
     private handlerMap: Map<string, FormatHandler> = new Map();
     /** Cached map of handler-specific category change pairs */
-    private handlerPairsCache: Map<string, string> | null = null;
+    private handlerPairsCache: Map<string, Set<string>> | null = null;
 
     /**
      * Indexed category-change cost lookup.
@@ -179,12 +181,16 @@ export class TraversionGraph {
         }
     }
 
-    private getHandlerPairs(): Map<string, string> {
+    private getHandlerPairs(): Map<string, Set<string>> {
         if (!this.handlerPairsCache) {
-            this.handlerPairsCache = new Map<string, string>(
-                this.categoryChangeCosts.filter(c => c.handler)
-                .map(c => [`${c.from}->${c.to}`, c.handler] as [string, string])
-            );
+            this.handlerPairsCache = new Map();
+            for (const c of this.categoryChangeCosts) {
+                if (!c.handler) continue;
+                const key = `${c.from}->${c.to}`;
+                const names = this.handlerPairsCache.get(key) ?? new Set();
+                names.add(c.handler);
+                this.handlerPairsCache.set(key, names);
+            }
         }
         return this.handlerPairsCache;
     }
@@ -296,6 +302,15 @@ export class TraversionGraph {
 
         const handlerPairs = this.getHandlerPairs();
         const handlerLower = handler.toLowerCase();
+        // The text of a PDF beats text made from pictures of its pages
+        if (handlerLower === "pdftotext") return cost + (to.format.internal === "markdown" ? 1.1 : 0.1);
+
+        // Sound that only passes through QOA loses quality
+        if (handlerLower === "qoa-fu" && to.format.internal === "wav") cost += 1;
+
+        // FFmpeg keeps the animation, while cheaper steps only take the first frame
+        if (handlerLower === "ffmpeg" && from.format.mime === "image/gif" && to.format.mime === "image/webp") return cost;
+
         // Calculate category change cost using indexed map
         const fromCategory = from.format.category || from.format.mime.split("/")[0];
         const toCategory = to.format.category || to.format.mime.split("/")[0];
@@ -303,24 +318,18 @@ export class TraversionGraph {
             const fromCategories = Array.isArray(fromCategory) ? fromCategory : [fromCategory];
             const toCategories = Array.isArray(toCategory) ? toCategory : [toCategory];
             if (strictCategories) {
-                // Strict mode: penalise each hop proportionally to the number
-                // of category-change rules so the algorithm strongly prefers
-                // shorter paths.  Matching rules substitute their specific cost
-                // for the default, keeping category-aware weighting intact.
-                let totalCost = this.categoryChangeCosts.length * DEFAULT_CATEGORY_CHANGE_COST;
+                // Strict mode: every pair of different categories costs its
+                // matching rules, or the default when no rule matches.
                 for (const fc of fromCategories) {
                     for (const tc of toCategories) {
-                        const entries = this.categoryCostIndex.get(`${fc}->${tc}`);
-                        if (!entries) continue;
-                        for (const e of entries) {
-                            if (!e.handler || e.handler === handlerLower) {
-                                totalCost += e.cost - DEFAULT_CATEGORY_CHANGE_COST;
-                                break;
-                            }
-                        }
+                        if (fc === tc) continue;
+                        const rules = (this.categoryCostIndex.get(`${fc}->${tc}`) ?? [])
+                            .filter(e => !e.handler || e.handler === handlerLower);
+                        cost += rules.length
+                            ? rules.reduce((sum, e) => sum + e.cost, 0)
+                            : DEFAULT_CATEGORY_CHANGE_COST;
                     }
                 }
-                cost += totalCost;
             }
             else if (!fromCategories.some(c => toCategories.includes(c))) {
                 // Non-strict mode: find the minimum matching cost via indexed lookup
@@ -330,7 +339,7 @@ export class TraversionGraph {
                         const entries = this.categoryCostIndex.get(`${fc}->${tc}`);
                         if (!entries) continue;
                         for (const e of entries) {
-                            if ((!e.handler && handlerPairs.get(`${fc}->${tc}`) !== handlerLower)
+                            if ((!e.handler && !handlerPairs.get(`${fc}->${tc}`)?.has(handlerLower))
                                 || e.handler === handlerLower) {
                                 if (e.cost < minCost) minCost = e.cost;
                             }
@@ -438,6 +447,9 @@ export class TraversionGraph {
         let toIndex = this.nodeIndexMap.get(toIdentifier);
         if (fromIndex === undefined || toIndex === undefined) return []; // If either format is not in the graph, return empty array
         const toFormat = to.format;
+        // Pictures of a PDF come from its pages, not from its text
+        const skipsPdfText = toFormat.mime === "application/pdf" || [toFormat.category ?? toFormat.mime.split("/")[0]].flat()
+            .some(c => c === "image" || c === "video");
         const h0 = this.heuristic(from.format, toFormat);
         queue.add({index: fromIndex, cost: h0, gcost: 0, parent: null, edge: from, depth: 0, visitedBorder: 0});
         console.log(`Starting path search from ${from.format.mime}(${from.handler?.name}) to ${to.format.mime}(${to.handler?.name})`);
@@ -486,12 +498,20 @@ export class TraversionGraph {
                 continue;
             }
 
+            // A page with just a media player holds nothing to convert further, so it
+            // may only be the last step but one. Pages with a picture still get their turn.
+            const isPlayerPage = current.edge?.handler.name === "htmlEmbed"
+                && /^(audio|video)\//.test(current.parent?.edge?.format.mime ?? "");
+
             // Mark current node as visited
-            visitedMap.set(current.index, visitedCount++);
+            if (!isPlayerPage) visitedMap.set(current.index, visitedCount++);
             this.dispatchEvent("searching", TraversionGraph.reconstructPath(current));
 
             this.nodes[current.index].edges.forEach(edgeIndex => {
                 let edge = this.edges[edgeIndex];
+                if (isPlayerPage && (edge.to.index !== toIndex || edge.handler === "pandoc")) return;
+
+                if (skipsPdfText && edge.handler === "pdfToText") return;
 
                 // Multi-path: visited border check
                 const visitPos = visitedMap.get(edge.to.index);

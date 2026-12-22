@@ -1,4 +1,5 @@
 import CommonFormats, { Category } from "src/CommonFormats.ts";
+import { toUTF1, fromUTF1, toUTF7, fromUTF7, encodeUTF8Mod, decodeUTF8Mod, encodeUTFEBCDIC, decodeUTFEBCDIC } from "./xtencode/extraUTF.ts";
 import type { FormatHandler, FileData, FileFormat } from "../FormatHandler.ts";
 
 function hasPrefix(bytes: Uint8Array, prefix: number[]) {
@@ -36,10 +37,9 @@ function decodeUTF16(bytes: Uint8Array, littleEndian: boolean) {
 }
 
 function encodeUTF16(str: string, littleEndian: boolean, addBOM = false) {
-  // count code units
   const codepoints = Array.from(str);
-  // worst case 2 units per code point
-  const buf = new ArrayBuffer((codepoints.length * 2 + (addBOM ? 2 : 0)));
+  // A string's length already counts UTF-16 units, so emoji take two
+  const buf = new ArrayBuffer(str.length * 2 + (addBOM ? 2 : 0));
   const dv = new DataView(buf);
   let offset = 0;
   if (addBOM) {
@@ -101,6 +101,10 @@ const formats: FileFormat[] = [
   { name: "Plain Text (UTF-16 BE)",         format: "UTF-16 BE",         extension: "txt", mime: "text/plain; charset=UTF-16BE",          from: true,  to: true, internal: "utf16be", category: Category.TEXT, lossless: true },
   { name: "Plain Text (UTF-32 LE)",         format: "UTF-32 LE",         extension: "txt", mime: "text/plain; charset=UTF-32LE",          from: true,  to: true, internal: "utf32le", category: Category.TEXT, lossless: true },
   { name: "Plain Text (UTF-32 BE)",         format: "UTF-32 BE",         extension: "txt", mime: "text/plain; charset=UTF-32BE",          from: true,  to: true, internal: "utf32be", category: Category.TEXT, lossless: true },
+  CommonFormats.TEXT_UTF1.supported("utf1", true, true, true),
+  CommonFormats.TEXT_UTF7.supported("utf7", true, true, true),
+  CommonFormats.TEXT_UTF8_MOD.supported("utf8Mod", true, true, true),
+  CommonFormats.TEXT_UTF_EBCDIC.supported("utfebcdic", true, true, true),
 ];
 
 export default class TextEncodingHandler implements FormatHandler {
@@ -117,7 +121,7 @@ export default class TextEncodingHandler implements FormatHandler {
 
       // Determine input encoding: prefer inputFormat.internal when present
       const inf = inputFormat.internal;
-      if (inf === "txt" || inf === "utf8NB") {
+      if (inf === "utf8NB") {
         text = decodeUsingTextDecoder(inBytes, "utf-8");
       } else if (inf === "utf8WB") {
         text = decodeUsingTextDecoder(inBytes.subarray(3), "utf-8");
@@ -129,6 +133,14 @@ export default class TextEncodingHandler implements FormatHandler {
         text = decodeUTF32(inBytes, true);
       } else if (inf === "utf32be") {
         text = decodeUTF32(inBytes, false);
+      } else if (inf === "utf1") {
+        text = fromUTF1(inBytes);
+      } else if (inf === "utf7") {
+        text = fromUTF7(inBytes);
+      } else if (inf === "utf8Mod") {
+        text = decodeUTF8Mod(inBytes);
+      } else if (inf === "utfebcdic") {
+        text = decodeUTFEBCDIC(inBytes);
       } else {
         // Try BOM detection
         if (hasPrefix(inBytes, [0xEF, 0xBB, 0xBF])) {
@@ -141,6 +153,14 @@ export default class TextEncodingHandler implements FormatHandler {
           text = decodeUTF16(inBytes.subarray(2), true);
         } else if (hasPrefix(inBytes, [0xFE, 0xFF])) {
           text = decodeUTF16(inBytes.subarray(2), false);
+        } else if (hasPrefix(inBytes, [0xF7, 0x64, 0x4C])) {
+          text = fromUTF1(inBytes.subarray(3));
+        } else if (hasPrefix(inBytes, [0x2B, 0x2F, 0x76]) && [0x38, 0x39, 0x2B, 0x2F].includes(inBytes[3])) {
+          text = fromUTF7(inBytes);
+        } else if (hasPrefix(inBytes, [0xF1, 0xBF, 0xB7, 0xBF])) {
+          text = decodeUTF8Mod(inBytes.subarray(4));
+        } else if (hasPrefix(inBytes, [0xDD, 0x73, 0x66, 0x73])) {
+          text = decodeUTFEBCDIC(inBytes.subarray(4));
         } else {
           // default to utf-8
           text = decodeUsingTextDecoder(inBytes, "utf-8");
@@ -181,6 +201,14 @@ export default class TextEncodingHandler implements FormatHandler {
         outBytes = encodeUTF32(text, true, true);
       } else if (outf === "utf32be") {
         outBytes = encodeUTF32(text, false, true);
+      } else if (outf === "utf1") {
+        outBytes = toUTF1(text);
+      } else if (outf === "utf7") {
+        outBytes = toUTF7(text, { asBytes: true });
+      } else if (outf === "utf8Mod") {
+        outBytes = encodeUTF8Mod(text);
+      } else if (outf === "utfebcdic") {
+        outBytes = encodeUTFEBCDIC(text);
       } else {
         outBytes = new TextEncoder().encode(text);
       }

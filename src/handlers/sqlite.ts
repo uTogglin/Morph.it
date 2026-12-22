@@ -84,7 +84,10 @@ class sqlite3Handler implements FormatHandler {
             for (const table of this.getTables(db)) {
                 const stmt = db.prepare(`SELECT * FROM "${table.replace(/"/g, '""')}"`);
                 const csvEscape = (val: any): string => {
-                  const s = String(val ?? '');
+                  // BLOBs as hex, not as a list of decimal numbers
+                  const s = val instanceof Uint8Array
+                    ? Array.from(val, b => b.toString(16).padStart(2, "0")).join("")
+                    : String(val ?? '');
                   return /[,"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
                 };
                 let csvStr = stmt.getColumnNames().map(csvEscape).join(",") + "\n";

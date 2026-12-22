@@ -1,71 +1,43 @@
 import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
-import { canvasToBytes } from "../utils/canvas-to-bytes.ts";
-import { getBaseName } from "../utils/file-utils.ts";
 
-import type { GLTF } from "three/addons/loaders/GLTFLoader.js";
-
+/** 3D models: renders them to a picture or saves them in another model format */
 class threejsHandler implements FormatHandler {
 
   public name: string = "threejs";
-  public supportedFormats = [
-    {
-      name: "GL Transmission Format Binary",
-      format: "glb",
-      extension: "glb",
-      mime: "model/gltf-binary",
-      from: true,
-      to: false,
-      internal: "glb",
-      category: "model"
-    },
-    {
-      name: "GL Transmission Format",
-      format: "gltf",
-      extension: "gltf",
-      mime: "model/gltf+json",
-      from: true,
-      to: false,
-      internal: "glb",
-      category: "model"
-    },
-    {
-      name: "Waveform OBJ",
-      format: "obj",
-      extension: "obj",
-      mime: "model/obj",
-      from: true,
-      to: false,
-      internal: "obj",
-      category: "model",
-    },
+  public supportedFormats: FileFormat[] = [
+    CommonFormats.GLB.builder("glb").allowFrom().allowTo(),
+    CommonFormats.GLTF.builder("gltf").allowFrom(),
+    CommonFormats.OBJ.builder("obj").allowFrom().allowTo(),
+    CommonFormats.STL.builder("stl").allowFrom().allowTo(),
+    CommonFormats.PLY.builder("ply").allowFrom().allowTo(),
+    CommonFormats.FBX.builder("fbx").allowFrom(),
+    CommonFormats.DAE.builder("dae").allowFrom(),
+    CommonFormats.THREEMF.builder("3mf").allowFrom(),
+    CommonFormats.USDZ.builder("usdz").allowFrom(),
+    CommonFormats.USDA.builder("usda").allowFrom(),
+    CommonFormats.USDC.builder("usdc").allowFrom(),
+    CommonFormats.USD.builder("usd").allowFrom(),
+    CommonFormats.VRML.builder("vrml").allowFrom(),
+    CommonFormats.THREEDS.builder("3ds").allowFrom(),
+    CommonFormats.AMF.builder("amf").allowFrom(),
+    CommonFormats.KMZ.builder("kmz").allowFrom(),
+    CommonFormats.VOX.builder("vox").allowFrom(),
+    CommonFormats.MD2.builder("md2").allowFrom(),
+    CommonFormats.PCD.builder("pcd").allowFrom(),
+    CommonFormats.XYZ.builder("xyz").allowFrom(),
     CommonFormats.PNG.supported("png", false, true),
     CommonFormats.JPEG.supported("jpeg", false, true),
     CommonFormats.WEBP.supported("webp", false, true)
   ];
   public ready: boolean = false;
 
-  private THREE!: typeof import("three");
-  private GLTFLoader!: typeof import("three/addons/loaders/GLTFLoader.js").GLTFLoader;
-  private OBJLoader!: typeof import("three/addons/loaders/OBJLoader.js").OBJLoader;
-
-  private scene!: import("three").Scene;
-  private camera!: import("three").PerspectiveCamera;
-  private renderer!: import("three").WebGLRenderer;
+  // three.js and its loaders are large, so they load with the first conversion
+  private converter?: import("./threejs/models.ts").ModelConverter;
 
   async init () {
-    const THREE = await import("three");
-    const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
-    const { OBJLoader } = await import("three/addons/loaders/OBJLoader.js");
-
-    this.THREE = THREE;
-    this.GLTFLoader = GLTFLoader;
-    this.OBJLoader = OBJLoader;
-
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(90, 16 / 9, 0.1, 4096);
-    this.renderer = new THREE.WebGLRenderer();
-    this.renderer.setSize(960, 540);
+    const { ModelConverter } = await import("./threejs/models.ts");
+    this.converter = new ModelConverter();
     this.ready = true;
   }
 
@@ -74,51 +46,11 @@ class threejsHandler implements FormatHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+    if (!this.converter) throw new Error("Handler not initialized.");
     const outputFiles: FileData[] = [];
-
-    for (const inputFile of inputFiles) {
-
-      const blob = new Blob([inputFile.bytes as BlobPart]);
-      const url = URL.createObjectURL(blob);
-
-      const THREE = this.THREE;
-      let object: import("three").Group<import("three").Object3DEventMap>;
-
-      switch (inputFormat.internal) {
-        case "glb": {
-          const gltf: GLTF = await new Promise((resolve, reject) => {
-            const loader = new this.GLTFLoader();
-            loader.load(url, resolve, undefined, reject);
-          });
-          object = gltf.scene;
-          break;
-        }
-        case "obj":
-          object = await new Promise((resolve, reject) => {
-            const loader = new this.OBJLoader();
-            loader.load(url, resolve, undefined, reject);
-          });
-          break;
-        default:
-          throw new Error("Invalid input format");
-      }
-      URL.revokeObjectURL(url);
-
-      const bbox = new THREE.Box3().setFromObject(object);
-      bbox.getCenter(this.camera.position);
-      this.camera.position.z = bbox.max.z * 2;
-
-      this.scene.background = new THREE.Color(0x424242);
-      this.scene.add(object);
-      this.renderer.render(this.scene, this.camera);
-      this.scene.remove(object);
-
-      const bytes = await canvasToBytes(this.renderer.domElement, outputFormat.mime);
-      const name = getBaseName(inputFile.name) + "." + outputFormat.extension;
-      outputFiles.push({ bytes, name });
-
+    for (const file of inputFiles) {
+      outputFiles.push(await this.converter.convert(file, inputFormat, outputFormat));
     }
-
     return outputFiles;
   }
 

@@ -1,6 +1,7 @@
 import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
+import { hasOnlyPlayers } from "../utils/only-players.ts";
 import { imageToText, rgbaToGrayscale } from "./image-to-txt/src/convert.ts";
 
 class canvasToBlobHandler implements FormatHandler {
@@ -14,7 +15,11 @@ class canvasToBlobHandler implements FormatHandler {
     CommonFormats.AVIF.supported("avif", true, true),
     CommonFormats.GIF.supported("gif", true, false),
     CommonFormats.SVG.supported("svg", true, false),
-    CommonFormats.TEXT.supported("text", true, true)
+    CommonFormats.TEXT.supported("text", true, true),
+    // Every browser reads these itself, which saves loading ImageMagick.
+    // Last, because the order sets how much each output is preferred
+    CommonFormats.ICO.supported("ico", true, false),
+    CommonFormats.BMP.supported("bmp", true, false)
   ];
 
   #canvas?: HTMLCanvasElement;
@@ -36,6 +41,11 @@ class canvasToBlobHandler implements FormatHandler {
 
     if (!this.#canvas || !this.#ctx) {
       throw new Error("Handler not initialized.");
+    }
+
+    // A canvas only sees the first frame, so leave possible animations to others
+    if (inputFormat.internal === "gif" && outputFormat.internal === "webp") {
+      throw new Error("This would lose the animation.");
     }
 
     const outputFiles: FileData[] = [];
@@ -80,6 +90,9 @@ class canvasToBlobHandler implements FormatHandler {
         // For SVG, convert to data URL to avoid "Tainted canvases may not be exported" error
         let base64 = '';
         if (inputFormat.mime === "image/svg+xml") {
+          if (hasOnlyPlayers(new TextDecoder().decode(inputFile.bytes))) {
+            throw new Error("Audio and video don't show in a picture.");
+          }
           let binary = '';
           const svgBytes = inputFile.bytes;
           const chunkSize = 8192;

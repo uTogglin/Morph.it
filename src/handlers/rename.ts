@@ -16,10 +16,11 @@ function renameHandler(name: string, formats: FileFormat[]): FormatHandler {
       inputFormat: FileFormat,
       outputFormat: FileFormat
     ): Promise<FileData[]> {
-      return inputFiles.map(file => {
-        file.name = getBaseName(file.name) + "." + outputFormat.extension;
-        return file;
-      });
+      // Copies: these objects are also the user's own input files
+      return inputFiles.map(file => ({
+        ...file,
+        name: getBaseName(file.name) + "." + outputFormat.extension,
+      }));
     }
   };
 }

@@ -94,7 +94,7 @@ class envelopeHandler implements FormatHandler {
 
     for (const inputFile of inputFiles) {
       const parsedContent = sanitizeHtml(await parser(inputFile.bytes));
-      const html = `<div style="background: #fff">
+      const html = `<meta charset="utf-8"><div style="background: #fff">
         ${parsedContent}
       </div>`;
       const bytes = encoder.encode(html);

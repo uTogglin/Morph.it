@@ -28,6 +28,7 @@ export function buildWav(
   sampleRate: number,
   channels: number,
   bitsPerSample: number = 16,
+  float: boolean = false,
 ): Uint8Array {
   const blockAlign = channels * (bitsPerSample / 8);
   const byteRate = sampleRate * blockAlign;
@@ -42,7 +43,7 @@ export function buildWav(
   writeString("WAVE");
   writeString("fmt ");
   view.setUint32(p, 16, true); p += 4;
-  view.setUint16(p, 1, true); p += 2; // PCM format
+  view.setUint16(p, float ? 3 : 1, true); p += 2; // IEEE float or PCM format
   view.setUint16(p, channels, true); p += 2;
   view.setUint32(p, sampleRate, true); p += 4;
   view.setUint32(p, byteRate, true); p += 4;

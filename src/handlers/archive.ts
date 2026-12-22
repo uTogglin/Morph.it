@@ -5,29 +5,29 @@ import { cdnUrlPreload, cdnUrlSync } from "../cdn.ts";
 
 /**
  * Builds a POSIX ustar TAR archive from an array of FileData entries.
+ * Paths over 100 bytes get a GNU long name entry. A name ending in "/" is a folder.
  */
-export async function createTar(files: FileData[]): Promise<Uint8Array> {
+export async function createTar(files: (FileData & { mode?: number, mtime?: number })[]): Promise<Uint8Array> {
   const BLOCK = 512;
   const blocks: Uint8Array[] = [];
   const enc = new TextEncoder();
 
   const writeField = (buf: Uint8Array, value: string, offset: number, size: number) => {
-    const bytes = enc.encode(value.slice(0, size));
+    const bytes = enc.encode(value).subarray(0, size);
     buf.set(bytes, offset);
   };
 
-  for (let _i = 0; _i < files.length; _i++) {
-    const file = files[_i];
+  const addEntry = (name: string, bytes: Uint8Array, type: string, mode: number, mtime: number) => {
     const header = new Uint8Array(BLOCK);
 
-    writeField(header, file.name, 0, 100);                                                   // name
-    writeField(header, "0000644\0", 100, 8);                                                 // mode
+    writeField(header, name, 0, 100);                                                   // name
+    writeField(header, (mode & 0o7777).toString(8).padStart(7, "0") + "\0", 100, 8);          // mode
     writeField(header, "0000000\0", 108, 8);                                                 // uid
     writeField(header, "0000000\0", 116, 8);                                                 // gid
-    writeField(header, file.bytes.length.toString(8).padStart(11, "0") + "\0", 124, 12);    // size
-    writeField(header, Math.floor(Date.now() / 1000).toString(8).padStart(11, "0") + "\0", 136, 12); // mtime
+    writeField(header, bytes.length.toString(8).padStart(11, "0") + "\0", 124, 12);    // size
+    writeField(header, Math.floor(mtime / 1000).toString(8).padStart(11, "0") + "\0", 136, 12); // mtime
     header.fill(0x20, 148, 156);                                                             // checksum placeholder (spaces)
-    header[156] = 0x30;                                                                      // type '0' = regular file
+    writeField(header, type, 156, 1);                                                        // type
     writeField(header, "ustar", 257, 6);                                                     // magic
     writeField(header, "00", 263, 2);                                                        // version
 
@@ -39,10 +39,18 @@ export async function createTar(files: FileData[]): Promise<Uint8Array> {
     blocks.push(header);
 
     // File data padded to 512-byte boundary
-    const padded = Math.ceil(file.bytes.length / BLOCK) * BLOCK;
+    const padded = Math.ceil(bytes.length / BLOCK) * BLOCK;
     const data = new Uint8Array(padded);
-    data.set(file.bytes);
+    data.set(bytes);
     blocks.push(data);
+  };
+
+  for (let _i = 0; _i < files.length; _i++) {
+    const { name, bytes, mtime = Date.now() } = files[_i];
+    const isDir = name.endsWith("/");
+    const longName = enc.encode(name + "\0");
+    if (longName.length > 101) addEntry("././@LongLink", longName, "L", 0, 0);
+    addEntry(name, bytes, isDir ? "5" : "0", files[_i].mode ?? (isDir ? 0o755 : 0o644), mtime);
 
     if (_i % 10 === 9) {
       await new Promise(r => requestAnimationFrame(r));

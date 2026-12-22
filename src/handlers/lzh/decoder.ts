@@ -15,6 +15,9 @@ export interface LHAFile {
   data: Uint8Array;
 }
 
+/** A file we can't unpack in an archive that isn't damaged: skipping it would lose it silently */
+class UnsupportedEntryError extends Error {}
+
 export class LZHDecoder {
   private data: Uint8Array;
   private offset: number = 0;
@@ -71,7 +74,8 @@ export class LZHDecoder {
   }
 
   /**
-   * Parse LHA archive and extract all files
+   * Parse LHA archive and extract all files. A damaged archive gives the files
+   * before the damage, or throws if there are none.
    */
   public extractAll(): LHAFile[] {
     const files: LHAFile[] = [];
@@ -82,7 +86,8 @@ export class LZHDecoder {
         if (!file) break;
         files.push(file);
       } catch (e) {
-        console.warn("Error reading header:", e);
+        if (!files.length || e instanceof UnsupportedEntryError) throw e;
+        console.warn(`Archive is damaged, only got the first ${files.length} file(s):`, e);
         break;
       }
     }
@@ -108,9 +113,7 @@ export class LZHDecoder {
     
     // Validate method string
     if (!method.startsWith('-lh') && !method.startsWith('-lz') && method !== '-lhd-') {
-      console.warn(`Unknown compression method: ${method}`);
-      // Try to skip this entry
-      return null;
+      throw new Error("Invalid LZH entry header.");
     }
     
     // Read compressed size
@@ -120,9 +123,8 @@ export class LZHDecoder {
     const originalSize = this.readDWord();
     
     // Sanity check sizes
-    if (compressedSize > this.data.length || originalSize > 100 * 1024 * 1024) {
-      console.warn(`Suspicious file sizes: compressed=${compressedSize}, original=${originalSize}`);
-      return null;
+    if (originalSize > 100 * 1024 * 1024) {
+      throw new UnsupportedEntryError(`LZH entry is too large (${originalSize} bytes).`);
     }
     
     // Read timestamp (MS-DOS format)
@@ -169,8 +171,7 @@ export class LZHDecoder {
 
     // Read compressed data
     if (this.offset + compressedSize > this.data.length) {
-      console.warn(`Compressed data extends beyond file bounds: need ${compressedSize} bytes, only ${this.data.length - this.offset} available`);
-      return null;
+      throw new Error(`Compressed data extends beyond file bounds: need ${compressedSize} bytes, only ${this.data.length - this.offset} available`);
     }
     
     const compressedData = this.readBytes(compressedSize);
@@ -191,8 +192,7 @@ export class LZHDecoder {
       // Directory entry
       decompressedData = new Uint8Array(0);
     } else {
-      console.warn(`Unsupported compression method: ${method}`);
-      decompressedData = compressedData; // Return as-is
+      throw new UnsupportedEntryError(`Unsupported LZH compression method: ${method}`);
     }
 
     // Sanitize filename to ensure it's valid UTF-8 without null bytes

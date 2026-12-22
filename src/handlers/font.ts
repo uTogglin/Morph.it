@@ -2,7 +2,7 @@ import { Font, Glyph, Path, parse } from "opentype.js";
 import { SVGPathData } from "svg-pathdata";
 import { compress, decompress} from 'woff2-encoder';
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
-import { getBaseName } from "../utils/file-utils.ts";
+import { getBaseName, exactBuffer } from "../utils/file-utils.ts";
 import CommonFormats from 'src/CommonFormats.ts';
 
 function escapeHtml(str: string) {
@@ -16,10 +16,46 @@ function escapeHtml(str: string) {
   return str.replace(/[&<>"'\n]/g, match => map.get(match)!);
 }
 
+const DEMO_FONT_SIZE = 32;
+const DEMO_LINES = [
+  { text: "The quick brown fox jumps over the lazy dog.", y: 32 },
+  { text: "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz", y: 96 },
+  { text: "0123456789 !@#$%^&*() -=_+[]{};':\",./<>?\\|`~", y: 144 },
+];
+
+/** opentype.js 2 keeps the names per platform */
+function fontName(font: Font, key: "fontFamily" | "fullName"): string {
+  const names = font.names as any;
+  for (const group of [names.windows, names.macintosh, names.unicode, names]) {
+    const name = group?.[key];
+    if (name) return name.en || Object.values(name)[0] as string;
+  }
+  return "ConvertedFont";
+}
+
+function parseFont(bytes: Uint8Array): Font {
+  try {
+    return parse(exactBuffer(bytes));
+  } catch (e) {
+    // It can't read every colour table (Segoe UI Emoji, for one). Only the shapes matter here, so hide those.
+    const copy = bytes.slice();
+    const tableCount = copy[4] << 8 | copy[5];
+    let hidden = false;
+    for (let offset = 12; offset < 12 + tableCount * 16 && offset + 16 <= copy.length; offset += 16) {
+      const tag = String.fromCharCode(...copy.subarray(offset, offset + 4));
+      if (tag !== "COLR" && tag !== "CPAL") continue;
+      copy[offset] = 0x78; // "x"
+      hidden = true;
+    }
+    if (!hidden) throw e;
+    return parse(copy.buffer);
+  }
+}
+
 function sfntToSvg(inputFile: FileData, encoder: TextEncoder) {
-  const font = parse(inputFile.bytes.buffer);
+  const font = parseFont(inputFile.bytes);
   const unitsPerEm = font.unitsPerEm;
-  const family = escapeHtml(font.names.fontFamily?.en || "ConvertedFont");
+  const family = escapeHtml(fontName(font, "fontFamily"));
 
   const glyphElements: string[] = [];
 
@@ -50,10 +86,22 @@ function sfntToSvg(inputFile: FileData, encoder: TextEncoder) {
     }
   }
 
+  // Browsers can't show SVG fonts, so the demo text is drawn as outlines
+  const demoPaths = DEMO_LINES.map(({ y, text }) => {
+    let x = DEMO_FONT_SIZE;
+    const parts: string[] = [];
+    for (const char of text) {
+      const glyph = font.charToGlyph(char);
+      parts.push(glyph.getPath(x, y, DEMO_FONT_SIZE).toPathData(3));
+      x += (glyph.advanceWidth || 0) / unitsPerEm * DEMO_FONT_SIZE;
+    }
+    return `<path d="${parts.join("")}" fill="black"/>`;
+  });
+
   // write svg font data & give a little demonstration of the font so that the SVG image isnt empty (and thus can [kind-of] be converted to things such as png, jpeg, etc)
-  const svgFont = `<svg xmlns="http://www.w3.org/2000/svg" width="${alphabetStringWidth / unitsPerEm * 2 + 4}em" height="10em">
+  const svgFont = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.ceil((alphabetStringWidth / unitsPerEm + 2) * DEMO_FONT_SIZE)}" height="160">
   <defs>
-    <font id="${escapeHtml(font.names.fullName?.en || "ConvertedFont")}"
+    <font id="${escapeHtml(fontName(font, "fullName"))}"
         horiz-adv-x="${unitsPerEm}">
       <font-face
           font-family="${family}"
@@ -66,23 +114,7 @@ function sfntToSvg(inputFile: FileData, encoder: TextEncoder) {
     </font>
   </defs>
 
-  <style>
-    text {
-      font-family: "${family}";
-      font-size: 2em;
-      fill: black;
-    }
-  </style>
-
-  <text x="1em" y="1em">
-    The quick brown fox jumps over the lazy dog.
-  </text>
-  <text x="1em" y="3em">
-    ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz
-  </text>
-  <text x="1em" y="4.5em">
-    0123456789 !@#$%^&amp;*() -=_+[]{};&apos;:&quot;,./&lt;&gt;?\\|\`~
-  </text>
+  ${demoPaths.join("\n  ")}
 </svg>`;
       
   const name = getBaseName(inputFile.name) + ".svg";
@@ -169,7 +201,7 @@ function svgToOtf(inputFile: FileData, decoder: TextDecoder) {
 
     glyphs.push(
       new Glyph({
-        name: glyphName ?? `uni${unicode.toString(16).toUpperCase()}`,
+        name: glyphName || `uni${unicode.toString(16).toUpperCase()}`,
         unicode,
         advanceWidth,
         path
@@ -192,20 +224,34 @@ function svgToOtf(inputFile: FileData, decoder: TextDecoder) {
   return { bytes, name };
 }
 
+function fontToOtfBytes(font: Font): Uint8Array {
+  try {
+    return new Uint8Array(font.toArrayBuffer());
+  } catch (e) {
+    // opentype.js can't write every kind of glyph substitution, so go without
+    if (!font.tables.gsub) throw e;
+    delete font.tables.gsub;
+    return new Uint8Array(font.toArrayBuffer());
+  }
+}
+
 // opentype.js only supports writing CFF (OTF)
 // this hangs on some woff2 font files; for some reason, opentype.js thinks that the tables array is massive (>200k items) when dealing with certain files
 // to replicate, use DroidSansFallback.woff2 (found at https://github.com/GodotEngine/Godot/tree/master/thirdparty/fonts/DroidSansFallback.woff2) as input and select OTF as file output type
 function sfntToOtf(inputFile: FileData) {
-  const font = parse(inputFile.bytes.buffer);
-  const bytes = new Uint8Array(font.toArrayBuffer());
+  const font = parseFont(inputFile.bytes);
+  const bytes = fontToOtfBytes(font);
   const name = getBaseName(inputFile.name) + ".otf";
 
   return { bytes, name };
 }
 
 async function sfntToWoff2(inputFile: FileData): Promise<FileData> {
-  const font = parse(inputFile.bytes.buffer);
-  const sfnt = new Uint8Array(font.toArrayBuffer());
+  // TTF and OTF only need compressing, which keeps every table intact
+  const isWoff = String.fromCharCode(...inputFile.bytes.subarray(0, 4)) === "wOFF";
+  const sfnt = isWoff
+    ? fontToOtfBytes(parseFont(inputFile.bytes))
+    : inputFile.bytes;
 
   const bytes = await compress(sfnt);
 

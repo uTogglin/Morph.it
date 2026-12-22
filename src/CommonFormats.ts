@@ -12,7 +12,8 @@ export const Category = {
     SPREADSHEET: "spreadsheet",
     PRESENTATION: "presentation",
     FONT: "font",
-    CODE: "code"
+    CODE: "code",
+    MODEL: "model"
 }
 
 /**
@@ -379,6 +380,482 @@ const CommonFormats = {
         "typ",
         "text/typst",
         [Category.DOCUMENT, Category.TEXT]
+    ),
+    BRUH: new FormatDefinition(
+        "BRUH Image",
+        "bruh",
+        "bruh",
+        "image/x-bruh",
+        Category.IMAGE
+    ),
+    MC_LANG: new FormatDefinition(
+        "Minecraft Language Localization File",
+        "minecraft-lang",
+        "lang",
+        "text/plain",
+        Category.TEXT
+    ),
+    KRA: new FormatDefinition(
+        "Krita Raster Archive (KRA)",
+        "kra",
+        "kra",
+        "application/x-krita",
+        Category.ARCHIVE
+    ),
+    KRZ: new FormatDefinition(
+        "Krita Raster Archive (krz)",
+        "krz",
+        "krz",
+        "application/x-krita",
+        Category.ARCHIVE
+    ),
+    OBJ: new FormatDefinition(
+        "Wavefront OBJ",
+        "obj",
+        "obj",
+        "model/obj",
+        Category.MODEL
+    ),
+    BBMODEL: new FormatDefinition(
+        "Blockbench Project",
+        "bbmodel",
+        "bbmodel",
+        "application/json",
+        Category.MODEL
+    ),
+    BRARCHIVE: new FormatDefinition(
+        "Minecraft Bedrock Archive",
+        "brarchive",
+        "brarchive",
+        "image/x-brarchive",
+        Category.ARCHIVE
+    ),
+    GMD: new FormatDefinition(
+        "GDShare Level",
+        "gmd",
+        "gmd",
+        "application/x-gmd+xml",
+        Category.DATA
+    ),
+    GMD2: new FormatDefinition(
+        "GDShare Level Archive",
+        "gmd2",
+        "gmd2",
+        "application/x-gmd2+zip",
+        [Category.ARCHIVE, Category.DATA]
+    ),
+    GDLVL: new FormatDefinition(
+        "Geometry Dash Level",
+        "gdlvl",
+        "gdlvl",
+        "application/x-gdlvl",
+        Category.DATA
+    ),
+    SVGZ: new FormatDefinition(
+        "Compressed Scalable Vector Graphics",
+        "svgz",
+        "svgz",
+        "image/svg+xml",
+        Category.ARCHIVE
+    ),
+    S16LE: new FormatDefinition(
+        "PCM signed 16-bit little-endian",
+        "s16le",
+        "s16le",
+        "audio/s16le",
+        Category.AUDIO
+    ),
+    U8: new FormatDefinition(
+        "PCM unsigned 8-bit",
+        "u8",
+        "u8",
+        "audio/u8",
+        Category.AUDIO
+    ),
+    S24LE: new FormatDefinition(
+        "PCM signed 24-bit little-endian",
+        "s24le",
+        "s24le",
+        "audio/s24le",
+        Category.AUDIO
+    ),
+    S32LE: new FormatDefinition(
+        "PCM signed 32-bit little-endian",
+        "s32le",
+        "s32le",
+        "audio/s32le",
+        Category.AUDIO
+    ),
+    F32LE: new FormatDefinition(
+        "PCM 32-bit floating-point little-endian",
+        "f32le",
+        "f32le",
+        "audio/f32le",
+        Category.AUDIO
+    ),
+    F64LE: new FormatDefinition(
+        "PCM 64-bit floating-point little-endian",
+        "f64le",
+        "f64le",
+        "audio/f64le",
+        Category.AUDIO
+    ),
+    S8: new FormatDefinition(
+        "PCM signed 8-bit",
+        "s8",
+        "s8",
+        "audio/s8",
+        Category.AUDIO
+    ),
+    U16LE: new FormatDefinition(
+        "PCM unsigned 16-bit little-endian",
+        "u16le",
+        "u16le",
+        "audio/u16le",
+        Category.AUDIO
+    ),
+    U24LE: new FormatDefinition(
+        "PCM unsigned 24-bit little-endian",
+        "u24le",
+        "u24le",
+        "audio/u24le",
+        Category.AUDIO
+    ),
+    U32LE: new FormatDefinition(
+        "PCM unsigned 32-bit little-endian",
+        "u32le",
+        "u32le",
+        "audio/u32le",
+        Category.AUDIO
+    ),
+    S16BE: new FormatDefinition(
+        "PCM signed 16-bit big-endian",
+        "s16be",
+        "s16be",
+        "audio/s16be",
+        Category.AUDIO
+    ),
+    S24BE: new FormatDefinition(
+        "PCM signed 24-bit big-endian",
+        "s24be",
+        "s24be",
+        "audio/s24be",
+        Category.AUDIO
+    ),
+    S32BE: new FormatDefinition(
+        "PCM signed 32-bit big-endian",
+        "s32be",
+        "s32be",
+        "audio/s32be",
+        Category.AUDIO
+    ),
+    F32BE: new FormatDefinition(
+        "PCM 32-bit floating-point big-endian",
+        "f32be",
+        "f32be",
+        "audio/f32be",
+        Category.AUDIO
+    ),
+    F64BE: new FormatDefinition(
+        "PCM 64-bit floating-point big-endian",
+        "f64be",
+        "f64be",
+        "audio/f64be",
+        Category.AUDIO
+    ),
+    U16BE: new FormatDefinition(
+        "PCM unsigned 16-bit big-endian",
+        "u16be",
+        "u16be",
+        "audio/u16be",
+        Category.AUDIO
+    ),
+    U24BE: new FormatDefinition(
+        "PCM unsigned 24-bit big-endian",
+        "u24be",
+        "u24be",
+        "audio/u24be",
+        Category.AUDIO
+    ),
+    U32BE: new FormatDefinition(
+        "PCM unsigned 32-bit big-endian",
+        "u32be",
+        "u32be",
+        "audio/u32be",
+        Category.AUDIO
+    ),
+    ICS: new FormatDefinition(
+        "iCalendar",
+        "ics",
+        "ics",
+        "text/calendar",
+        Category.DATA
+    ),
+    VECTORDRAWABLE: new FormatDefinition(
+        "Android Vector Drawable",
+        "vectordrawable",
+        "xml",
+        "application/xml",
+        [Category.IMAGE, Category.VECTOR]
+    ),
+    ELF: new FormatDefinition(
+        "x86-64 Linux Executable and Linkable Format",
+        "elf",
+        "elf",
+        "application/x-elf",
+        Category.CODE
+    ),
+    WASM: new FormatDefinition(
+        "WebAssembly Binary (Wasm)",
+        "wasm",
+        "wasm",
+        "application/wasm",
+        Category.CODE
+    ),
+    OM_PUZZLE: new FormatDefinition(
+        "Opus Magnum puzzle",
+        "puzzle",
+        "puzzle",
+        "application/x-opus-magnum-puzzle",
+        Category.DATA
+    ),
+    OM_MOLECULE: new FormatDefinition(
+        "Opus Magnum molecule",
+        "molecule",
+        "molecule",
+        "application/x-opus-magnum-molecule",
+        Category.DATA
+    ),
+    GLB: new FormatDefinition(
+        "GL Transmission Format Binary",
+        "glb",
+        "glb",
+        "model/gltf-binary",
+        Category.MODEL
+    ),
+    GLTF: new FormatDefinition(
+        "GL Transmission Format",
+        "gltf",
+        "gltf",
+        "model/gltf+json",
+        Category.MODEL
+    ),
+    STL: new FormatDefinition(
+        "Stereolithography",
+        "stl",
+        "stl",
+        "model/stl",
+        Category.MODEL
+    ),
+    PLY: new FormatDefinition(
+        "Polygon File Format",
+        "ply",
+        "ply",
+        "model/x-ply",
+        Category.MODEL
+    ),
+    FBX: new FormatDefinition(
+        "Autodesk FBX",
+        "fbx",
+        "fbx",
+        "application/vnd.autodesk.fbx",
+        Category.MODEL
+    ),
+    DAE: new FormatDefinition(
+        "COLLADA",
+        "dae",
+        "dae",
+        "model/vnd.collada+xml",
+        Category.MODEL
+    ),
+    THREEMF: new FormatDefinition(
+        "3D Manufacturing Format",
+        "3mf",
+        "3mf",
+        "model/3mf",
+        Category.MODEL
+    ),
+    USDZ: new FormatDefinition(
+        "Universal Scene Description Package",
+        "usdz",
+        "usdz",
+        "model/vnd.usdz+zip",
+        Category.MODEL
+    ),
+    USDA: new FormatDefinition(
+        "Universal Scene Description (ASCII)",
+        "usda",
+        "usda",
+        "model/vnd.usda",
+        Category.MODEL
+    ),
+    USDC: new FormatDefinition(
+        "Universal Scene Description (Binary)",
+        "usdc",
+        "usdc",
+        "model/vnd.usdc",
+        Category.MODEL
+    ),
+    USD: new FormatDefinition(
+        "Universal Scene Description",
+        "usd",
+        "usd",
+        "model/vnd.usd",
+        Category.MODEL
+    ),
+    VRML: new FormatDefinition(
+        "Virtual Reality Modeling Language",
+        "vrml",
+        "wrl",
+        "model/vrml",
+        Category.MODEL
+    ),
+    THREEDS: new FormatDefinition(
+        "Autodesk 3D Studio",
+        "3ds",
+        "3ds",
+        "image/x-3ds",
+        Category.MODEL
+    ),
+    AMF: new FormatDefinition(
+        "Additive Manufacturing File",
+        "amf",
+        "amf",
+        "application/x-amf",
+        Category.MODEL
+    ),
+    KMZ: new FormatDefinition(
+        "Google Earth 3D Model",
+        "kmz",
+        "kmz",
+        "application/vnd.google-earth.kmz",
+        Category.MODEL
+    ),
+    VOX: new FormatDefinition(
+        "MagicaVoxel Model",
+        "vox",
+        "vox",
+        "model/x-vox",
+        Category.MODEL
+    ),
+    MD2: new FormatDefinition(
+        "Quake II Model",
+        "md2",
+        "md2",
+        "model/x-md2",
+        Category.MODEL
+    ),
+    PCD: new FormatDefinition(
+        "Point Cloud Data",
+        "pcd",
+        "pcd",
+        "model/x-pcd",
+        Category.MODEL
+    ),
+    XYZ: new FormatDefinition(
+        "XYZ Point Cloud",
+        "xyz",
+        "xyz",
+        "model/x-xyz",
+        Category.MODEL
+    ),
+    JS: new FormatDefinition(
+        "Javascript Source File",
+        "js",
+        "js",
+        "text/javascript",
+        Category.CODE
+    ),
+    C: new FormatDefinition(
+        "C Source File",
+        "c",
+        "c",
+        "text/x-c",
+        Category.CODE
+    ),
+    CPP: new FormatDefinition(
+        "C++ Source File",
+        "cpp",
+        "cpp",
+        "text/x-c++src",
+        Category.CODE
+    ),
+    RUST: new FormatDefinition(
+        "Rust Source File",
+        "rs",
+        "rs",
+        "text/rust",
+        Category.CODE
+    ),
+    JSONL: new FormatDefinition(
+        "JSON Lines",
+        "jsonl",
+        "jsonl",
+        "application/jsonl",
+        Category.DATA
+    ),
+    TSV: new FormatDefinition(
+        "Tab Separated Values",
+        "tsv",
+        "tsv",
+        "text/tab-separated-values",
+        Category.DATA
+    ),
+    TEXT_UTF1: new FormatDefinition(
+        "Plain Text (UTF-1)",
+        "UTF-1",
+        "txt",
+        "text/plain; charset=UTF-1",
+        Category.TEXT
+    ),
+    TEXT_UTF7: new FormatDefinition(
+        "Plain Text (UTF-7)",
+        "UTF-7",
+        "txt",
+        "text/plain; charset=UTF-7",
+        Category.TEXT
+    ),
+    TEXT_UTF8_MOD: new FormatDefinition(
+        "Plain Text (UTF-8-Mod)",
+        "UTF-8-Mod",
+        "txt",
+        "text/plain; charset=UTF-8-Mod",
+        Category.TEXT
+    ),
+    TEXT_UTF_EBCDIC: new FormatDefinition(
+        "Plain Text (UTF-EBCDIC)",
+        "UTF-EBCDIC",
+        "txt",
+        "text/plain; charset=UTF-EBCDIC",
+        Category.TEXT
+    ),
+    MTS: new FormatDefinition(
+        "AVCHD Video",
+        "mts",
+        "mts",
+        "video/mp2t",
+        Category.VIDEO
+    ),
+    M2TS: new FormatDefinition(
+        "Blu-ray BDMV Video",
+        "m2ts",
+        "m2ts",
+        "video/mp2t",
+        Category.VIDEO
+    ),
+    M4B: new FormatDefinition(
+        "MPEG-4 Audiobook",
+        "m4b",
+        "m4b",
+        "audio/mp4",
+        Category.AUDIO
+    ),
+    ICO: new FormatDefinition(
+        "Microsoft Windows ICO",
+        "ico",
+        "ico",
+        "image/vnd.microsoft.icon",
+        Category.IMAGE
     )
 }
 

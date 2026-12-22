@@ -4,7 +4,7 @@ import { getBaseName } from "../utils/file-utils.ts";
 
 import Meyda from "meyda";
 import CommonFormats from "src/CommonFormats.ts";
-import { WaveFile } from "wavefile";
+import { buildWav } from "../utils/build-wav.ts";
 
 class meydaHandler implements FormatHandler {
 
@@ -160,10 +160,10 @@ class meydaHandler implements FormatHandler {
           audioData[i] /= max || 1;
         }
 
-        const wav = new WaveFile();
-        wav.fromScratch(1, sampleRate, "32f", audioData);
-
-        const bytes = wav.toBuffer();
+        const bytes = buildWav(
+          new Uint8Array(audioData.buffer, audioData.byteOffset, audioData.byteLength),
+          sampleRate, 1, 32, true
+        );
         const name = getBaseName(inputFile.name) + "." + outputFormat.extension;
         outputFiles.push({ bytes, name });
 

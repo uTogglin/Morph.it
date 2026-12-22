@@ -48,7 +48,7 @@ class textToGoHandler implements FormatHandler {
       out += `\tfmt.Println(${JSON.stringify(text)})\n`
       out += "}\n";
 
-      const name = inputFile.name.split(".")[0]+".go";
+      const name = inputFile.name.replace(/\.[^.]+$/, "") + ".go";
       outputFiles.push({bytes: new TextEncoder().encode(out), name});
     }
 

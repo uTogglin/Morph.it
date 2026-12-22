@@ -1,5 +1,7 @@
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats from "src/CommonFormats.ts";
+import { changeExt, encode } from "../utils/file-utils.ts";
+import { createCanvas } from "../utils/offscreen-canvas.ts";
 
 class aperturePictureHandler implements FormatHandler {
   public name: string = "aperturePicture";
@@ -14,13 +16,13 @@ class aperturePictureHandler implements FormatHandler {
         extension: "apf",
         mime: "image/x-aperture-picture",
         from: true,
-        to: false,
+        to: true,
         internal: "apf",
         category: ["image"],
         lossless: true,
       },
       CommonFormats.BMP.builder("bmp")
-        .allowFrom(false)
+        .allowFrom(true)
         .allowTo(true)
         .markLossless(),
     ];
@@ -34,6 +36,29 @@ class aperturePictureHandler implements FormatHandler {
   ): Promise<FileData[]> {
     const outputFiles: FileData[] = [];
     const decoder = new TextDecoder();
+
+    if (outputFormat.internal === "apf") {
+      for (const file of inputFiles) {
+        const { canvas, canvasCtx: ctx } = createCanvas(320, 200);
+        const image = await createImageBitmap(new Blob([file.bytes as BlobPart], { type: inputFormat.mime }));
+        try {
+          ctx.fillStyle = "white";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        } finally {
+          image.close();
+        }
+
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const data = new Uint8Array(320 * 200);
+        for (let i = 0; i < data.length; i++) {
+          const brightness = 0.299 * pixels[i * 4] + 0.587 * pixels[i * 4 + 1] + 0.114 * pixels[i * 4 + 2];
+          data[i] = brightness < 128 ? 0 : 255;
+        }
+        outputFiles.push({ bytes: encode(encodeAPF(data)), name: changeExt(file.name, "apf") });
+      }
+      return outputFiles;
+    }
 
     for (const file of inputFiles) {
       const text = decoder.decode(file.bytes);
@@ -86,6 +111,39 @@ function decodeAPF(data: string, SK: number): Uint8Array {
     }
   }
   return bmp;
+}
+
+// split array into 200 arrays that are then reversed, converted into 255s and 0s, and turned back into 1 array
+function APFarray(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  const rows = Math.floor(data.length / 320);
+  const out = new Uint8Array(rows * 320);
+  for (let row = 0; row < rows; row++) {
+    out.set(data.subarray(row * 320, (row + 1) * 320), (rows - 1 - row) * 320);
+  }
+  return out;
+}
+
+function encodeAPF(data: Uint8Array): string {
+  let apf: string = "APERTURE IMAGE FORMAT (c) 1985\n1\n"; // header and ls of 1
+  const q_data = APFarray(data);
+  let runlen = 0;
+  let currun = 0;
+
+  for (const p of q_data) {
+    if (p === currun) {
+      runlen += 1;
+      if (runlen == 94) {
+        runlen = 0;
+        apf += "~ ";
+      }
+    } else {
+      apf += String.fromCharCode(runlen + 32);
+      currun = p;
+      runlen = 1;
+    }
+  }
+  apf += String.fromCharCode(runlen + 32);
+  return apf;
 }
 
 function bitmapTo1BitBMP(

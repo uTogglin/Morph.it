@@ -1,3 +1,5 @@
+import { detectRequestedMime } from "../handlers/requested/detect.ts";
+
 /**
  * Detect file format from magic bytes (file signature).
  *
@@ -174,7 +176,10 @@ export function detectMimeFromBytes(bytes: Uint8Array): string | null {
     bytes[2] === 0xdf &&
     bytes[3] === 0xa3
   )
-    return "video/webm";
+    // The document type tells Matroska and its WebM subset apart
+    return String.fromCharCode(...bytes.subarray(0, 64)).includes("matroska")
+      ? "video/x-matroska"
+      : "video/webm";
 
   // ── ICO: 00 00 01 00 ───────────────────────────────────────────────
   if (
@@ -229,6 +234,25 @@ const ZIP_BASED_EXTENSIONS: ReadonlySet<string> = new Set([
   "odp",
   "sb3",
   "cbz",
+  "kra",
+  "krz",
+  "gmd2",
+  "3mf",
+  "amf",
+  "usdz",
+  "kmz",
+]);
+
+/** The same for formats that are gzip-compressed as a whole. */
+const GZIP_BASED_EXTENSIONS: ReadonlySet<string> = new Set([
+  "svgz",
+  "als",
+  "nbt",
+  "dat",
+  "schem",
+  "schematic",
+  "litematic",
+  "ic",
 ]);
 
 /**
@@ -251,10 +275,10 @@ export async function detectMimeForFile(
   // Return cached result if available
   if (fileDetectedMimes.has(file)) return fileDetectedMimes.get(file)!;
 
-  const slice = file.slice(0, 16);
+  const slice = file.slice(0, 64);
   const buf = await slice.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  const mime = detectMimeFromBytes(bytes);
+  const mime = detectRequestedMime(bytes, file.name, detectMimeFromBytes(bytes));
 
   fileDetectedMimes.set(file, mime);
   return mime;
@@ -284,13 +308,14 @@ export function getCachedDetectedMime(
 }
 
 /**
- * Determine whether a magic-byte detected "application/zip" should
- * be treated as a real ZIP or deferred to extension-based detection
- * because the file is actually a ZIP-based container (DOCX, XLSX, etc.).
+ * Whether magic bytes only found the wrapper of a more specific format, so
+ * the extension should decide: a ZIP that is a DOCX, a gzip that is an SVGZ.
  */
-export function isZipBasedExtension(ext: string | undefined): boolean {
+export function isWrappedFormat(detectedMime: string, ext: string | undefined): boolean {
   if (!ext) return false;
-  return ZIP_BASED_EXTENSIONS.has(ext.toLowerCase());
+  if (detectedMime === "application/zip") return ZIP_BASED_EXTENSIONS.has(ext.toLowerCase());
+  if (detectedMime === "application/gzip") return GZIP_BASED_EXTENSIONS.has(ext.toLowerCase());
+  return false;
 }
 
 export { ZIP_BASED_MIMES };

@@ -4,6 +4,10 @@ import { getBaseName } from "../utils/file-utils.ts";
 
 import headUrl from "./batToExe/exe65824head.bin?url";
 import footUrl from "./batToExe/exe65824foot.bin?url";
+import stubUrl from "./batToExe/stub.bin?url";
+
+/** Marks a script appended to the stub, for scripts that don't fit the fixed-size program */
+const MAGIC = new TextEncoder().encode("CONVERT\0");
 
 class batToExeHandler implements FormatHandler {
   public name = "batToExe";
@@ -44,7 +48,18 @@ class batToExeHandler implements FormatHandler {
       }
 
       if (file.bytes.length + EXIT_BYTES.length > CONTENT_SIZE) {
-        throw new Error("Input too long. Max 65818 bytes.");
+        // [stub][script][u32le script size][magic]
+        const stub = await fetch(stubUrl).then(async res => {
+          if (!res.ok) throw new Error("Could not load the program stub.");
+          return new Uint8Array(await res.arrayBuffer());
+        });
+        const out = new Uint8Array(stub.length + file.bytes.length + 4 + MAGIC.length);
+        out.set(stub);
+        out.set(file.bytes, stub.length);
+        new DataView(out.buffer).setUint32(stub.length + file.bytes.length, file.bytes.length, true);
+        out.set(MAGIC, out.length - MAGIC.length);
+        outputFiles.push({ name: getBaseName(file.name) + "." + outputFormat.extension, bytes: out });
+        continue;
       }
 
       // Build padded content block

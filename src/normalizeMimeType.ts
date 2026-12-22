@@ -33,6 +33,18 @@ function normalizeMimeType (mime: string) {
     case "application/musicxml": return "application/vnd.recordare.musicxml+xml";
     case "application/musicxml+xml": return "application/vnd.recordare.musicxml+xml";
     case "text/mathml": return "application/mathml+xml";
+    case "application/zst": return "application/zstd";
+    case "application/x-zstd": return "application/zstd";
+    case "text/json": return "application/json";
+    case "text/x-json": return "application/json";
+    case "text/json5": return "application/json5";
+    case "application/x-json5": return "application/json5";
+    case "video/x-ms-wmv": return "video/x-ms-asf";
+    case "video/MP2T": return "video/mp2t";
+    case "video/qoa": return "audio/x-qoa";
+    case "application/x-ndjson": return "application/jsonl";
+    case "text/fb2": return "application/x-fictionbook+xml";
+    case "application/elf": return "application/x-elf";
   }
   return mime;
 }

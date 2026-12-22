@@ -1,5 +1,6 @@
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats from "src/CommonFormats.ts";
+import { exactBuffer } from "../utils/file-utils.ts";
 import { FileReader } from "src/handlers/terraria-wld-parser/src/";
 
 // CODE BELOW IS WRITTEN BY PIXELKAT5 IN PR #244
@@ -911,7 +912,7 @@ class terrariaWldHandler implements FormatHandler {
         const reader = new FileReader();
 
         for (const inputFile of inputFiles) {
-            const as_buffer = inputFile.bytes.buffer as ArrayBuffer;
+            const as_buffer = exactBuffer(inputFile.bytes);
 
             const parser = await reader.loadBuffer(as_buffer);
             const world = parser.parse({ sections: ["header", "worldTiles"] });

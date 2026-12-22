@@ -1,4 +1,4 @@
-import pako from "pako";
+import * as pako from "pako";
 import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { canvasToBytes } from "../utils/canvas-to-bytes.ts";

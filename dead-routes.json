@@ -16,63 +16,13 @@
   },
   {
     "handler": "FFmpeg",
-    "from": "image/gif(gif)",
-    "to": "video/ogg(ogv)"
-  },
-  {
-    "handler": "FFmpeg",
     "from": "image/png(png)",
     "to": "audio/ogg(ogg)"
   },
   {
     "handler": "FFmpeg",
-    "from": "image/png(png)",
-    "to": "video/ogg(ogv)"
-  },
-  {
-    "handler": "FFmpeg",
     "from": "image/vnd.microsoft.icon(ico)",
     "to": "audio/ogg(ogg)"
-  },
-  {
-    "handler": "FFmpeg",
-    "from": "image/vnd.microsoft.icon(ico)",
-    "to": "video/ogg(ogv)"
-  },
-  {
-    "handler": "FFmpeg",
-    "from": "video/mp4(mp4)",
-    "to": "audio/ogg(ogg)"
-  },
-  {
-    "handler": "FFmpeg",
-    "from": "video/mp4(mp4)",
-    "to": "video/ogg(ogv)"
-  },
-  {
-    "handler": "FFmpeg",
-    "from": "video/mp4(mp4)",
-    "to": "video/webm(webm)"
-  },
-  {
-    "handler": "font",
-    "from": "font/ttf(ttf)",
-    "to": "font/otf(otf)"
-  },
-  {
-    "handler": "font",
-    "from": "font/ttf(ttf)",
-    "to": "font/woff2(woff2)"
-  },
-  {
-    "handler": "font",
-    "from": "font/ttf(ttf)",
-    "to": "image/svg+xml(svg)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/bmp(bmp)",
-    "to": "application/pdf(pocketmod)"
   },
   {
     "handler": "ImageMagick",
@@ -87,11 +37,6 @@
   {
     "handler": "ImageMagick",
     "from": "image/gif(gif)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/gif(gif)",
     "to": "application/vnd.mobius.msl(msl)"
   },
   {
@@ -102,16 +47,6 @@
   {
     "handler": "ImageMagick",
     "from": "image/jpeg(jpeg)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/jpeg(jpeg)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/jpeg(jpeg)",
     "to": "application/vnd.mobius.msl(msl)"
   },
   {
@@ -132,11 +67,6 @@
   {
     "handler": "ImageMagick",
     "from": "image/png(png)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/png(png)",
     "to": "application/vnd.mobius.msl(msl)"
   },
   {
@@ -147,11 +77,6 @@
   {
     "handler": "ImageMagick",
     "from": "image/tiff(tiff)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/tiff(tiff)",
     "to": "application/vnd.mobius.msl(msl)"
   },
   {
@@ -162,22 +87,12 @@
   {
     "handler": "ImageMagick",
     "from": "image/vnd.microsoft.icon(ico)",
-    "to": "application/pdf(pocketmod)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/vnd.microsoft.icon(ico)",
     "to": "application/vnd.mobius.msl(msl)"
   },
   {
     "handler": "ImageMagick",
     "from": "image/vnd.microsoft.icon(ico)",
     "to": "image/jp2(jpt)"
-  },
-  {
-    "handler": "ImageMagick",
-    "from": "image/webp(webp)",
-    "to": "application/pdf(pocketmod)"
   },
   {
     "handler": "ImageMagick",
@@ -242,11 +157,6 @@
   {
     "handler": "meyda",
     "from": "image/webp(webp)",
-    "to": "image/png(png)"
-  },
-  {
-    "handler": "miditextcodec",
-    "from": "audio/midi(mid)",
     "to": "image/png(png)"
   },
   {
@@ -328,11 +238,6 @@
     "handler": "pandoc",
     "from": "text/tab-separated-values(tsv)",
     "to": "text/bibtex(bibtex)"
-  },
-  {
-    "handler": "pyturtle",
-    "from": "image/svg+xml(svg)",
-    "to": "text/x-python(py)"
   },
   {
     "handler": "qoa-fu",

@@ -92,7 +92,7 @@ Check out more information on the tools in the table below &darr;
 <td width="50%" valign="top">
 
 ### Convert
-> **200+ file formats** across every media type
+> **700+ file formats** across every media type
 
 Change files between images, video, audio, documents, archives, fonts, 3D models, game assets, and more. Auto-detects input format with batch conversion and category queueing. Simple mode for everyday use, Advanced mode for power users.
 
@@ -167,7 +167,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 <div align="center">
 <img src="docs/screenshots/converter.png" alt="Universal File Converter" width="90%" style="border-radius: 12px;" />
 <br>
-<sub><b>Universal converter</b> — 200+ formats with searchable format picker and category filters</sub>
+<sub><b>Universal converter</b> — 700+ formats with searchable format picker and category filters</sub>
 </div>
 
 <br>
@@ -180,16 +180,21 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 
 | Category | Examples |
 |:---|:---|
-| **Image** | PNG, JPEG, WebP, GIF, SVG, TIFF, BMP, ICO, HEIF, AVIF, JP2, JXL, QOI, VTF, Aseprite, and 50+ more |
+| **Image** | PNG, JPEG, WebP, GIF, SVG, TIFF, BMP, ICO, HEIF, AVIF, JP2, JXL, QOI, VTF, Aseprite, DjVu, OpenRaster, EMF, WMF, and 50+ more |
 | **Video** | MP4, AVI, MKV, WebM, MOV, FLV, and 100+ FFmpeg formats |
-| **Audio** | MP3, WAV, OGG, FLAC, AAC, MIDI, MOD, XM, S3M, IT, QOA, and more |
+| **Audio** | MP3, WAV, OGG, FLAC, AAC, MIDI, MOD, XM, S3M, IT, QOA, Wwise WEM, SoundFont, 8SVX, XMA, and more |
 | **Document** | PDF, DOCX, XLSX, PPTX, HTML, Markdown, EPUB, RTF, LaTeX, ODT, and 50+ via Pandoc |
-| **Data** | JSON, XML, YAML, CSV, SQL, SQLite, NBT (Minecraft) |
-| **Archive** | ZIP, 7Z, TAR, TAR.GZ, GZ, LZH |
-| **3D Model** | GLB and other formats via Three.js |
-| **Font** | TTF, OTF, WOFF, WOFF2 |
-| **Game** | Doom WAD, Beat Saber replays (BSOR), Scratch 3.0 (SB3), Portal 2 (SPPD), Half-Life 2 (VTF) |
-| **Other** | Base64, hex, URL encoding, Python turtle graphics, PE executables |
+| **Subtitle** | SRT, WebVTT, ASS, SSA, SUB, SBV, SMI, LRC |
+| **E-mail and contacts** | EML, MSG, MBOX, MHTML, vCard, iCalendar |
+| **Data** | JSON, XML, YAML, CSV, SQL, SQLite, NBT (Minecraft), Anki decks, OFX, QIF, playlists, Intel HEX, S-Record |
+| **Map** | GeoJSON, GPX, KML, KMZ, OSM |
+| **Embroidery** | DST, PES, EXP, JEF, VP3 |
+| **Archive** | ZIP, 7Z, TAR, TAR.GZ, GZ, LZH; reads RAR, CBR, XZ, BZ2, ZST, ISO, CAB, DEB, RPM, DMG, MSI and disk images |
+| **3D Model** | GLB and other formats via Three.js, STL, OBJ, PLY, 3MF; reads STEP, IGES, BREP |
+| **Drawing** | Reads DWG and DXF |
+| **Font** | TTF, OTF, WOFF, WOFF2, TTC, OTC |
+| **Game** | Doom WAD, Beat Saber replays (BSOR), Scratch 3.0 (SB3), Portal 2 (SPPD), Half-Life 2 (VTF), Minecraft regions and packs, Roblox models and places, TIC-80, Flipnotes, chess boards |
+| **Other** | Base64, hex, URL encoding, Python turtle graphics, PE executables, SSH keys (OpenSSH, PuTTY), text encodings, ANSI art, Haiku packages, Qt resources |
 
 <br>
 

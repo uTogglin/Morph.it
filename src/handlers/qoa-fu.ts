@@ -3,7 +3,7 @@ import { getBaseName } from "../utils/file-utils.ts";
 import CommonFormats from "src/CommonFormats.ts";
 
 import { QOAEncoder, QOADecoder, QOABase } from "qoa-fu";
-import { WaveFile } from "wavefile";
+import { buildWav } from "../utils/build-wav.ts";
 
 class uint8ArrayQOADecoder extends QOADecoder {
   private data: Uint8Array;
@@ -116,17 +116,21 @@ class qoaFuHandler implements FormatHandler {
             pos += frameSamples*decoder.getChannels();
           }
 
-          const wav = new WaveFile();
-          wav.fromScratch(decoder.getChannels(), decoder.getSampleRate(), "16", audioData);
-
-          const wavBytes = wav.toBuffer();
+          const wavBytes = buildWav(
+            new Uint8Array(audioData.buffer, audioData.byteOffset, audioData.byteLength),
+            decoder.getSampleRate(), decoder.getChannels()
+          );
           const name = getBaseName(inputFile.name)+".wav";
           outputFiles.push({bytes: wavBytes, name});
         }
     } else { // any audio => QOA
       for (const inputFile of inputFiles) {
         const inputBytes = new Uint8Array(inputFile.bytes);
-        const audioData = await this.#audioContext?.decodeAudioData(inputBytes.buffer);
+        // The shared context would resample a WAV to the sound card's rate, so use the file's own
+        const isWav = inputBytes.length > 28 && String.fromCharCode(...inputBytes.subarray(0, 4)) === "RIFF";
+        const wavRate = isWav ? new DataView(inputBytes.buffer).getUint32(24, true) : 0;
+        const context = wavRate >= 8000 && wavRate <= 96000 ? new OfflineAudioContext(1, 1, wavRate) : this.#audioContext!;
+        const audioData = await context.decodeAudioData(inputBytes.buffer);
 
         const encoder = new uint8ArrayQOAEncoder((audioData.length*audioData.numberOfChannels*4)/8+4096);
         if (!encoder.writeHeader(audioData.length, audioData.numberOfChannels, audioData.sampleRate)) {

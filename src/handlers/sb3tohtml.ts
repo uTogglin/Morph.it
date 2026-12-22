@@ -43,6 +43,11 @@ class sb3ToHtmlHandler implements FormatHandler {
     async doConvert(
         inputFiles: FileData[]
     ): Promise<FileData[]> {
+        if (inputFiles.length > 1) {
+            const outputFiles: FileData[] = [];
+            for (const file of inputFiles) outputFiles.push(...await this.doConvert([file]));
+            return outputFiles;
+        }
         const inputFile = inputFiles[0];
         const zip = await JSZip.loadAsync(inputFile.bytes);
 

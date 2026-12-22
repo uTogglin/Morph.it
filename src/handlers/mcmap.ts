@@ -3,7 +3,7 @@ import CommonFormats from "src/CommonFormats.ts";
 import { canvasToBytes } from "../utils/canvas-to-bytes.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 
-import pako from "pako";
+import * as pako from "pako";
 import * as NBT from "nbtify";
 import JSZip from "jszip";
 

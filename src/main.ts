@@ -1,6 +1,6 @@
 ﻿import type { FileFormat, FileData, FormatHandler, ConvertPathNode } from "./FormatHandler.js";
 import normalizeMimeType from "./normalizeMimeType.js";
-import { prescanFiles, getCachedDetectedMime, isZipBasedExtension } from "./utils/detect-format.js";
+import { prescanFiles, getCachedDetectedMime, isWrappedFormat } from "./utils/detect-format.js";
 import handlers from "./handlers";
 import { TraversionGraph, type DeadRoute } from "./TraversionGraph.js";
 import JSZip from "jszip";
@@ -14,6 +14,7 @@ import { generateSubtitles } from "./subtitle-generator.js";
 // via ensureToolInit() — see below — to keep them out of the initial bundle.
 import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, applyHfCachePolicy, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
+import { FinalError, categoriesOf } from "./utils/final-error.ts";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
 import { refreshVoices, savedVoice, showVoice } from "./tts-voices.ts";
 import { createImageEditor } from "./photocraft-editor.ts";
@@ -262,8 +263,8 @@ function findInputOption(file: File): { format: FileFormat; handler: FormatHandl
   let effectiveMime = browserMime;
   if (detectedMime) {
     const normalizedDetected = normalizeMimeType(detectedMime);
-    if (normalizedDetected === "application/zip" && isZipBasedExtension(ext)) {
-      // ZIP-based container: trust the extension / browser MIME instead
+    if (isWrappedFormat(normalizedDetected, ext)) {
+      // ZIP- or gzip-based format: trust the extension / browser MIME instead
       effectiveMime = browserMime;
     } else if (normalizedDetected !== browserMime) {
       console.info(
@@ -874,7 +875,7 @@ function getCategoryGroup(cat: string | string[] | undefined): string {
 
 /** Applies both text search and category filter to a format list */
 function applyCombinedFilter(list: HTMLDivElement, isInput: boolean) {
-  const searchStr = (isInput ? ui.inputSearch : ui.outputSearch).value.toLowerCase();
+  const searchStr = (isInput ? ui.inputSearch : ui.outputSearch).value.trim().replace(/^\*?\./, "").toLowerCase();
   const activeCat = isInput ? inputCategoryFilter : outputCategoryFilter;
 
   for (const button of Array.from(list.children)) {
@@ -1160,9 +1161,9 @@ function autoSelectInputFormat(file: File) {
   const ext = file.name.split(".").pop()?.toLowerCase();
   const detectedMime = getCachedDetectedMime(file);
 
-  // Prefer magic-byte MIME, but not for ZIP-based containers
+  // Prefer magic-byte MIME, but not for formats wrapped in ZIP or gzip
   let mimeType: string;
-  if (detectedMime && !(normalizeMimeType(detectedMime) === "application/zip" && isZipBasedExtension(ext))) {
+  if (detectedMime && !isWrappedFormat(normalizeMimeType(detectedMime), ext)) {
     mimeType = normalizeMimeType(detectedMime);
   } else {
     mimeType = normalizeMimeType(file.type);
@@ -1372,12 +1373,20 @@ window.showPopup = function (html: string) {
   ui.popupBox.style.display = "block";
   ui.popupBackground.style.display = "block";
 }
+/** The button that had focus last outside the popup, to return to when it closes */
+let popupOpener: HTMLButtonElement | null = null;
+document.addEventListener("focusin", ({ target }) => {
+  if (target instanceof Node && ui.popupBox.contains(target)) return;
+  popupOpener = target instanceof HTMLButtonElement ? target : null;
+});
 /**
  * Hide the on-screen popup.
  */
 window.hidePopup = function () {
+  const wasOpen = ui.popupBox.style.display === "block";
   ui.popupBox.style.display = "none";
   ui.popupBackground.style.display = "none";
+  if (wasOpen) popupOpener?.focus({ preventScroll: true });
 }
 
 const allOptions: Array<{ format: FileFormat, handler: FormatHandler }> = [];
@@ -2144,6 +2153,30 @@ let deadEndHashes: Set<string>;
 /** Number of routes tried in the last search — used for failure UI */
 let _lastSearchRoutesTried = 0;
 
+/** Why the last file can't be converted by any route, and the route that showed it (fine for other files) */
+let _finalFailure: { message: string, path: ConvertPathNode[] | null } | null = null;
+/** Such reasons since the last click on Convert */
+const _failureReasons = new Set<string>();
+
+function getFailureReasonsHtml(): string {
+  return [..._failureReasons].slice(0, 5)
+    .map(r => `<p>${r.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</p>`).join("");
+}
+
+/** Explain pairs that can only give an empty file, without trying every route */
+function getImpossibleReason(from: FileFormat, to: FileFormat): string | null {
+  const listsFormat = (handlerName: string, format: FileFormat, direction: "from" | "to") =>
+    !!window.supportedFormatCache.get(handlerName)
+      ?.some(f => f[direction] && f.mime === format.mime && f.format === format.format);
+  // Recordings, unlike MIDI and the like, hold no text
+  if (!categoriesOf(from).includes("audio") || !listsFormat("FFmpeg", from, "from")) return null;
+  const isDocument = listsFormat("pandoc", to, "to")
+    && handlers.every(h => h.name === "pandoc" || h.name === "pdfToText" || !listsFormat(h.name, to, "to"));
+  return isDocument
+    ? `Audio has no text to put in a ${to.format.toUpperCase()} file. To write down what is said, use the Speech tool.`
+    : null;
+}
+
 /** Hash a path prefix for O(1) dead-end lookups */
 function hashPath(path: ConvertPathNode[], len: number): string {
   let h = "";
@@ -2159,10 +2192,11 @@ function showConversionFailedPopup(fromFmt: string, toFmt: string) {
   const routes = _lastSearchRoutesTried;
   window.showPopup(
     `<h2>Conversion failed</h2>` +
-    `<p>Could not find a working route from <b>${fromFmt}</b> to <b>${toFmt}</b>.</p>` +
-    (routes > 0
+    (_failureReasons.size > 0
+      ? getFailureReasonsHtml()
+      : `<p>Could not find a working route from <b>${fromFmt}</b> to <b>${toFmt}</b>.</p>` + (routes > 0
       ? `<p>${routes.toLocaleString()} route${routes !== 1 ? "s" : ""} explored — all failed or led to dead ends.</p>`
-      : `<p>No conversion routes exist between these formats.</p>`) +
+      : `<p>No conversion routes exist between these formats.</p>`)) +
     `<p style="opacity:0.7;font-size:0.9em">Check the activity log in the top-right corner for details.</p>` +
     `<button onclick="window.hidePopup()">OK</button>`
   );
@@ -2318,10 +2352,11 @@ async function convertFileDirectly(
 
     try {
       const result = await task;
-      if (!result || result.some(c => !c.bytes.length)) return null;
+      if (!result?.length || result.some(c => !c.bytes.length)) return null;
       files = result;
     } catch (e) {
       console.error(`[parallel] ${handler.name} error for ${fileData.name}:`, e);
+      if (e instanceof FinalError && e.endsSearchFor(route.at(-1)!.format)) _failureReasons.add(e.message);
       return null;
     }
   }
@@ -2459,7 +2494,7 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
         c.from
         && c.mime === path[i].format.mime
         && c.format === path[i].format.format
-      )!;
+      ) ?? (handler.supportAnyInput ? path[i].format : undefined)!;
       window._activeConversionHandler = handler;
       files = (await Promise.all([
         handler.doConvert(files, inputFormat, path[i + 1].format),
@@ -2467,6 +2502,7 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
         new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       ]))[0];
       window._activeConversionHandler = null;
+      if (!files.length) throw "No files produced.";
       if (files.some(c => !c.bytes.length)) throw "Output is empty.";
     } catch (e) {
       window._activeConversionHandler = null;
@@ -2474,6 +2510,13 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
 
       // If the user cancelled, don't register as a dead end
       if (_conversionCancelled) return null;
+
+      if (e instanceof FinalError && e.endsSearchFor(path.at(-1)!.format)) {
+        console.error(handler.name, e.message);
+        _finalFailure = { message: e.message, path };
+        _failureReasons.add(e.message);
+        return null;
+      }
 
       console.log(path.map(c => c.format.format));
       console.error(handler.name, `${path[i].format.format} → ${path[i + 1].format.format}`, e);
@@ -2511,6 +2554,15 @@ window.tryConvertByTraversing = async function (
   deadEndHashes = new Set();
   window.traversionGraph.clearDeadEndPaths();
   _conversionCancelled = false;
+  _finalFailure = null;
+  _lastSearchRoutesTried = 0;
+
+  const impossible = getImpossibleReason(from.format, to.format);
+  if (impossible) {
+    _finalFailure = { message: impossible, path: null };
+    _failureReasons.add(impossible);
+    return null;
+  }
 
   // Show initial search popup with cancel button
   const searchCancelButtons = _inBatchMode
@@ -2535,7 +2587,7 @@ window.tryConvertByTraversing = async function (
   const ffmpeg = handlers.find(h => h.name === "FFmpeg");
   if (ffmpeg && await canTryWebCodecs(from, to)) {
     const direct = await attemptConvertPath(files, [from, { handler: ffmpeg, format: to.format }]);
-    if (direct || _conversionCancelled) return direct;
+    if (direct || _conversionCancelled || _finalFailure) return direct;
   }
 
   // Live listener: update popup with the path currently being explored
@@ -2562,7 +2614,7 @@ window.tryConvertByTraversing = async function (
       path[path.length - 1] = to;
     }
     const convertResult = await attemptConvertPath(files, path);
-    if (_conversionCancelled) break; // user cancelled
+    if (_conversionCancelled || _finalFailure) break; // user cancelled, or no route can work
     if (convertResult) {
       result = convertResult;
       break;
@@ -2904,7 +2956,7 @@ async function ensureInpaintSession() {
   const providers: any[] = [];
   let forcedCpu = false;
   try { forcedCpu = localStorage.getItem("convert-ai-device") === "wasm"; } catch {}
-  if (wanted !== "lama" && !forcedCpu && navigator.gpu) {
+  if (wanted !== "lama" && !forcedCpu && "gpu" in navigator && navigator.gpu) {
     providers.push({ name: "webgpu", forceCpuNodeNames: MIGAN_CPU_NODES });
   }
   providers.push("wasm");
@@ -4795,6 +4847,7 @@ ui.convertButton.onclick = async function () {
   const outputOption = allOptions[Number(outputButton.getAttribute("format-index"))];
   const outputFormat = outputOption.format;
   const _convertStartTime = Date.now();
+  _failureReasons.clear();
 
   try {
 
@@ -4859,7 +4912,8 @@ ui.convertButton.onclick = async function () {
 
         const fd = fileDataMap.get(state.file)!;
         const output = await window.tryConvertByTraversing([fd], state.inputOption, outputOption);
-        cachedRoutes.set(routeKey(state), output ? output.path : null);
+        // A file at fault says nothing about the others, so they take the same route
+        cachedRoutes.set(routeKey(state), output ? output.path : _finalFailure?.path ?? null);
         if (output) {
           state.result = output.files;
           state.status = "done";
@@ -4942,6 +4996,7 @@ ui.convertButton.onclick = async function () {
             `<h2>Conversion failed</h2>` +
             `<p>All ${batchFailures.length} file${batchFailures.length !== 1 ? "s" : ""} failed to convert.</p>` +
             `<p style="opacity:0.7;font-size:0.9em">${batchFailures.join(", ")}</p>` +
+            getFailureReasonsHtml() +
             `<button onclick="window.hidePopup()">OK</button>`
           );
         } else {
@@ -4984,6 +5039,7 @@ ui.convertButton.onclick = async function () {
         `<p>Total size: ${formatFileSize(totalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
         compressionHtml +
         failureHtml1 +
+        getFailureReasonsHtml() +
         skippedHtml1 +
         (processedOutputFiles.length > 1 && archiveMultiOutput ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
         `<div class="popup-actions">` +
@@ -5049,6 +5105,7 @@ ui.convertButton.onclick = async function () {
           queueSuccessFiles.push(...firstOutput.files);
           firstState.status = "done";
         } else {
+          cachedRoute = _finalFailure?.path ?? null;
           firstState.status = _conversionCancelled ? "skipped" : "failed";
           (_conversionCancelled ? queueSkipped : queueFailures).push(firstFile.name);
         }
@@ -5128,6 +5185,7 @@ ui.convertButton.onclick = async function () {
             `<h2>Conversion failed</h2>` +
             `<p>All ${queueFailures.length} file${queueFailures.length !== 1 ? "s" : ""} in this group failed to convert.</p>` +
             `<p style="opacity:0.7;font-size:0.9em">${queueFailures.join(", ")}</p>` +
+            getFailureReasonsHtml() +
             `<button onclick="window.hidePopup()">OK</button>`
           );
           return;
@@ -5248,6 +5306,7 @@ ui.convertButton.onclick = async function () {
           singleResults.push(...output.files);
           firstState.status = "done";
         } else {
+          cachedRoute = _finalFailure?.path ?? null;
           firstState.status = _conversionCancelled ? "skipped" : "failed";
           (_conversionCancelled ? singleSkipped : singleFailures).push(firstFile.name);
         }
@@ -5313,6 +5372,7 @@ ui.convertButton.onclick = async function () {
               `<h2>Conversion failed</h2>` +
               `<p>All ${singleFailures.length} files failed to convert.</p>` +
               `<p style="opacity:0.7;font-size:0.9em">${singleFailures.join(", ")}</p>` +
+              getFailureReasonsHtml() +
               `<button onclick="window.hidePopup()">OK</button>`
             );
           }
@@ -5358,6 +5418,7 @@ ui.convertButton.onclick = async function () {
         `<p>Size: ${formatFileSize(singleTotalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
         compressionHtml +
         singleFailureHtml +
+        getFailureReasonsHtml() +
         singleSkippedHtml +
         (processedSingleFiles.length > 1 && archiveMultiOutput ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
         `<div class="popup-actions">` +

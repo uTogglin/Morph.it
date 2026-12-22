@@ -490,13 +490,38 @@ const gz = makeMinimalGz();
 //  FONT FORMATS
 // ═══════════════════════════════════════════════════════════
 
-// Minimal TrueType font (just enough tables to be recognized)
+// Minimal TrueType font: every required table, and a square for each letter
 function makeMinimalTtf() {
   // Offset table
-  const numTables = 3; // head, name, cmap (minimum viable)
-  const searchRange = 32;
-  const entrySelector = 1;
+  const numTables = 10;
+  const searchRange = 128;
+  const entrySelector = 3;
   const rangeShift = numTables * 16 - searchRange;
+
+  // Glyph 0 is empty, glyph 1 is a square
+  const glyfTable = concat(
+    u16be(1),              // contours
+    u16be(100), u16be(0), u16be(700), u16be(600), // bounds
+    u16be(3),              // last point
+    u16be(0),              // instructions
+    u8(1, 1, 1, 1),        // on-curve points
+    u16be(100), u16be(600), u16be(0), u16be(-600 & 0xffff), // x steps
+    u16be(0), u16be(0), u16be(600), u16be(0),               // y steps
+    new Uint8Array(2),
+  );
+  const locaTable = concat(u32be(0), u32be(0), u32be(glyfTable.length));
+  const maxpTable = concat(u32be(0x00010000), u16be(2), u16be(4), u16be(1), new Uint8Array(4), u16be(2), new Uint8Array(16));
+  const hheaTable = concat(
+    u32be(0x00010000), u16be(800), u16be(-200 & 0xffff), u16be(0), // ascent, descent, gap
+    u16be(800), new Uint8Array(4), u16be(700), u16be(1), new Uint8Array(14), u16be(2),
+  );
+  const hmtxTable = concat(u16be(800), u16be(0), u16be(800), u16be(100));
+  const os2Table = concat(
+    u16be(1), u16be(800), u16be(400), u16be(5), new Uint8Array(54), // up to the vendor
+    u16be(0x40), u16be(32), u16be(122),                             // regular, first and last character
+    u16be(800), u16be(-200 & 0xffff), u16be(0), u16be(800), u16be(200), new Uint8Array(8),
+  );
+  const postTable = concat(u32be(0x00030000), new Uint8Array(28));
 
   // head table (54 bytes, padded to 56)
   const headTable = concat(
@@ -517,29 +542,35 @@ function makeMinimalTtf() {
     u16be(0),              // glyphDataFormat
   );
 
-  // name table (minimal: 1 name record)
+  // name table: family, style, full and PostScript name, all with the same text
   const fontName = str("Test");
   const nameTable = concat(
     u16be(0),              // format
-    u16be(1),              // count
-    u16be(6 + 12),        // string offset (header + 1 record)
-    // Name record: platform=1 (Mac), encoding=0, language=0, nameID=4 (full name)
-    u16be(1), u16be(0), u16be(0), u16be(4),
-    u16be(fontName.length), u16be(0),
+    u16be(4),              // count
+    u16be(6 + 4 * 12),    // string offset (header + records)
+    // Name records: platform=1 (Mac), encoding=0, language=0
+    ...[1, 2, 4, 6].flatMap(id => [
+      u16be(1), u16be(0), u16be(0), u16be(id), u16be(fontName.length), u16be(0)
+    ]),
     fontName,
   );
 
-  // cmap table (minimal: format 0)
+  // cmap table (minimal: format 4, which maps A to z to the square)
   const cmapTable = concat(
     u16be(0),              // version
     u16be(1),              // numTables
-    u16be(1), u16be(0),   // platformID=1, encodingID=0
+    u16be(3), u16be(1),   // platformID=3 (Windows), encodingID=1 (Unicode)
     u32be(12),             // offset to subtable
-    // Format 0 subtable
-    u16be(0),              // format
-    u16be(262),            // length
+    // Format 4 subtable
+    u16be(4),              // format
+    u16be(148),            // length
     u16be(0),              // language
-    new Uint8Array(256),   // glyph indices (all map to 0)
+    u16be(4), u16be(4), u16be(1), u16be(0), // two segments
+    u16be(122), u16be(0xFFFF), u16be(0),    // last characters
+    u16be(65), u16be(0xFFFF),               // first characters
+    u16be(0), u16be(1),                     // glyph steps
+    u16be(4), u16be(0),                     // offsets into the list below
+    ...Array.from({ length: 58 }, () => u16be(1)),
   );
 
   // Calculate table offsets
@@ -548,10 +579,17 @@ function makeMinimalTtf() {
     { tag: "cmap", data: cmapTable },
     { tag: "head", data: headTable },
     { tag: "name", data: nameTable },
+    { tag: "OS/2", data: os2Table },
+    { tag: "glyf", data: glyfTable },
+    { tag: "hhea", data: hheaTable },
+    { tag: "hmtx", data: hmtxTable },
+    { tag: "loca", data: locaTable },
+    { tag: "maxp", data: maxpTable },
+    { tag: "post", data: postTable },
   ];
 
   // Sort by tag
-  tables.sort((a, b) => a.tag.localeCompare(b.tag));
+  tables.sort((a, b) => a.tag < b.tag ? -1 : 1);
 
   let offset = headerSize;
   const records = [];

@@ -44,7 +44,7 @@ class csharpHandler implements FormatHandler {
 
     return inputFiles.map(file => {
       const text = decoder.decode(file.bytes)
-        .replace(/\r?\n/, "\n")
+        .replace(/\r?\n/g, "\n")
 
         // Content of the .txt file will be translated to a C# verbatim string,
         // so quotes must be escaped using the verbatim string escape syntax (two double quotes, "")
@@ -61,7 +61,7 @@ class csharpHandler implements FormatHandler {
       // Ensure that the console doesn't close immediately after writing the text.
       output += "Console.Read();\n";
 
-      const name = file.name.split(".")[0] + ".cs";
+      const name = file.name.replace(/\.[^.]+$/, "") + ".cs";
       return {
         name,
         bytes: encoder.encode(output)

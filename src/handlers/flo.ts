@@ -2,6 +2,7 @@ import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import normalizeMimeType from "../normalizeMimeType.ts";
 import CommonFormats from "src/CommonFormats.ts";
 import { interleaveAudioBuffer, floatTo16BitPCM, buildWav } from "../utils/build-wav.ts";
+import { exactBuffer } from "../utils/file-utils.ts";
 
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 
@@ -16,7 +17,7 @@ async function decodeWithBrowser(
   }
   const audioCtx = new (globalThis as any).AudioContext();
   try {
-    const ab = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+    const ab = await audioCtx.decodeAudioData(exactBuffer(bytes));
     const samples = interleaveAudioBuffer(ab);
     const sampleRate = ab.sampleRate;
     const channels = ab.numberOfChannels;
@@ -76,6 +77,21 @@ async function decodeWithFFmpeg(
     throw new Error("Unsupported WAV bit depth: " + bitsPerSample);
   }
   return { samples, sampleRate, channels };
+}
+
+/** Raw samples carry no header, so assume 44.1 kHz mono */
+function readRawFloats(bytes: Uint8Array): { samples: Float32Array; sampleRate: number; channels: number } {
+  if (bytes.length % 4 !== 0) throw new Error("Raw Float32LE PCM must contain whole 4-byte samples.");
+  return { samples: new Float32Array(bytes.slice().buffer), sampleRate: 44100, channels: 1 };
+}
+
+/** Read directly: the browser's decoder would resample to the sound card's rate */
+async function readWav(bytes: Uint8Array): Promise<{ samples: Float32Array; sampleRate: number; channels: number }> {
+  const { WaveFile } = await import("wavefile");
+  const wav = new WaveFile(bytes);
+  wav.toBitDepth("32f");
+  const { sampleRate, numChannels } = wav.fmt as { sampleRate: number; numChannels: number };
+  return { samples: wav.getSamples(true, Float32Array) as unknown as Float32Array, sampleRate, channels: numChannels };
 }
 
 class floHandler implements FormatHandler {
@@ -181,7 +197,12 @@ class floHandler implements FormatHandler {
     args?: string[],
   ): Promise<FileData[]> {
     if (!inputFiles || inputFiles.length === 0) throw "No input files";
-    const file = inputFiles[0];
+    const outputFiles: FileData[] = [];
+    for (const file of inputFiles) outputFiles.push(await this.convertFile(file, inputFormat, outputFormat));
+    return outputFiles;
+  }
+
+  private async convertFile(file: FileData, inputFormat: FileFormat, outputFormat: FileFormat): Promise<FileData> {
     const baseName = (() => {
       const idx = file.name.lastIndexOf('.');
       return idx > 0 ? file.name.slice(0, idx) : file.name;
@@ -212,7 +233,7 @@ class floHandler implements FormatHandler {
       ) {
         const pcm16 = floatTo16BitPCM(samples);
         const wav = buildWav(pcm16, sampleRate, channels, 16);
-        return [{ bytes: wav, name: baseName + ".wav" }];
+        return { bytes: wav, name: baseName + ".wav" };
       }
 
       if (
@@ -220,12 +241,12 @@ class floHandler implements FormatHandler {
         outputFormat.mime === "video/f32le"
       ) {
         const out = new Uint8Array(samples.buffer.slice(0));
-        return [{ bytes: out, name: baseName + ".pcm" }];
+        return { bytes: out, name: baseName + ".pcm" };
       }
 
       // If target is flo, just return same bytes
       if (outputFormat.internal === "flo") {
-        return [{ bytes: new Uint8Array(file.bytes), name: file.name }];
+        return { bytes: new Uint8Array(file.bytes), name: file.name };
       }
 
       throw `floHandler: unsupported target ${outputFormat.format}`;
@@ -239,8 +260,11 @@ class floHandler implements FormatHandler {
         sampleRate: number;
         channels: number;
       } | null = null;
-      try {
-        decoded = await decodeWithBrowser(new Uint8Array(file.bytes));
+      if (inputFormat.internal === "f32le") decoded = readRawFloats(file.bytes);
+      else try {
+        decoded = inputFormat.internal === "wav"
+          ? await readWav(file.bytes)
+          : await decodeWithBrowser(new Uint8Array(file.bytes));
       } catch (e) {
         // fallback to ffmpeg
         decoded = await decodeWithFFmpeg(new Uint8Array(file.bytes));
@@ -253,16 +277,18 @@ class floHandler implements FormatHandler {
         const mod = await import('@flo-audio/reflo');
         floBytes = mod.encode(decoded.samples, decoded.sampleRate, decoded.channels, 32, null);
       }
-      return [{ bytes: new Uint8Array(floBytes), name: baseName + ".flo" }];
+      return { bytes: new Uint8Array(floBytes), name: baseName + ".flo" };
     }
-    if (
-      inputFormat.mime === "audio/wav" ||
-      inputFormat.internal === "wav" ||
-      inputFormat.mime === "video/f32le" ||
-      inputFormat.internal === "f32le"
-    ) {
-      // pass-through, other handlers (FFmpeg) likely handle this better. For now, just return input file.
-      return [{ bytes: new Uint8Array(file.bytes), name: file.name }];
+    if (inputFormat.internal === outputFormat.internal) {
+      return { bytes: new Uint8Array(file.bytes), name: file.name };
+    }
+    if (inputFormat.internal === "f32le" && outputFormat.internal === "wav") {
+      const { samples, sampleRate, channels } = readRawFloats(file.bytes);
+      return { bytes: buildWav(floatTo16BitPCM(samples), sampleRate, channels, 16), name: baseName + ".wav" };
+    }
+    if (inputFormat.internal === "wav" && outputFormat.internal === "f32le") {
+      const { samples } = await readWav(file.bytes);
+      return { bytes: new Uint8Array(samples.slice().buffer as ArrayBuffer), name: baseName + ".pcm" };
     }
 
     throw `floHandler: unsupported conversion ${inputFormat.format} -> ${outputFormat.format}`;

@@ -40,7 +40,8 @@ class htmlEmbedHandler implements FormatHandler {
     if (outputFormat.internal !== "html") throw "Invalid output format.";
 
     const encoder = new TextEncoder();
-    let html = "";
+    // Without this, browsers read the page as a legacy encoding
+    let html = `<meta charset="utf-8">`;
 
     if (inputFormat.internal === "text") {
       const decoder = new TextDecoder();

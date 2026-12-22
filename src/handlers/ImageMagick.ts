@@ -4,7 +4,11 @@ import {
   MagickFormat,
   MagickImageCollection,
   MagickReadSettings,
-  MagickGeometry
+  MagickGeometry,
+  MagickColors,
+  AlphaAction,
+  DitherMethod,
+  QuantizeSettings
 } from "@imagemagick/magick-wasm";
 
 import mime from "mime";
@@ -13,7 +17,15 @@ import normalizeMimeType from "../normalizeMimeType.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 import { cdnFetch } from "../cdn.ts";
-import CommonFormats from "src/CommonFormats.ts";
+import CommonFormats, { Category } from "src/CommonFormats.ts";
+
+// Formats that lose transparency, which would otherwise turn black
+const OPAQUE_FORMATS = new Set([
+  "JPEG", "JPG", "JPE", "JPS", "PJPEG", "J2K", "BMP2", "BMP3", "GIF87",
+  "PBM", "PFM", "PGM", "PNM", "PPM", "PCT", "PDB", "FITS", "G3", "GROUP4", "WBMP", "XBM",
+  "PS", "PS2", "PS3", "EPS", "EPS2", "EPS3", "EPSF", "EPSI", "EPI", "PCL"
+]);
+const ANIMATED_FORMATS = new Set(["GIF", "WEBP"]);
 
 class ImageMagickHandler implements FormatHandler {
 
@@ -36,6 +48,8 @@ class ImageMagickHandler implements FormatHandler {
       if (formatName === "svg") return;
       if (formatName === "ttf") return;
       if (formatName === "otf") return;
+      // This is AVIF sequences under a misleading name
+      if (formatName === "avi") return;
       let mimeType = format.mimeType || mime.getType(formatName);
       if (
         !mimeType
@@ -52,6 +66,10 @@ class ImageMagickHandler implements FormatHandler {
       if (formatName === "ico") description = "Microsoft Windows ICO";
       if (formatName === "mpo") description = "Multi-Picture Object";
       if (formatName === "vst") description = "Microsoft Visio Template";
+      let category = mimeType.split("/")[0];
+      if (mimeType === "application/pdf") category = Category.DOCUMENT;
+      else if (category === "application") category = Category.IMAGE;
+
       this.supportedFormats.push({
         name: description,
         format: formatName === "jpg" ? "jpeg" : formatName,
@@ -60,7 +78,7 @@ class ImageMagickHandler implements FormatHandler {
         from: mimeType === "application/pdf" ? false : format.supportsReading,
         to: format.supportsWriting,
         internal: format.format,
-        category: mimeType.split("/")[0],
+        category,
         lossless: ["png", "bmp", "tiff"].includes(formatName)
       });
     });
@@ -89,7 +107,7 @@ class ImageMagickHandler implements FormatHandler {
 
     // ====== Manual fine-tuning ======
 
-    const prioritize = ["png", "jpeg", "gif", "pdf"];
+    const prioritize = ["png", "jpeg", "gif", "pdf", "webp"];
     prioritize.reverse();
 
     this.supportedFormats.sort((a, b) => {
@@ -106,6 +124,17 @@ class ImageMagickHandler implements FormatHandler {
     inputFormat: FileFormat,
     outputFormat: FileFormat
   ): Promise<FileData[]> {
+
+    // Formats that hold several images get all files in one (PDF pages, GIF frames).
+    // The others, and icons, get one output per file.
+    const outputInfo = Magick.supportedFormats.find(f => f.format === outputFormat.internal);
+    if (inputFiles.length > 1 && (outputFormat.internal === "ICO" || !outputInfo?.supportsMultipleFrames)) {
+      const results: FileData[] = [];
+      for (const file of inputFiles) {
+        results.push(...await this.doConvert([file], inputFormat, outputFormat));
+      }
+      return results;
+    }
 
     const inputMagickFormat = inputFormat.internal as MagickFormat;
     const outputMagickFormat = outputFormat.internal as MagickFormat;
@@ -130,6 +159,12 @@ class ImageMagickHandler implements FormatHandler {
            }
           MagickImageCollection.use(fileCollection => {
             fileCollection.read(inputFile.bytes, inputSettings);
+            // Frames may only hold what changed, so complete them for pages
+            if (
+              fileCollection.length > 1
+              && ANIMATED_FORMATS.has(inputFormat.internal)
+              && !ANIMATED_FORMATS.has(outputFormat.internal)
+            ) fileCollection.coalesce();
             while (fileCollection.length > 0) {
               const image = fileCollection.shift();
               if (!image) break;
@@ -138,9 +173,20 @@ class ImageMagickHandler implements FormatHandler {
                 image.resize(geometry);
               }
               if (stripMeta) image.strip();
+              if (image.hasAlpha && OPAQUE_FORMATS.has(outputFormat.internal)) {
+                image.backgroundColor = MagickColors.White;
+                image.alpha(AlphaAction.Remove);
+              }
               outputCollection.push(image);
             }
           });
+        }
+        if (outputFormat.internal === "GIF" && outputCollection.length === 1) {
+          // The default dithering leaves visible clumps in gradients
+          const settings = new QuantizeSettings();
+          settings.colors = 256;
+          settings.ditherMethod = DitherMethod.FloydSteinberg;
+          outputCollection[0].quantize(settings);
         }
         outputCollection.write(outputMagickFormat, (bytes) => {
           resolve(new Uint8Array(bytes));

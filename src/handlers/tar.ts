@@ -3,14 +3,8 @@
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats from "src/CommonFormats.ts";
 
-import {
-  createTar,
-  createTarGzip,
-  createTarGzipStream,
-  parseTar,
-  parseTarGzip,
-  type TarFileItem,
-} from "nanotar";
+import { createTar } from "./archive.ts";
+import { readTar } from "../utils/archive-files.ts";
 import JSZip from "jszip";
 
 class tarHandler implements FormatHandler {
@@ -51,48 +45,43 @@ class tarHandler implements FormatHandler {
         const zip = new JSZip();
         await zip.loadAsync(inputFile.bytes);
 
-        const archiveFiles: TarFileItem[] = [];
+        const archiveFiles: Parameters<typeof createTar>[0] = [];
 
         for (const [filename, zipEntry] of Object.entries(zip.files)) {
           if (zipEntry.dir) {
-            archiveFiles.push({ name: filename });
+            archiveFiles.push({ name: filename, bytes: new Uint8Array(0) });
             continue;
           }
           const data = await zipEntry.async("uint8array");
 
           archiveFiles.push({
             name: filename,
-            data,
-            attrs: {
-              mtime: zipEntry.date.getTime(),
-              mode: zipEntry.unixPermissions?.toString(8)
-            }
+            bytes: data,
+            mtime: zipEntry.date.getTime(),
+            mode: zipEntry.unixPermissions ? Number(zipEntry.unixPermissions) : undefined
           });
         }
 
         const name = inputFile.name.replace(/\.zip$/i, ".tar");
-        const bytes = createTar(
-          archiveFiles,
-          {},
-        );
+        const bytes = await createTar(archiveFiles);
 
         outputFiles.push({ bytes, name });
       }
     } else if (inputFormat.internal == "tar" && outputFormat.internal == "zip") {
       for (const inputFile of inputFiles) {
-        const files = parseTar(inputFile.bytes);
+        const files = readTar(inputFile.bytes);
 
         const zip = new JSZip();
 
         for (let i = 0; i < files.length; i++) {
           const file = files[i];
-          const date = file.attrs?.mtime ? new Date(file.attrs?.mtime * 1000) : undefined;
-          const unixPermissions = file.attrs?.mode;
+          const date = file.mtime ? new Date(file.mtime) : undefined;
+          const unixPermissions = file.mode;
 
-          if (!file.data) {
+          if (file.name.endsWith("/")) {
             zip.file(file.name, null, { dir: true, date, unixPermissions });
           } else {
-            zip.file(file.name, file.data, { date, unixPermissions });
+            zip.file(file.name, file.bytes, { date, unixPermissions });
           }
           if (i % 10 === 9) {
             await new Promise(r => requestAnimationFrame(r));
@@ -105,10 +94,7 @@ class tarHandler implements FormatHandler {
         outputFiles.push({ bytes, name });
       }
     } else if (outputFormat.internal == "tar") {
-      const bytes = createTar(
-        inputFiles.map(file => ({ name: file.name, data: file.bytes })),
-        {},
-      );
+      const bytes = await createTar(inputFiles);
       const name = inputFiles.length == 1 ? inputFiles[0].name + ".tar" : "archive.tar";
       outputFiles.push({ bytes, name })
     } else {

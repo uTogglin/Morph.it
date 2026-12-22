@@ -57,7 +57,7 @@ class pyTurtleHandler implements FormatHandler {
   ): Promise<FileData[]> {
 
     if (inputFormat.internal !== "svg") throw "Invalid input format.";
-    if (outputFormat.internal !== "pyTurtle") throw "Invalid output format.";
+    if (outputFormat.internal !== "py") throw "Invalid output format.";
 
     const outputFiles: FileData[] = [];
 
@@ -68,9 +68,14 @@ class pyTurtleHandler implements FormatHandler {
       const { name, bytes } = inputFile;
       const svg_text = decoder.decode(bytes);
           const displayArea = createContainer(svg_text)
-    const svgEl = displayArea.querySelector('svg')!;
-    const python_code = pyTurtleHandler.convert_program(svgEl)
-
+    let python_code: string;
+    try {
+      const svgEl = displayArea.querySelector('svg');
+      if (!svgEl) throw new Error(`${name} has no SVG image in it.`);
+      python_code = pyTurtleHandler.convert_program(svgEl);
+    } finally {
+      (displayArea.getRootNode() as ShadowRoot).host.remove();
+    }
 
       const outputBytes = encoder.encode(python_code);
       const newName = getBaseName(name) + ".py";
@@ -117,16 +122,22 @@ class pyTurtleHandler implements FormatHandler {
         const fill = formatColor(el.getAttribute('fill') || style.fill);
         const stroke = formatColor(el.getAttribute('stroke') || style.stroke);
         const sw = parseFloat(el.getAttribute('stroke-width') || style.strokeWidth || '1');
+        if (!fill && !stroke) continue;
         const ctm = el.getScreenCTM();
         if (!ctm) continue;
 
         const tagName = el.tagName.toLowerCase();
 
-        if (tagName === 'circle' || tagName === 'ellipse') {
+        const b = el.getBBox();
+        const rx = b.width / 2;
+        const ry = b.height / 2;
+        const near = (a:number, b:number) => Math.abs(a - b) < 1e-3;
+        // Turtle only draws true circles; stretched ones are traced like any other shape
+        const isCircle = (tagName === 'circle' || tagName === 'ellipse') && near(rx, ry)
+            && near(ctm.b, 0) && near(ctm.c, 0) && near(ctm.a, ctm.d) && ctm.a > 0;
+
+        if (isCircle) {
             // native circle support
-            const b = el.getBBox();
-            const rx = b.width / 2;
-            const ry = b.height / 2;
             const cx = b.x + rx;
             const cy = b.y + ry;
 
@@ -138,7 +149,7 @@ class pyTurtleHandler implements FormatHandler {
                 type: 'circle',
                 x: startTrans.x,
                 y: -startTrans.y,
-                r: rx,
+                r: rx * ctm.a,
                 fill, stroke, sw
             });
 
@@ -161,8 +172,8 @@ class pyTurtleHandler implements FormatHandler {
                 const tempP = (tagName === 'path') ? document.createElementNS("http://www.w3.org/2000/svg", "path") : el;
                 if (tagName === 'path') tempP.setAttribute("d", seg.toString());
 
-                if (tagName === 'path' || tagName === 'polyline' || tagName === 'polygon') {
-                    document.body.appendChild(tempP);
+                if (tagName !== 'rect') {
+                    if (tagName === 'path') document.body.appendChild(tempP);
                     try {
                     const len = tempP.getTotalLength();
                     const step = Math.max(len / MAX_POINTS_PER_PATH, 0.5);
@@ -173,10 +184,9 @@ class pyTurtleHandler implements FormatHandler {
                         pts.push({ x: trans.x, y: -trans.y });
                     }
                     } finally {
-                    document.body.removeChild(tempP);
+                    if (tagName === 'path') document.body.removeChild(tempP);
                     }
                 } else {
-                    const b = el.getBBox();
                     const corners = [{x:b.x, y:b.y}, {x:b.x+b.width, y:b.y}, {x:b.x+b.width, y:b.y+b.height}, {x:b.x, y:b.y+b.height}];
                     corners.forEach(c => {
                         pt.x = c.x; pt.y = c.y;
@@ -210,11 +220,13 @@ class pyTurtleHandler implements FormatHandler {
     for (const shape of shapeData) {
         if (!(shape)) continue
 
-        py += `t.penup()\nt.pensize(${shape.sw})\nt.pencolor("${shape.stroke || 'black'}")\n`;
+        py += "t.penup()\n";
+        if (shape.stroke) py += `t.pensize(${shape.sw})\nt.pencolor("${shape.stroke}")\n`;
+        const penDown = shape.stroke ? "t.pendown()\n" : "";
         if (shape.fill) py += `t.fillcolor("${shape.fill}")\n`;
 
-        if (shape.type === 'circle'&& shape.x) {
-            py += `t.goto(${shape.x.toFixed(2)}, ${shape.y.toFixed(2)})\nt.setheading(0)\n`;
+        if (shape.type === 'circle' && shape.x !== undefined) {
+            py += `t.goto(${shape.x.toFixed(2)}, ${shape.y.toFixed(2)})\nt.setheading(0)\n${penDown}`;
             if (shape.fill) py += "t.begin_fill()\n";
             py += `t.circle(${shape.r.toFixed(2)})\n`;
             if (shape.fill) py += "t.end_fill()\n";
@@ -223,7 +235,7 @@ class pyTurtleHandler implements FormatHandler {
 
             if (shape.fill) py += "t.begin_fill()\n";
 
-            py += `t.goto(${shape.points[0].x.toFixed(2)}, ${shape.points[0].y.toFixed(2)})\nt.pendown()\n`;
+            py += `t.goto(${shape.points[0].x.toFixed(2)}, ${shape.points[0].y.toFixed(2)})\n${penDown}`;
             for (let i = 1; i < shape.points.length; i++) {
                 py += `t.goto(${shape.points[i].x.toFixed(2)}, ${shape.points[i].y.toFixed(2)})\n`;
             }

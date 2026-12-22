@@ -9,6 +9,7 @@ export default defineConfig({
       "@sqlite.org/sqlite-wasm",
       "7z-wasm",
       "onnxruntime-web",
+      "djvu-rs",
     ]
   },
   base: "/",

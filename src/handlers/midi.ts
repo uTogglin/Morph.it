@@ -94,8 +94,8 @@ export class midiCodecHandler implements FormatHandler {
       { name: "NokRing",       format: "rtttl",  extension: "nokring",mime: "audio/rtttl",  from: true,  to: false, internal: "rtttl", category: "text",  lossless: false },
       { name: "GRUB Init Tune",format: "grub",   extension: "grub",   mime: "text/plain",   from: true,  to: true,  internal: "grub",  category: "text",  lossless: false },
       CommonFormats.TEXT.builder("txt").allowFrom().allowTo().markLossless(),
-      // PNG spectrogram -> MIDI (matches meyda's internal="image" so routing picks
-      // up the audio->png->mid path automatically)
+      // PNG spectrogram -> MIDI (routing picks up the audio->png->mid path
+      // automatically)
       CommonFormats.PNG.builder("png").allowFrom().allowTo()
     );
     this.ready = true;
@@ -116,7 +116,10 @@ export class midiCodecHandler implements FormatHandler {
 
       let table: any[];
 
-      if (inputFormat.internal === "image") {
+      if (inputFormat.internal === "png") {
+        // Text output of a picture is for other handlers (e.g. ASCII art)
+        if (outputFormat.internal !== "mid") throw new Error("Pictures can only be converted to MIDI.");
+
         // PNG spectrogram: decode pixels then extract notes
         const blob   = new Blob([inputFile.bytes as BlobPart], { type: inputFormat.mime });
         const url    = URL.createObjectURL(blob);
@@ -168,7 +171,7 @@ export class midiCodecHandler implements FormatHandler {
         const bytes = buildMidi(table);
         outputFiles.push({ bytes, name: baseName + "." + outputFormat.extension });
 
-      } else if (outputFormat.internal === "image") {
+      } else if (outputFormat.internal === "png") {
         // Render piano roll onto a PNG using the same frequency->row mapping as pngToMidi
         const { pixels, width, height } = midiToPng(table);
         const canvas = document.createElement("canvas");

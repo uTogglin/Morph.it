@@ -33,6 +33,20 @@ const INI_FORMAT = new FormatDefinition(
   Category.DATA
 );
 
+/** Resolve YAML merge keys (`<<: *defaults`), which confbox leaves as they are. A map's own keys win. */
+function applyMergeKeys(value: any, done = new Set<object>()) {
+  if (!value || typeof value !== "object" || done.has(value)) return;
+  done.add(value);
+  for (const child of Object.values(value)) applyMergeKeys(child, done);
+  if (Array.isArray(value) || !Object.hasOwn(value, "<<")) return;
+  const sources = [value["<<"]].flat();
+  if (!sources.every(s => s && typeof s === "object" && !Array.isArray(s))) return;
+  const entries = Object.entries(value).filter(([key]) => key !== "<<");
+  for (const key of Object.keys(value)) delete value[key];
+  // Of several sources, the first one with a key wins
+  Object.assign(value, ...[...sources].reverse(), Object.fromEntries(entries));
+}
+
 class configHandler implements FormatHandler {
   public name: string = "config";
   public ready: boolean = true;
@@ -74,10 +88,11 @@ class configHandler implements FormatHandler {
           object = parseJSON5(text);
           break;
         case "jsonc":
-          object = parseJSONC(text);
+          object = parseJSONC(text, { allowTrailingComma: true });
           break;
         case "yaml":
           object = parseYAML(text);
+          applyMergeKeys(object);
           break;
         case "toml":
           object = parseTOML(text);
@@ -101,7 +116,8 @@ class configHandler implements FormatHandler {
           outText = stringifyJSONC(object);
           break;
         case "yaml":
-          outText = stringifyYAML(object);
+          // Compact input makes confbox remember an indent of 0, which would flatten nested YAML
+          outText = stringifyYAML(object, inputFormat.internal === "yaml" ? undefined : { indent: 2 });
           break;
         case "toml":
           outText = stringifyTOML(object);

@@ -1,3 +1,4 @@
+import { FinalError } from "../utils/final-error.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
 
@@ -21,7 +22,8 @@ class FFmpegHandler implements FormatHandler {
     ["matroska", "Matroska / WebM"],
     ["mov", "QuickTime / MOV"],
     ["3gp", "3GPP Multimedia Container"],
-    ["3g2", "3GPP2 Multimedia Container"]
+    ["3g2", "3GPP2 Multimedia Container"],
+    ["asf", "Windows Media Video (ASF)"]
   ]);
 
   public name: string = "FFmpeg";
@@ -145,6 +147,7 @@ class FFmpegHandler implements FormatHandler {
       if (description.startsWith("piped ")) continue;
       if (description.toLowerCase().includes("subtitle")) continue;
       if (description.toLowerCase().includes("manifest")) continue;
+      if (/\btesting\b/i.test(description)) continue;
 
       for (const format of formats) {
 
@@ -153,7 +156,9 @@ class FFmpegHandler implements FormatHandler {
 
         let extension, mimeType;
         try {
-          const details = await getMuxerDetails(primaryFormat);
+          // "matroska,webm" and the like: prefer the format's own details
+          const own = format === formats[0] ? null : await getMuxerDetails(format).catch(() => null);
+          const details = own ?? await getMuxerDetails(primaryFormat);
           extension = details.extension;
           mimeType = details.mimeType;
         } catch (e) {
@@ -228,10 +233,16 @@ class FFmpegHandler implements FormatHandler {
     for (const f of this.supportedFormats) {
       if (notWritable.has(f.internal)) f.to = false;
     }
-    this.supportedFormats = this.supportedFormats.filter(f => f.from || f.to);
+    // Lyrics are text; the subtitle handler reads and writes them.
+    this.supportedFormats = this.supportedFormats.filter(f => (f.from || f.to) && f.internal !== "lrc");
     // RTSP stalls when attempted
     const rtspIdx = this.supportedFormats.findIndex(c => c.internal === "rtsp");
     if (rtspIdx >= 0) this.supportedFormats.splice(rtspIdx, 1);
+
+    // The ADTS muxer writes what the AAC demuxer reads
+    for (const f of this.supportedFormats) {
+      if (f.format === "adts") f.format = "aac";
+    }
 
     // Add .qta (QuickTime Audio) support - uses same mov demuxer
     this.supportedFormats.push({
@@ -241,7 +252,27 @@ class FFmpegHandler implements FormatHandler {
       mime: "video/quicktime",
       from: true,
       to: true,
-      internal: "mov"
+      internal: "mov",
+      category: "audio"
+    });
+
+    // More names for containers FFmpeg lists under another extension
+    this.supportedFormats.push(
+      CommonFormats.WMV.builder("asf").allowFrom().allowTo(),
+      CommonFormats.MTS.builder("mpegts").allowFrom(),
+      CommonFormats.M2TS.builder("mpegts").allowFrom(),
+      CommonFormats.M4B.builder("m4a").allowFrom()
+    );
+    // Xbox 360 audio is a WAV file with its own codec, which FFmpeg only decodes
+    for (const extension of ["xma", "xma2"]) this.supportedFormats.push({
+      name: "Xbox 360 Audio",
+      format: extension,
+      extension,
+      mime: "audio/x-xma",
+      from: true,
+      to: false,
+      internal: "wav",
+      category: "audio"
     });
 
     // Normalize Bink metadata to ensure ".bik" files are detected by extension.
@@ -263,9 +294,14 @@ class FFmpegHandler implements FormatHandler {
       }
     }
 
-    // Add PNG input explicitly - FFmpeg otherwise treats both PNG and
-    // APNG as the same thing.
-    this.supportedFormats.push(CommonFormats.PNG.builder("png").allowFrom());
+    // Add PNG explicitly - FFmpeg otherwise treats both PNG and
+    // APNG as the same thing. As output, it's the first frame of a video.
+    this.supportedFormats.push(CommonFormats.PNG.builder("png").allowFrom().allowTo().markLossless());
+    this.supportedFormats.push(CommonFormats.JPEG.builder("jpeg").allowTo());
+    // FFmpeg reads WebP through a demuxer with another name than its muxer
+    if (this.supportedFormats.some(f => f.internal === "webp_anim" && f.from)) {
+      this.supportedFormats.push(CommonFormats.WEBP.builder("webp_anim").allowFrom());
+    }
 
     this.#ffmpeg.terminate();
 
@@ -278,6 +314,19 @@ class FFmpegHandler implements FormatHandler {
    */
   cancel () {
     this.terminateFFmpeg();
+  }
+
+  /** One plain FFmpeg run in a fresh instance, for handlers that build their own command */
+  async run (args: string[], input: FileData, outputName?: string): Promise<{ log: string, output?: Uint8Array }> {
+    if (!this.#ffmpeg) throw new Error("Handler not initialized.");
+    await this.reloadFFmpeg();
+    await this.#ffmpeg.writeFile(input.name, new Uint8Array(input.bytes));
+    const log = await this.getStdout(async () => {
+      await this.#ffmpeg!.exec(args);
+    });
+    if (!outputName) return { log };
+    const output = await this.#ffmpeg.readFile(outputName).catch(() => undefined);
+    return { log, output: output instanceof Uint8Array ? output : undefined };
   }
 
   async doConvert (
@@ -316,7 +365,12 @@ class FFmpegHandler implements FormatHandler {
 
     const command = ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt"];
     try { if (localStorage.getItem("convert-privacy") === "true") command.push("-map_metadata", "-1"); } catch {}
-    command.push("-f", outputFormat.internal);
+    if (outputFormat.internal === "png" || outputFormat.internal === "jpeg") {
+      command.push("-f", "image2", "-update", "1", "-frames:v", "1");
+      command.push(...outputFormat.internal === "png" ? ["-c:v", "png"] : ["-c:v", "mjpeg", "-q:v", "2"]);
+    } else {
+      command.push("-f", outputFormat.internal);
+    }
     if (isSlideshow && ["mp4", "mov", "ipod", "3gp", "3g2"].includes(outputFormat.internal)) {
       command.push("-fps_mode", "cfr");
     }
@@ -333,6 +387,12 @@ class FFmpegHandler implements FormatHandler {
     } else if (outputFormat.internal === "3gp" || outputFormat.internal === "3g2") {
       // The default audio codec (AMR) has no encoder in FFmpeg WASM.
       command.push("-c:a", "aac");
+    } else if (outputFormat.internal === "asf") {
+      // The default bitrates are far too low for this old codec
+      command.push("-b:v", "15M", "-b:a", "192k");
+    } else if (outputFormat.internal === "webp") {
+      // Repeat forever like GIF does; the default plays once
+      command.push("-loop", "0");
     } else if (
       ["flac", "oga", "wv"].includes(outputFormat.internal)
       && !["wav", "w64", "aiff", "flac", "wv"].includes(inputFormat.internal)
@@ -342,7 +402,22 @@ class FFmpegHandler implements FormatHandler {
       // Lossless inputs start with a full frame, so the encoder's default is best.
       command.push("-frame_size:a", "4096");
     }
+    if (outputFormat.category === "audio") {
+      // Leave out cover art: Ogg, for one, would turn it into a video track
+      command.push("-vn");
+    }
     if (args) command.push(...args);
+    if (
+      ["image/png", "image/webp", "image/gif"].includes(inputFormat.mime)
+      && outputFormat.category === "video"
+    ) {
+      // Transparency would turn black, and make the VP9 encoder for WebM fail.
+      // FFmpeg takes the last filter given, so that one has to include this.
+      const index = command.lastIndexOf("-vf");
+      let filters = index < 0 ? "" : `,${command.splice(index, 2)[1]}`;
+      if (outputFormat.internal === "webm") filters += ",format=yuv420p";
+      command.push("-vf", `format=rgba,split[a][b];[a]drawbox=color=white:replace=1:t=fill[w];[w][b]overlay=format=auto${filters}`);
+    }
     command.push("output");
 
     const stdout = await this.getStdout(async () => {
@@ -386,6 +461,13 @@ class FFmpegHandler implements FormatHandler {
 
       throw stdout;
     }
+
+    // Without this the search would go on for a sound track that isn't there
+    if (
+      outputFormat.category === "audio"
+      && /\bVideo:/.test(stdout) && !/\bAudio:/.test(stdout)
+      && inputFormat.mime.startsWith("video/")
+    ) throw new FinalError("This video has no sound.", ["audio"]);
 
     let bytes: Uint8Array;
 

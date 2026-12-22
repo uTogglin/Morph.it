@@ -1,8 +1,31 @@
+import { decode, encode } from "../utils/file-utils.ts";
+import {
+  bundleTypstAssets, collectTypstAssetFiles, normalizeTypstAssetPaths, postprocessTypstFromPandoc, preprocessHtmlForTypst,
+} from "./typst.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import CommonFormats from "src/CommonFormats.ts";
 
 import mime from "mime";
 import normalizeMimeType from "../normalizeMimeType.ts";
+import { FinalError } from "../utils/final-error.ts";
+import { hasOnlyPlayers } from "../utils/only-players.ts";
+
+/** Whether an HTML page has pictures or players, but no text */
+function hasOnlyMedia (html: string): boolean {
+  const { body } = new DOMParser().parseFromString(html, "text/html");
+  body.querySelectorAll("script, style, template").forEach(e => e.remove());
+  // Descriptions are all that text can show of a picture
+  return !body.textContent?.trim()
+    && !body.querySelector("img[alt]:not([alt=''])")
+    && !!body.querySelector("img, svg, picture, audio, video, canvas, iframe, object, embed");
+}
+
+/** Whether an HTML page would come out blank, as it only holds media */
+function isBlankWithout (html: string, outputFormat: string): boolean {
+  // Pandoc drops audio and video. PDF files, made through Typst, can show a frame instead.
+  if (outputFormat === "typst") return hasOnlyPlayers(html);
+  return outputFormat === "plain" && hasOnlyMedia(html);
+}
 
 class pandocHandler implements FormatHandler {
 
@@ -250,14 +273,31 @@ class pandocHandler implements FormatHandler {
 
     for (const inputFile of inputFiles) {
 
-      const files = {
-        [inputFile.name]: new Blob([inputFile.bytes as BlobPart])
+      if (
+        inputFormat.mime === "text/html"
+        && isBlankWithout(new TextDecoder().decode(inputFile.bytes), outputFormat.internal)
+      ) throw new Error(`"${inputFile.name}" has nothing to show in this format.`);
+
+      if (
+        inputFormat.mime === "text/html"
+        && ["latex", "beamer", "context"].includes(outputFormat.internal)
+        && hasOnlyMedia(new TextDecoder().decode(inputFile.bytes))
+      ) throw new FinalError("There is no text to put in a TeX file, and it can't hold pictures.", ["document"]);
+
+      // Pandoc's file system has no folders
+      const vfsInputName = inputFile.name.replace(/^.*[\/\\]/, "") || "input.bin";
+      const isTypst = outputFormat.internal === "typst";
+      const sourceBytes = isTypst && inputFormat.internal === "html"
+        ? encode(preprocessHtmlForTypst(decode(inputFile.bytes)))
+        : inputFile.bytes;
+      const files: Record<string, any> = {
+        [vfsInputName]: new Blob([sourceBytes as BlobPart])
       };
 
       let options: Record<string, any> = {
         from: inputFormat.internal,
         to: outputFormat.internal,
-        "input-files": [inputFile.name],
+        "input-files": [vfsInputName],
         "output-file": "output",
         "embed-resources": true,
         "html-math-method": "mathjax",
@@ -269,6 +309,12 @@ class pandocHandler implements FormatHandler {
         options["html-math-method"] = "mathml";
       }
 
+      // Typst can't embed pictures: take them out here, then carry them along in the file
+      if (isTypst) {
+        options.standalone = true;
+        options["extract-media"] = "media";
+      }
+
       const { stderr } = await this.convert(options, null, files);
 
       if (stderr) throw new Error(stderr);
@@ -277,7 +323,20 @@ class pandocHandler implements FormatHandler {
       if (!(outputBlob instanceof Blob)) continue;
 
       const arrayBuffer = await outputBlob.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuffer);
+      let bytes = new Uint8Array(arrayBuffer);
+      if (isTypst) {
+        const typst = normalizeTypstAssetPaths(
+          postprocessTypstFromPandoc(decode(bytes)),
+          await collectTypstAssetFiles(files, [vfsInputName]),
+        );
+        bytes = encode(await bundleTypstAssets(typst, files, [vfsInputName]));
+      }
+      if (
+        outputFormat.internal === "plain"
+        && !/^(docx|odt|pptx|xlsx|epub)/.test(inputFormat.internal)
+        && bytes.length < 16
+        && !new TextDecoder().decode(bytes).trim()
+      ) throw new Error(`"${inputFile.name}" holds no text.`);
       const name = inputFile.name.split(".").slice(0, -1).join(".") + "." + outputFormat.extension;
 
       outputFiles.push({ bytes, name });

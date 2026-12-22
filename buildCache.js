@@ -1,5 +1,8 @@
 import puppeteer from "puppeteer";
 
+// Without a limit, a page that never finishes loading hangs the build
+const TIMEOUT_MS = 10 * 60 * 1000;
+
 const minify = (process.argv[3] === "--minify");
 
 const outputPath = process.argv[2] || "cache.json";
@@ -16,25 +19,30 @@ const server = Bun.serve({
     if (!(await file.exists())) return new Response("Not Found", { status: 404 });
     return new Response(file);
   },
-  port: 8080
+  port: 0 // any free port
 });
 
 const browser = await puppeteer.launch({
   headless: "new",
+  protocolTimeout: TIMEOUT_MS,
   args: ["--no-sandbox", "--disable-setuid-sandbox"]
 });
 
 const page = await browser.newPage();
 
-await Promise.all([
+try {
+await Promise.race([Promise.all([
   new Promise(resolve => {
     page.on("console", msg => {
       const text = msg.text();
       if (text === "Built initial format list.") resolve();
     });
   }),
-  page.goto("http://localhost:8080/index.html")
-]);
+  page.goto(`http://localhost:${server.port}/index.html`)
+]), new Promise((_, reject) => {
+  page.on("pageerror", (error) => console.error(error));
+  setTimeout(() => reject(new Error("The format list was not built in time.")), TIMEOUT_MS).unref();
+})]);
 
 const cacheJSON = await page.evaluate((minify) => {
   if (minify === true) {
@@ -48,6 +56,7 @@ const cacheJSON = await page.evaluate((minify) => {
 }, minify);
 
 await Bun.write(outputPath, cacheJSON);
-
-await browser.close();
-server.stop();
+} finally {
+  await browser.close();
+  server.stop();
+}
