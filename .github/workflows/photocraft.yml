@@ -107,7 +107,7 @@ jobs:
           restore-keys: photocraft-build-
       - run: python3 photocraft/tools/stamp.py "$SRC" "$SRC/photocraft/target/sources.json"
       - name: Build the site
-        run: bash photocraft/tools/package.sh "$SRC" "$GITHUB_WORKSPACE/site" ${{ inputs.final && ' ' || 'fast' }}
+        run: bash photocraft/tools/package.sh "$SRC" "$GITHUB_WORKSPACE/site" ${{ (inputs.final || contains(github.event.head_commit.message, 'final build')) && ' ' || 'fast' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

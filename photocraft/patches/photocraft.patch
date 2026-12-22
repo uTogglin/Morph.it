@@ -908,6 +908,19 @@ index e72d0cb..ab08aee 100644
              // With the macOS menu bar the menus are at the top of the screen instead.
              if app.services.native_menu.is_none() {
                  crate::menus::menu_bar(app, ui);
+diff --git a/crates/ui-egui/src/smart_svg_ui.rs b/crates/ui-egui/src/smart_svg_ui.rs
+index c96119e..d057741 100644
+--- a/crates/ui-egui/src/smart_svg_ui.rs
++++ b/crates/ui-egui/src/smart_svg_ui.rs
+@@ -228,7 +228,7 @@ const KEY: &str = "layer.smartObjects.editSvg";
+ 
+ /// Each choice with its id in the dialog's `editor` field and its label.
+ const CHOICES: [(Editor, &str, &str); 4] = [
+-    (Editor::VectorCraft, "vectorCraft", "VectorCraft"),
++    (Editor::VectorCraft, "vectorCraft", "Vector editor"),
+     (Editor::Illustrator, "illustrator", "Adobe Illustrator"),
+     (Editor::Program, "program", "Other application"),
+     (Editor::Internal, "internal", "PhotoCraft (internal editor)"),
 diff --git a/crates/ui-egui/src/text/served_fonts.rs b/crates/ui-egui/src/text/served_fonts.rs
 index 0f85380..0794da2 100644
 --- a/crates/ui-egui/src/text/served_fonts.rs
