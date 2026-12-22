@@ -2,6 +2,8 @@
 import normalizeMimeType from "./normalizeMimeType.js";
 import { prescanFiles, getCachedDetectedMime, isWrappedFormat } from "./utils/detect-format.js";
 import handlers from "./handlers";
+import requestedHandlers from "./handlers/requested/index.ts";
+import { sortFormatCache } from "./utils/handler-order.ts";
 import { TraversionGraph, type DeadRoute } from "./TraversionGraph.js";
 import JSZip from "jszip";
 import { gzip as pakoGzip } from "pako";
@@ -1474,6 +1476,7 @@ async function buildOptionList () {
       }
     }));
   }
+  window.supportedFormatCache = sortFormatCache(window.supportedFormatCache, handlers, requestedHandlers);
 
   for (const handler of handlers) {
     const supportedFormats = window.supportedFormatCache.get(handler.name);

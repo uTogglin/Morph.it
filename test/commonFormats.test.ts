@@ -217,3 +217,17 @@ afterAll(async () => {
   await browser.close();
   server.stop();
 });
+
+// Sound must not take a detour through a picture
+test("mp3 → wav", async () => {
+
+  const conversion = await attemptConversion(
+    ["gaster.mp3"],
+    CommonFormats.MP3,
+    CommonFormats.WAV
+  );
+
+  expect(conversion).toBeTruthy();
+  expect(conversion!.path.map(c => c.format.mime)).toEqual(["audio/mpeg", "audio/wav"]);
+
+}, { timeout: 60000 });
