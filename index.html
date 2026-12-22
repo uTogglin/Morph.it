@@ -30,17 +30,15 @@
     <!-- include src/pages/pdf/pdf.html -->
     <!-- include src/pages/video/video.html -->
 
-    <!-- Results of Convert and Compress (app/output-tray.ts) -->
-    <div id="output-tray" class="legacy">
-      <div class="output-tray-header">
-        <span>Finished files</span>
-        <div class="output-tray-actions">
-          <button id="download-all-btn">Download all</button>
-          <button id="clear-output-btn">Clear</button>
-        </div>
+    <!-- Results of all tools that save files (app/output-tray.ts) -->
+    <section id="output-tray" aria-labelledby="output-tray-title" hidden>
+      <div class="ot-head">
+        <h2 id="output-tray-title">Finished files</h2>
+        <button id="download-all-btn">Download all</button>
+        <button id="clear-output-btn">Clear</button>
       </div>
-      <div id="output-tray-grid"></div>
-    </div>
+      <ul id="output-tray-grid"></ul>
+    </section>
   </main>
 
   <!-- include src/ui/legacy-icons.html -->

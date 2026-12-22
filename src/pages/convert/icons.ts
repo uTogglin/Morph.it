@@ -6,4 +6,5 @@ export const icon = iconsWith({
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/>',
   ok: '<path d="M5 12.500l4.5 4.500L19 7"/>',
   warn: '<path d="M12 4l9 16H3zM12 10v5M12 17.200v.6"/>',
+  file: '<path d="M6 3h8l5 5v13H6zM14 3v5h5"/>',
 });

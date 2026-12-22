@@ -1,155 +1,21 @@
-/* =========================================
-   4b. OUTPUT TRAY
-   ========================================= */
-#output-tray {
-  display: none;
-  margin: 0 24px 24px;
-  background: var(--surface-color);
-  border: 1px solid var(--input-border);
-  border-radius: var(--radius);
-  padding: 20px 24px;
-  box-sizing: border-box;
-}
-#output-tray.visible { display: block; }
-
-.output-tray-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-.output-tray-header span {
-  font-weight: 700;
-  font-size: 1rem;
-}
-.output-tray-actions { display: flex; gap: 6px; }
-.output-tray-actions button {
-  padding: 6px 14px;
-  border: 1px solid var(--input-border);
-  border-radius: 50px;
-  background: var(--card-bg);
-  color: var(--text-main);
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all var(--transition);
-}
-.output-tray-actions button:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-#output-tray-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  width: 100%;
-  overflow-y: auto;
-  max-height: 280px;
-  padding: 4px 4px 4px 2px;
-  box-sizing: border-box;
-}
-
-.output-item {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 80px;
-  gap: 6px;
-  flex-shrink: 0;
-  position: relative;
-  cursor: grab;
-}
-.output-item:active { cursor: grabbing; }
-
-.output-item-thumb {
-  width: 72px;
-  height: 72px;
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--upload-icon-bg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--input-border);
-  flex-shrink: 0;
-  position: relative;
-}
-.output-item-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.output-item-name {
-  font-size: 0.65rem;
-  color: var(--text-muted);
-  text-align: center;
-  width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.output-item-size {
-  font-size: 0.6rem;
-  color: var(--text-muted);
-  text-align: center;
-  opacity: 0.7;
-}
-.output-download-btn {
-  position: absolute;
-  bottom: -2px;
-  right: -2px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: var(--on);
-  border: 2px solid var(--surface-color);
-  font-size: 12px;
-  line-height: 1;
-  padding: 0;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background var(--transition);
-  z-index: 2;
-}
-.output-download-btn:hover {
-  background: var(--accent-hover);
-}
-
-.output-copy-btn {
-  position: absolute;
-  bottom: -2px;
-  left: -2px;
-  height: 22px;
-  border-radius: 11px;
-  background: var(--accent);
-  color: var(--on);
-  border: 2px solid var(--surface-color);
-  font-size: 0.55rem;
-  font-weight: 700;
-  line-height: 1;
-  padding: 0 6px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background var(--transition);
-  z-index: 2;
-  white-space: nowrap;
-}
-.output-copy-btn:hover {
-  background: var(--accent-hover);
-}
-.output-copy-btn:disabled {
-  opacity: 0.7;
-  cursor: default;
-}
-@media only screen and (max-width: 800px) {
-  #output-tray { margin: 0 12px 12px; }
-
-}
+/* Finished files below the page, see output-tray.ts */
+#output-tray { max-width: 1440px; margin: 0 auto; padding: 10px 60px 48px 56px; }
+.ot-head { display: flex; align-items: center; gap: 22px; padding-top: 14px; border-top: 1px solid var(--ln); }
+.ot-head h2 { font-size: 20px; font-weight: 600; letter-spacing: -.03em; margin-right: auto; }
+.ot-head button { min-height: 44px; font-size: 15px; font-weight: 500; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--pen); }
+.ot-head button:hover { color: var(--r); }
+#output-tray-grid { list-style: none; display: grid; grid-template-columns: repeat(auto-fill,minmax(148px,1fr)); gap: 14px; margin: 10px 0 0; padding: 2px; max-height: 420px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
+.ot-file { position: relative; min-width: 0; padding: 9px 9px 0; border-radius: 8px; background: linear-gradient(165deg,var(--m1),var(--m2) 70%); box-shadow: inset 0 1px 0 var(--edge), 0 2px 3px var(--sh); cursor: grab; }
+.ot-file:active { cursor: grabbing; }
+.ot-file>:is(img,.win) { display: grid; place-items: center; width: 100%; height: 88px; object-fit: cover; border-radius: 4px; background: var(--t2); color: var(--q); }
+.ot-file .win b { font-size: 20px; font-weight: 600; letter-spacing: -.02em; }
+.ot-file .win .i { width: 28px; height: 28px; }
+.ot-file>.snd { color: var(--sndink); }
+.ot-file>b { display: block; margin-top: 9px; font-size: 14px; font-weight: 500; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-file>span { font-size: 13px; color: var(--q); }
+.ot-file>div:last-child { display: flex; gap: 6px; padding: 7px 0 9px; }
+.ot-file button { flex: 1; display: grid; place-items: center; height: 36px; border-radius: 8px; background: var(--btn); box-shadow: inset 0 0 0 1px var(--btnln); }
+.ot-file button:hover { background: var(--btnh); color: var(--r); }
+.ot-file button .i { width: 18px; height: 18px; }
+@media(max-width:1339px) { #output-tray { padding: 10px 40px 48px; max-width: 900px; } }
+@media(max-width:700px) { #output-tray { padding: 10px 16px 40px; } #output-tray-grid { grid-template-columns: 1fr 1fr; gap: 10px; max-height: none; } .ot-file button { height: 44px; } }

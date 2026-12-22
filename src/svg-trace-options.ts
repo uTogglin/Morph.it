@@ -9,10 +9,10 @@ export interface SvgTraceOptions {
 }
 
 export const SVG_TRACE_MODES: { value: SvgTraceMode; label: string; hint: string }[] = [
-  { value: "auto", label: "Auto", hint: "Picks the style that suits each picture." },
-  { value: "bw", label: "Black & white", hint: "Best for line drawings, scans and signatures." },
-  { value: "flat", label: "Flat colors", hint: "Best for logos, icons and drawings." },
-  { value: "photo", label: "Photo", hint: "Best for photos and soft gradients. Makes bigger files." }
+  { value: "auto", label: "Automatic", hint: "Suits each picture" },
+  { value: "bw", label: "Black and white", hint: "Drawings, scans" },
+  { value: "flat", label: "Flat colours", hint: "Logos, icons" },
+  { value: "photo", label: "Photo", hint: "Bigger files" }
 ];
 
 export const SVG_TRACE_DEFAULTS: SvgTraceOptions = { mode: "auto", optimize: true };

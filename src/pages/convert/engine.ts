@@ -9,10 +9,13 @@ import { RouteAttempts } from "../../utils/route-attempts.ts";
 import { yieldToPage } from "../../utils/yield-to-page.ts";
 import { convertState } from "./state.ts";
 
-const ui = {
-  popupBox: document.querySelector("#popup") as HTMLDivElement,
-  popupBackground: document.querySelector("#popup-bg") as HTMLDivElement,
-};
+/** What the page shows of a running search. Nobody has to listen. */
+export const watch: {
+  /** A route is tried, after so many others failed */
+  onAttempt?: (failed: number) => void;
+  /** How far the browser's codecs are, from 0 to 1 */
+  onProgress?: (part: number) => void;
+} = {};
 
 let deadEndHashes: Set<string>;
 /** What the routes tried for the current conversion have shown */
@@ -29,39 +32,13 @@ function isSearchOverLimit(): boolean {
     && _attempts.usedMs > (_attempts.inputWasRead ? SEARCH_LIMIT_MS : UNREAD_LIMIT_MS);
 }
 
-/** Least time between redraws while routes are tried, so that the buttons can be clicked */
-const POPUP_REDRAW_MS = 200;
-let _popupDrawnAt = 0;
-let _popupTimer: ReturnType<typeof setTimeout> | undefined;
-
-function drawProgressPopup(html: string) {
-  clearTimeout(_popupTimer);
-  const draw = () => {
-    _popupDrawnAt = performance.now();
-    ui.popupBox.innerHTML = html;
-  };
-  const wait = _popupDrawnAt + POPUP_REDRAW_MS - performance.now();
-  if (wait <= 0) draw();
-  else _popupTimer = setTimeout(draw, wait);
-}
-
 let _pageShownAt = 0;
 /** Waits until the page has been redrawn, or just handles clicks if that was a moment ago */
-async function letPageUpdate() {
+export async function letPageUpdate() {
   if (document.hidden || performance.now() - _pageShownAt < 100) return yieldToPage();
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   _pageShownAt = performance.now();
 }
-/** Number of routes tried in the last search — used for failure UI */
-let _lastSearchRoutesTried = 0;
-/** Such reasons since the last click on Convert */
-export const _failureReasons = new Set<string>();
-
-export function getFailureReasonsHtml(): string {
-  return [..._failureReasons].slice(0, 5)
-    .map(r => `<p>${r.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</p>`).join("");
-}
-
 /** Explain pairs that can only give an empty file, without trying every route */
 export function getImpossibleReason(from: FileFormat, to: FileFormat): string | null {
   const listsFormat = (handlerName: string, format: FileFormat, direction: "from" | "to") =>
@@ -87,32 +64,13 @@ function hashPath(path: ConvertPathNode[], len: number): string {
   return h;
 }
 
-export function showConversionFailedPopup(fromFmt: string, toFmt: string) {
-  const routes = _lastSearchRoutesTried;
-  window.showPopup(
-    `<h2>Conversion failed</h2>` +
-    (_failureReasons.size > 0
-      ? getFailureReasonsHtml()
-      : `<p>Could not find a working route from <b>${fromFmt}</b> to <b>${toFmt}</b>.</p>` + (routes > 0
-      ? `<p>${routes.toLocaleString()} route${routes !== 1 ? "s" : ""} explored — all failed or led to dead ends.</p>`
-      : `<p>No conversion routes exist between these formats.</p>`)) +
-    `<p style="opacity:0.7;font-size:0.9em">More about it is in Settings, under Problems.</p>` +
-    `<button onclick="window.hidePopup()">OK</button>`
-  );
-}
-
-// ── Batch Progress UI ─────────────────────────────────────────────────────
-export interface BatchFileState {
-  file: File;
-  inputOption: { format: FileFormat; handler: FormatHandler };
-  status: "queued" | "converting" | "done" | "failed" | "skipped";
-  result: FileData[] | null;
-  cancelToken: CancelToken;
-}
-interface CancelToken {
+/** Stops one file of several, and says why it could not be converted */
+export interface CancelToken {
   cancelled: boolean;
   /** Stops the step that is running, if its tool can do that */
   stop?: () => void;
+  /** Why it failed, if a tool could tell */
+  reason?: string;
 }
 
 // ── Parallel Conversion Utilities ─────────────────────────────────────────
@@ -138,7 +96,7 @@ export async function runConcurrent(
 }
 
 /**
- * Convert a single file through a pre-found route without touching popup or
+ * Convert a single file through a pre-found route without touching the
  * shared cancel state.  Each handler step is serialised per-handler so that
  * handlers with shared WASM instances (e.g. FFmpeg) don't collide.
  */
@@ -196,7 +154,8 @@ async function tryWebCodecs(
 export async function convertFileDirectly(
   fileData: FileData,
   route: ConvertPathNode[],
-  cancelToken: CancelToken
+  cancelToken: CancelToken,
+  onProgress?: (part: number) => void
 ): Promise<FileData[] | null> {
   let files: FileData[] = [fileData];
   setSvgTraceTarget(route[route.length - 1].format);
@@ -205,7 +164,7 @@ export async function convertFileDirectly(
     // Needs no other tool, so it neither starts one nor waits for one
     if (route.length === 2) {
       const isCancelled = () => cancelToken.cancelled || convertState.batchCancelled;
-      const fast = await tryWebCodecs(files, route[0], route[1], isCancelled);
+      const fast = await tryWebCodecs(files, route[0], route[1], isCancelled, onProgress);
       if (fast) return fast;
       if (isCancelled()) return null;
     }
@@ -223,12 +182,18 @@ export async function convertFileDirectly(
 
     // Serialise calls to the same handler (e.g. FFmpeg shares a virtual FS)
     const isCancelled = () => cancelToken.cancelled || convertState.batchCancelled;
-    cancelToken.stop = () => stopParallel(files);
+    /** The tool that works on this file alone right now. It can only stop as a whole. */
+    let busy: FormatHandler | null = null;
+    cancelToken.stop = () => {
+      stopParallel(files);
+      busy?.cancel?.();
+    };
     const inTurn = <T>(own: FormatHandler, run: () => Promise<T>): Promise<T> => {
       const turn = getTurn(own).catch(() => {}).then(() => {
         if (isCancelled()) throw new Error("Cancelled");
+        if (!own.parallel) busy = own;
         return run();
-      });
+      }).finally(() => { busy = null; });
       _handlerChain.set(own.name, turn.catch(() => {}));
       return turn;
     };
@@ -244,76 +209,11 @@ export async function convertFileDirectly(
       if (convertState.batchCancelled) cancelToken.cancelled = true;
       if (cancelToken.cancelled) return null;
       console.error(`[parallel] ${handler.name} error for ${fileData.name}:`, e);
-      if (e instanceof FinalError && e.endsSearchFor(route.at(-1)!.format)) _failureReasons.add(e.message);
+      if (e instanceof FinalError && e.endsSearchFor(route.at(-1)!.format)) cancelToken.reason = e.message;
       return null;
     }
   }
   return files;
-}
-
-export function showBatchProgressPopup(states: BatchFileState[]) {
-  const done = states.filter(s => s.status === "done").length;
-  const failed = states.filter(s => s.status === "failed").length;
-  const skipped = states.filter(s => s.status === "skipped").length;
-  const total = states.length;
-
-  let html = `<h2>Converting ${total} files...</h2>`;
-  html += `<div class="batch-progress-list" style="max-height:220px;overflow-y:auto;margin:10px 0;text-align:left">`;
-
-  for (let i = 0; i < states.length; i++) {
-    const s = states[i];
-    const icon = s.status === "done" ? "\u2713"
-      : s.status === "failed" ? "\u2717"
-      : s.status === "skipped" ? "\u2014"
-      : s.status === "converting" ? "\u21BB"
-      : "\u25CB";
-    const statusClass = `batch-file-${s.status}`;
-
-    const label = s.status === "converting" ? "converting\u2026"
-      : s.status === "done" ? "done"
-      : s.status === "failed" ? "failed"
-      : s.status === "skipped" ? "skipped"
-      : "queued";
-
-    const skipBtn = (s.status === "queued" || s.status === "converting")
-      ? ` <button class="batch-skip-btn" data-batch-skip="${i}">Skip</button>`
-      : "";
-
-    html += `<div class="batch-file-row ${statusClass}">`;
-    html += `<span class="batch-file-icon">${icon}</span>`;
-    html += `<span class="batch-file-name" title="${s.file.name}">${s.file.name}</span>`;
-    html += `<span class="batch-file-status">${label}</span>`;
-    html += skipBtn;
-    html += `</div>`;
-  }
-
-  html += `</div>`;
-  html += `<p style="font-size:0.9em;opacity:0.8">${done} done`;
-  if (failed > 0) html += `, ${failed} failed`;
-  if (skipped > 0) html += `, ${skipped} skipped`;
-  html += ` / ${total} total</p>`;
-  html += `<button onclick="window._cancelActiveConversion()">Cancel All</button>`;
-
-  ui.popupBox.innerHTML = html;
-  ui.popupBox.style.display = "block";
-  ui.popupBackground.style.display = "block";
-
-  // Attach skip handlers via event delegation
-  ui.popupBox.querySelectorAll("[data-batch-skip]").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const idx = parseInt((btn as HTMLElement).getAttribute("data-batch-skip")!);
-      const state = states[idx];
-      state.cancelToken.cancelled = true;
-      if (state.status === "queued") {
-        state.status = "skipped";
-        showBatchProgressPopup(states);
-      }
-      state.cancelToken.stop?.();
-      // For "converting" status: the cancelToken will cause convertFileDirectly
-      // to bail out between handler steps; status updated when it returns.
-    });
-  });
 }
 
 // ── Cancel / Skip Handlers ────────────────────────────────────────────────
@@ -348,25 +248,7 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
     }
   }
 
-  // Show conversion popup with progress bar, elapsed timer, and cancel button
-  const convertStartTime = Date.now();
-  const cancelButtons = convertState.inBatch
-    ? `<button onclick="window._skipCurrentFile()">Skip File</button> <button onclick="window._cancelActiveConversion()">Cancel All</button>`
-    : `<button onclick="window._cancelActiveConversion()">Cancel</button>`;
-  drawProgressPopup(`<h2>Converting...</h2>
-    <p>Trying <b>${pathString}</b>...</p>
-    <p id="convert-elapsed" class="search-status"></p>
-    ${cancelButtons}`);
-
-  const timerInterval = setInterval(() => {
-    const el = document.getElementById("convert-elapsed");
-    if (!el) return;
-    const seconds = Math.floor((Date.now() - convertStartTime) / 1000);
-    const min = Math.floor(seconds / 60);
-    const sec = seconds % 60;
-    el.textContent = `Elapsed: ${min}:${sec.toString().padStart(2, "0")}`;
-  }, 1000);
-
+  watch.onAttempt?.(_attempts.failures);
   setSvgTraceTarget(path[path.length - 1].format);
   _attempts.startAttempt();
   // Start from the last step that an earlier route already did
@@ -412,8 +294,6 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
       if (i < path.length - 2) _attempts.keep(hashPath(path, i + 2), files);
     } catch (e) {
       window._activeConversionHandler = null;
-      clearInterval(timerInterval);
-      clearTimeout(_popupTimer);
       _attempts.endAttempt();
 
       // If the user cancelled, don't register as a dead end
@@ -422,7 +302,6 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
       if (e instanceof FinalError && e.endsSearchFor(path.at(-1)!.format)) {
         console.error(handler.name, e.message);
         convertState.failure = { message: e.message, path };
-        _failureReasons.add(e.message);
         return null;
       }
 
@@ -437,12 +316,6 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
       window.traversionGraph.addDeadEndPath(deadEndPath);
       _attempts.failures++;
 
-      const retryButtons = convertState.inBatch
-        ? `<button onclick="window._skipCurrentFile()">Skip File</button> <button onclick="window._cancelActiveConversion()">Cancel All</button>`
-        : `<button onclick="window._cancelActiveConversion()">Cancel</button>`;
-      drawProgressPopup(`<h2>Finding conversion route...</h2>
-        <p id="convert-search-status" class="search-status">Looking for a valid path...</p>
-        ${retryButtons}`);
       await letPageUpdate();
 
       return null;
@@ -450,8 +323,6 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
     }
   }
 
-  clearInterval(timerInterval);
-  clearTimeout(_popupTimer);
   return { files, path };
 
 }
@@ -465,33 +336,16 @@ window.tryConvertByTraversing = async function (
   window.traversionGraph.clearDeadEndPaths();
   convertState.cancelled = false;
   convertState.failure = null;
-  _lastSearchRoutesTried = 0;
   _attempts = new RouteAttempts();
-  _popupDrawnAt = 0;
 
   const impossible = getImpossibleReason(from.format, to.format);
   if (impossible) {
     convertState.failure = { message: impossible, path: null };
-    _failureReasons.add(impossible);
     return null;
   }
 
-  // Show initial search popup with cancel button
-  const searchCancelButtons = convertState.inBatch
-    ? `<button onclick="window._skipCurrentFile()">Skip File</button> <button onclick="window._cancelActiveConversion()">Cancel All</button>`
-    : `<button onclick="window._cancelActiveConversion()">Cancel</button>`;
-  ui.popupBox.innerHTML = `<h2>Finding conversion route...</h2>
-    <p id="convert-search-status" class="search-status">Searching\u2026</p>
-    <p id="convert-search-path" class="search-path"></p>
-    ${searchCancelButtons}`;
-  ui.popupBox.style.display = "block";
-  ui.popupBackground.style.display = "block";
-
   // ── Fast path: video and audio via the browser's own codecs ──
-  const fastFiles = await tryWebCodecs(files, from, to, () => convertState.cancelled, progress => {
-    const el = document.getElementById("convert-search-status");
-    if (el) el.textContent = `Converting with your browser's codecs\u2026 ${Math.min(Math.round(progress * 100), 99)}%`;
-  });
+  const fastFiles = await tryWebCodecs(files, from, to, () => convertState.cancelled, progress => watch.onProgress?.(progress));
   if (convertState.cancelled) return null;
   // The chosen format can be another tool's entry, but FFmpeg takes over if this fails for the next file
   const direct = getDirectStep(to);
@@ -510,30 +364,13 @@ window.tryConvertByTraversing = async function (
     return tool ? attemptConvertPath(files, [from, tool]) : null;
   }
 
-  // Live listener: update popup with the path currently being explored
-  let shownAt = 0;
-  const searchListener = (state: string, path: ConvertPathNode[]) => {
-    if (performance.now() - shownAt < 100) return;
-    shownAt = performance.now();
-    const pathEl = document.getElementById("convert-search-path");
-    if (!pathEl) return;
-    if (state === "searching") {
-      pathEl.innerHTML = `Exploring <b>${path.map(p => p.format.format).join(" \u2192 ")}</b>\u2026`;
-    } else if (state === "found") {
-      pathEl.innerHTML = `Found route: <b>${path.map(p => p.format.format).join(" \u2192 ")}</b>`;
-    }
-  };
-  window.traversionGraph.addPathEventListener(searchListener);
-
   let result = null;
-  _lastSearchRoutesTried = 0;
   let firstPath: ConvertPathNode[] | null = null;
   const shouldStop = () => convertState.cancelled || isSearchOverLimit();
   for await (const path of window.traversionGraph.searchPath(from, to, shouldStop)) {
     // In advanced mode, skip paths whose final handler doesn't match the
     // user's selected output handler.
     if (settings.formatList !== "simple" && to.handler && path.at(-1)?.handler.name !== to.handler.name) continue;
-    _lastSearchRoutesTried++;
     // Use exact output format if the target handler supports it
     if (path.at(-1)?.handler === to.handler) {
       path[path.length - 1] = to;
@@ -558,8 +395,6 @@ window.tryConvertByTraversing = async function (
     // the running generator will respect it on subsequent expansions.
   }
 
-  window.traversionGraph.removePathEventListener(searchListener);
-  clearTimeout(_popupTimer);
   if (!result && !convertState.cancelled && !convertState.failure && _attempts.failures > 0 && !_attempts.inputWasRead) {
     let message = getBrokenFileReason(files, from.format);
     if (!message && _attempts.failures >= MIN_FAILED_ROUTES && needsIntactFile(from.format)) {
@@ -569,7 +404,6 @@ window.tryConvertByTraversing = async function (
     }
     if (message) convertState.failure = { message, path: firstPath };
   }
-  if (convertState.failure) _failureReasons.add(convertState.failure.message);
   _attempts = new RouteAttempts(); // frees the kept files
   return result;
 }
