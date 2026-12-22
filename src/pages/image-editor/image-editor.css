@@ -61,5 +61,7 @@
   #img-bar .back span { display: none; }
   #img-bar .go { height: 44px; margin-left: 4px; }
   #img-bar .nm { justify-content: flex-start; padding: 0 6px; }
+  /* no room for the name beside undo and redo; still read out */
+  #image-page[data-editor=full] #img-bar .nm>* { position: absolute; clip-path: inset(50%); }
   #img-loading h1 { font-size: 30px; }
 }
