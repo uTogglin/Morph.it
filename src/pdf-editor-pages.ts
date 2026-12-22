@@ -22,6 +22,9 @@ export interface Page { id: number; source: number; index: number; rotate: numbe
 /** `pages` is a range such as "1-3, 7", or empty for every page. */
 export type Stamp = Watermark & { pages: string };
 
+/** Where new pages go; a number is the position of the first one. */
+export type Place = "start" | "after" | "end" | number;
+
 export interface PanelHost {
   sources: () => Source[];
   pages: () => Page[];
@@ -31,8 +34,8 @@ export interface PanelHost {
   /** Replace the page list as one undoable step. */
   change: (next: Page[], message: string) => void;
   setStamp: (stamp: Stamp | null) => void;
-  /** `at` is the position of the first new page. */
-  add: (files: File[], at: number) => void;
+  add: (files: File[], place: Place) => void;
+  /** `at` is the position of the new page. */
   addBlank: (at: number) => void;
   extract: (pages: Page[]) => void;
   close: () => void;
@@ -128,7 +131,7 @@ export function initPagePanel(host: PanelHost) {
   for (const input of [pdfInput, imageInput]) input.addEventListener("change", () => {
     const chosen = [...(input.files ?? [])];
     input.value = "";
-    if (chosen.length) host.add(chosen, insertAt());
+    if (chosen.length) host.add(chosen, where.value as Place);
   });
 
   /* ── Page actions ── */
@@ -490,7 +493,7 @@ export function initPagePanel(host: PanelHost) {
     e.stopPropagation();
     clearMarker();
     const dropped = [...(e.dataTransfer?.files ?? [])];
-    if (dropped.length) host.add(dropped, dropAt ?? host.pages().length);
+    if (dropped.length) host.add(dropped, dropAt ?? "end");
     dropAt = undefined;
   });
 

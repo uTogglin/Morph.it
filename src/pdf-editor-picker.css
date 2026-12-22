@@ -1,0 +1,87 @@
+/* The popup that asks which pages to add. Looks like #popup in style.css. */
+.pde-pick {
+  width: min(760px, 92vw); max-width: none; max-height: 85vh; padding: 0; overflow: hidden;
+  background: var(--surface-color); color: var(--text-main);
+  border: 1px solid var(--input-border); border-radius: 16px;
+  box-shadow: 0 25px 80px rgba(0, 0, 0, 0.5);
+}
+.pde-pick[open] { display: flex; flex-direction: column; margin: auto; }
+.pde-pick:focus { outline: none; }
+.pde-pick::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(4px); }
+.pde-pick h2 { margin: 0; padding: 20px 24px 12px; font-size: 1.1rem; }
+.pde-pick button { font: inherit; cursor: pointer; }
+.pde-pick-body { flex: 1; min-height: 0; padding: 0 24px 16px; overflow-y: auto; overscroll-behavior: contain; }
+.pde-pick-body .pde-error { margin: 0 0 10px; }
+
+.pde-pick-file + .pde-pick-file { margin-top: 12px; }
+.pde-pick-head {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0;
+  background: var(--surface-color); border-bottom: 1px solid var(--input-border);
+}
+.pde-pick-head h3 { flex: 0 1 auto; min-width: 0; margin: 0; font-size: 0.85rem; }
+.pde-pick-name {
+  display: block; max-width: 100%; padding: 6px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: none; background: none; color: var(--text-main); font-weight: 600;
+}
+.pde-pick-name::before { content: "▾"; display: inline-block; width: 1.1em; color: var(--text-muted); }
+.pde-pick-name[aria-expanded="false"]::before { transform: rotate(-90deg); }
+.pde-pick-count { font-size: 0.78rem; color: var(--text-muted); }
+.pde-pick-tools { display: flex; gap: 6px; margin-left: auto; }
+.pde-pick-tools button, .pde-pick-tools input, .pde-pick-where select, .pde-pick-cancel {
+  padding: 6px 10px; border: 1px solid var(--input-border); border-radius: var(--radius-sm);
+  background: var(--input-bg); color: var(--text-main); font: inherit; font-size: 0.8rem; white-space: nowrap;
+}
+.pde-pick-tools input { width: 130px; min-width: 0; }
+.pde-pick-tools input[aria-invalid="true"] { border-color: var(--color-danger); }
+.pde-pick-tools button:hover, .pde-pick-cancel:hover { border-color: var(--accent); }
+
+.pde-pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; padding-top: 10px; }
+.pde-pick-grid[hidden] { display: none; }
+.pde-pick-page {
+  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px;
+  padding: 8px 8px 6px; border: 2px solid transparent; border-radius: var(--radius-sm);
+  background: none; color: var(--text-muted); user-select: none; -webkit-user-select: none;
+}
+.pde-pick-page:hover { background: var(--list-hover); }
+.pde-pick-page[aria-checked="true"] { background: var(--accent-dim); border-color: var(--accent); color: var(--text-main); }
+.pde-pick-page:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pde-pick-paper { display: block; overflow: hidden; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }
+.pde-pick-paper canvas { display: block; width: 100%; height: 100%; }
+.pde-pick-page[aria-checked="false"] .pde-pick-paper { opacity: 0.55; }
+.pde-pick-box {
+  position: absolute; top: 5px; left: 5px;
+  display: flex; align-items: center; justify-content: center; width: 22px; height: 22px;
+  border: 2px solid #fff; border-radius: 6px; background: rgba(0, 0, 0, 0.55); color: #fff;
+}
+.pde-pick-box svg { opacity: 0; }
+.pde-pick-page[aria-checked="true"] .pde-pick-box { background: var(--accent); }
+.pde-pick-page[aria-checked="true"] .pde-pick-box svg { opacity: 1; }
+.pde-pick-num { font-size: 0.75rem; font-weight: 600; }
+
+.pde-pick-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 14px 24px; border-top: 1px solid var(--input-border); }
+.pde-pick-where { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; font-size: 0.8rem; color: var(--text-muted); }
+.pde-pick-where select { min-width: 0; }
+.pde-pick-foot > button { padding: 8px 20px; font-size: 0.9rem; }
+.pde-pick-add { border: none; border-radius: var(--radius-sm); background: var(--accent); color: #fff; font-weight: 600; white-space: nowrap; }
+.pde-pick-add:hover { background: var(--accent-hover); }
+.pde-pick-add:disabled { opacity: 0.5; cursor: default; }
+
+@media (hover: none), (pointer: coarse) {
+  .pde-pick-tools button, .pde-pick-tools input, .pde-pick-where select, .pde-pick-foot > button, .pde-pick-name { min-height: 44px; }
+  .pde-pick-tools input, .pde-pick-where select { font-size: 16px; }
+  .pde-pick-box { width: 30px; height: 30px; }
+}
+@media (max-width: 640px) {
+  .pde-pick { width: 100%; max-height: 92dvh; border-radius: 16px 16px 0 0; border-width: 1px 0 0; }
+  .pde-pick[open] { margin: auto 0 0; }
+  .pde-pick h2 { padding: 16px 16px 8px; }
+  .pde-pick-body { padding: 0 16px 12px; }
+  .pde-pick-tools { width: 100%; }
+  .pde-pick-tools input { flex: 1; width: auto; }
+  .pde-pick-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); }
+  .pde-pick-foot { flex-wrap: wrap; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .pde-pick-where { width: 100%; }
+  .pde-pick-where select { flex: 1; }
+  .pde-pick-foot > button { flex: 1; }
+}

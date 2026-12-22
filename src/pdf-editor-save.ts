@@ -84,7 +84,9 @@ export async function savePdf(job: SaveJob): Promise<Uint8Array | null> {
     for (const source of used) {
       const own = pages.filter(p => p.source === source);
       const gone = own.filter(p => hasRedaction(p.marks));
-      if (!gone.length) continue;
+      // Pages that are left out must not stay behind either, in resources they share with others.
+      const complete = (docs.get(source)?.getPageCount() ?? 1) === new Set(own.map(p => p.index)).size;
+      if (!gone.length && complete) continue;
       const doc = inputs[source].doc ??= await loadSource(sources[source].bytes, sources[source].name);
       inputs[source].hidden = clearPages(doc, gone.map(p => p.index), own.map(p => p.index));
     }
@@ -184,7 +186,7 @@ function dropSignatures(doc: PDFDocument) {
 }
 
 /**
- * Empty the pages that have redactions, and cut the resources of the other pages down
+ * Empty the pages that have redactions, and cut the resources of the other kept pages down
  * to what they use: pages often share one list, which would carry a redacted picture
  * along. Returns the annotations and form fields that must not be copied.
  */
@@ -266,7 +268,10 @@ function clearPages(doc: PDFDocument, gone: number[], kept: number[]): Set<PDFRe
       if (gone.includes(index)) continue;
       const { node } = pages[index];
       const text = pageText(pages[index]);
-      if (text === null) throw new Error("unreadable page content");
+      if (text === null) {
+        if (!gone.length) continue; // nothing secret: keep all it may need
+        throw new Error("unreadable page content");
+      }
       cut(node, context.lookup(node.getInheritableAttribute(N("Resources"))), text);
       const annots = context.lookup(node.get(N("Annots")));
       for (const a of annots instanceof PDFArray ? annots.asArray() : []) {
@@ -285,6 +290,7 @@ function clearPages(doc: PDFDocument, gone: number[], kept: number[]): Set<PDFRe
     if (defaults instanceof PDFDict) for (const key of defaults.keys()) if (!["Font", "Encoding"].includes(key.decodeText())) defaults.delete(key);
   } catch (err) {
     console.warn("[PDF Editor] Could not check shared resources:", err);
+    if (!gone.length) return hidden;
     throw new PdfFileError("This PDF is partly damaged, so it isn't certain that redacted content would really be gone. Nothing was saved.");
   }
   return hidden;

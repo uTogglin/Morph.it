@@ -8,7 +8,7 @@ import { inspectPdf, lockedMessage, PdfFileError } from "./pdf-pages.ts";
 import {
   apply, invert, loadMarks, marksToJson, paintMarks, SCENE, sceneMatrix, type Matrix, type TextEdit,
 } from "./pdf-editor-marks.ts";
-import { initPagePanel, pageSize, plural, showStamp, stampedPages, type Page, type Source, type Stamp } from "./pdf-editor-pages.ts";
+import { initPagePanel, pageSize, plural, showStamp, stampedPages, type Page, type Place, type Source, type Stamp } from "./pdf-editor-pages.ts";
 
 type PdeTool = "select" | "text" | "draw" | "highlight" | "redact" | "image";
 type HlMode = "pen" | "box";
@@ -393,7 +393,9 @@ export function initPdfEditorTool() {
           const { width, height } = (await doc.getPage(1)).getViewport({ scale: 1 });
           added.push({ name: file.name, bytes, pages: Array(doc.numPages).fill({ width, height }), problem: err.message });
         }
-        openDocs.set(first + added.length - 1, Promise.resolve(doc));
+        const source = first + added.length - 1;
+        openDocs.set(source, Promise.resolve(doc));
+        trimDocs(source);
       } catch (err) {
         console.warn("[PDF Editor] Could not read file:", err);
         problems.push(err instanceof PdfFileError ? err.message : `"${file.name}" couldn't be read. It may be damaged, or not a supported file.`);
@@ -403,7 +405,33 @@ export function initPdfEditorTool() {
     return { added, problems, signed };
   }
 
-  const pagesOf = (source: Source, index: number): Page[] => source.pages.map((_, i) => ({ id: nextId++, source: index, index: i, rotate: 0 }));
+  const pagesOf = (source: Source, index: number, which: Iterable<number> = source.pages.keys()): Page[] =>
+    [...which].map(i => ({ id: nextId++, source: index, index: i, rotate: 0 }));
+
+  /** Ask which pages of the sources from `first` on to use. Null when cancelled. */
+  async function askPages(first: number, problems: string[], places: { value: string; label: string }[], place: string) {
+    const { pickPages } = await import("./pdf-editor-picker.ts");
+    const picked = await pickPages({
+      files: sources.slice(first), problems, places, place,
+      draw: (file, index, canvas, width) => drawThumb({ id: -1, source: first + file, index, rotate: 0 }, canvas, width),
+    });
+    if (!picked) { dropSources(first); return null; }
+    picked.pages.forEach((which, i) => { if (!which.length) closeSource(first + i); });
+    // Skipped files keep their number, but not their data
+    sources = sources.map((s, i) => i >= first && !picked.pages[i - first].length ? { ...s, bytes: new Uint8Array() } : s);
+    return { pages: picked.pages.flatMap((which, i) => pagesOf(sources[first + i], first + i, which)), place: picked.place };
+  }
+
+  function closeSource(source: number) {
+    void openDocs.get(source)?.then(d => d.loadingTask.destroy(), () => {});
+    openDocs.delete(source);
+  }
+
+  /** Forget the sources from `first` on. */
+  function dropSources(first: number) {
+    for (const source of [...openDocs.keys()]) if (source >= first) closeSource(source);
+    sources = sources.slice(0, first);
+  }
 
   /** Open files as a new document. The first PDF can be view-only; it says so. */
   async function openFiles(files: File[]) {
@@ -413,10 +441,12 @@ export function initPdfEditorTool() {
     dropText.textContent = `Reading ${files[0].name}…`;
     try {
       closeDocument();
-      const { added, problems, signed } = await readFiles(files, 0, true);
-      if (added.length) {
-        sources = added;
-        state = { ...EMPTY, pages: added.flatMap(pagesOf) };
+      const merging = files.length > 1;
+      const { added, problems, signed } = await readFiles(files, 0, !merging);
+      sources = added;
+      const pages = merging ? (await askPages(0, problems.splice(0), [], ""))?.pages : added.flatMap((s, i) => pagesOf(s, i));
+      if (pages?.length) {
+        state = { ...EMPTY, pages };
         currentId = state.pages[0].id;
         uploadSection.classList.add("hidden");
         editorSection.classList.remove("hidden");
@@ -429,6 +459,7 @@ export function initPdfEditorTool() {
         if (problem) problems.unshift(`${problem} You can look at it here, but changes can't be saved.`);
         if (signed) say("This PDF has a digital signature. Saving changes will remove it.");
       }
+      if (merging) (pages ? document.getElementById("pde-pages-add")! : dropArea).focus();
       fail(problems.join(" "));
     } catch (err: any) {
       console.error("[PDF Editor] Failed to open:", err);
@@ -440,20 +471,33 @@ export function initPdfEditorTool() {
   }
 
   /** Add the pages of more files, as one undo step. */
-  async function addFiles(files: File[], at: number) {
+  async function addFiles(files: File[], place: Place) {
     if (!state.pages.length) { void openFiles(files); return; }
     if (opening || saving) return;
     opening = true;
     fail("");
     try {
-      const before = state.pages[at - 1]?.id;
-      const { added, problems, signed } = await readFiles(files, sources.length, false);
-      if (added.length && state.pages.length) {
-        const pages = added.flatMap((source, i) => pagesOf(source, sources.length + i));
-        sources = [...sources, ...added];
-        insertPages(pages, at ? state.pages.findIndex(p => p.id === before) + 1 : 0,
-          signed ? " A digital signature was found; it won't carry over to the new file." : "");
+      const before = typeof place === "number" ? state.pages[place - 1]?.id : 0;
+      const first = sources.length;
+      const { added, problems, signed } = await readFiles(files, first, false);
+      if (!state.pages.length) return;
+      sources = [...sources, ...added];
+      const at = (value: string) => value === "start" ? 0 : value === "end" ? state.pages.length
+        : state.pages.findIndex(p => p.id === (value === "after" ? currentId : before)) + 1;
+      let pages: Page[] | undefined, where = String(place);
+      if (files.every(isPicture)) pages = added.flatMap((s, i) => pagesOf(s, first + i));
+      else {
+        const places = [["start", "at the start"], ["after", `after this page (${at("after")})`], ["end", "at the end"]];
+        if (before !== 0) {
+          where = places.find(([value]) => at(value) === at(where))?.[0] ?? where;
+          if (where === String(place)) places.push([where, `where dropped (after ${at(where)})`]);
+        }
+        const from = document.activeElement as HTMLElement | null;
+        const picked = await askPages(first, problems.splice(0), places.map(([value, label]) => ({ value, label })), where);
+        (from?.offsetParent && from !== document.body ? from : document.getElementById("pde-pages-add")!).focus({ preventScroll: true });
+        if (picked) ({ pages, place: where } = picked);
       }
+      if (pages?.length) insertPages(pages, at(where), signed ? " A digital signature was found; it won't carry over to the new file." : "");
       fail(problems.join(" "));
     } finally {
       opening = false;
@@ -527,7 +571,7 @@ export function initPdfEditorTool() {
     e.stopPropagation();
     dropArea.classList.remove("drag-over");
     const files = [...(e.dataTransfer?.files ?? [])];
-    if (files.length) void addFiles(files, state.pages.length);
+    if (files.length) void addFiles(files, "end");
   });
 
   /* ── Page sidebar ── */
@@ -539,7 +583,7 @@ export function initPdfEditorTool() {
     show: showPage,
     change: changePages,
     setStamp,
-    add: (files, at) => void addFiles(files, at),
+    add: (files, place) => void addFiles(files, place),
     addBlank: at => void addBlank(at),
     extract: pages => void save(pages, `${baseName()}-pages.pdf`),
     close: () => {
@@ -1725,7 +1769,7 @@ export function initPdfEditorTool() {
 
   // Keyboard delete
   window.addEventListener("keydown", (e) => {
-    if (!fabricCanvas || pdfEditorPage.classList.contains("hidden")) return;
+    if (!fabricCanvas || opening || pdfEditorPage.classList.contains("hidden")) return;
     // Typing in a field; Fabric's own hidden one is not in the editor's markup
     if ((e.target as HTMLElement).closest?.("#pdf-editor-page input:not([type=range]):not([type=color]):not([type=checkbox])")) return;
     if (e.key === "Delete" || e.key === "Backspace") {
