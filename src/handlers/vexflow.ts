@@ -123,21 +123,35 @@ class VexFlowHandler implements FormatHandler {
       const measures = part.querySelectorAll("measure");
       console.log(`Part ${partIndex}: ${measures.length} measure(s)`);
       
+      const durationTicksOf = (el: Element) =>
+        Math.round((parseInt(el.querySelector("duration")?.textContent || "0") || 0) * ticksPerDivision);
+      let lastNoteStartTick = 0;
+
       measures.forEach((measure, measureIndex) => {
-        const notes = measure.querySelectorAll("note");
-        
-        notes.forEach((note) => {
+        Array.from(measure.children).forEach((note) => {
+          // Further voices and staves rewind or skip ahead before their notes
+          if (note.localName === "backup") {
+            partTick = Math.max(0, partTick - durationTicksOf(note));
+            return;
+          }
+          if (note.localName === "forward") {
+            partTick += durationTicksOf(note);
+            return;
+          }
+          if (note.localName !== "note") return;
+
           const isRest = note.querySelector("rest") !== null;
           const isChord = note.querySelector("chord") !== null;
           
-          // Get duration
-          const durationEl = note.querySelector("duration");
-          const duration = durationEl ? parseInt(durationEl.textContent || "0") : 0;
-          const durationTicks = Math.round(duration * ticksPerDivision);
+          const durationTicks = durationTicksOf(note);
           
           // For non-chord notes, this is where the note starts
           // For chord notes, we need to use the previous note's start time
-          let noteStartTick = partTick;
+          const noteStartTick = isChord ? lastNoteStartTick : partTick;
+          if (!isChord) {
+            lastNoteStartTick = partTick;
+            partTick += durationTicks;
+          }
           
           if (!isRest) {
             const pitchEl = note.querySelector("pitch");
@@ -180,11 +194,6 @@ class VexFlowHandler implements FormatHandler {
                 addNote(events, track, channel, noteStartTick, midiNote, durationTicks, velocity);
               }
             }
-          }
-          
-          // Only advance time if this is not a chord note
-          if (!isChord) {
-            partTick += durationTicks;
           }
         });
       });

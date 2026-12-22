@@ -64,7 +64,8 @@ export async function compressVideoWebCodecs(
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
   crf?: number,
   codec: "h264" | "h265" = "h264",
-  webmMode?: boolean
+  webmMode?: boolean,
+  audioBitrate = 96000
 ): Promise<FileData | null> {
   if (!isWebCodecsAvailable()) return null;
 
@@ -152,14 +153,18 @@ export async function compressVideoWebCodecs(
     if (!await isCodecEncodingSupported(primaryCodecKey as "vp9" | "avc" | "hevc")) return null;
 
     // ── First attempt ──
-    const result = await attemptConversion(makeInput(), makeOutput(), {
+    const firstAttempt = () => attemptConversion(makeInput(), makeOutput(), {
       videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel,
+      ...(targetBytes > 0 ? {} : { audioBitrate }),
+    });
+    const result = await firstAttempt().catch(e => {
+      // Hardware encoders refuse some sizes (e.g. very small videos)
+      if (hwAccel !== "prefer-hardware") throw e;
+      hwAccel = "prefer-software";
+      return firstAttempt();
     });
 
     if (!result) return null;
-
-    // Re-encode mode: if larger than original, keep original
-    if (result.byteLength >= file.bytes.length && targetBytes <= 0) return file;
 
     // Success: under target
     if (targetBytes > 0 && result.byteLength <= targetBytes) {
@@ -281,6 +286,26 @@ export async function compressVideoWebCodecs(
   }
 }
 
+/**
+ * Mediabunny applies the acceleration hint to decoding as well as encoding, and
+ * throws if the source can't be decoded that way (e.g. tiny videos in hardware,
+ * HEVC in software). Drop the hint in that case.
+ */
+async function decodableHwAccel(
+  input: Input,
+  hwAccel: ConversionOptions["hwAccel"]
+): Promise<ConversionOptions["hwAccel"] | "no-preference"> {
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    const config = await track?.getDecoderConfig();
+    if (!config) return hwAccel;
+    const { supported } = await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: hwAccel });
+    return supported ? hwAccel : "no-preference";
+  } catch {
+    return "no-preference";
+  }
+}
+
 async function attemptConversion(
   input: Input,
   output: Output,
@@ -290,22 +315,44 @@ async function attemptConversion(
   const videoConfig: any = {
     codec: opts.videoCodec as "avc" | "hevc" | "vp9",
     bitrate: opts.videoBitrate,
-    hardwareAcceleration: opts.hwAccel,
+    hardwareAcceleration: await decodableHwAccel(input, opts.hwAccel),
     forceTranscode: true,
   };
   if (opts.frameRate) videoConfig.frameRate = opts.frameRate;
+  // H.264 and H.265 can't encode odd dimensions, so round down by a pixel
+  const srcTrack = await input.getPrimaryVideoTrack();
+  if (opts.videoCodec !== "vp9" && srcTrack && (srcTrack.displayWidth % 2 || srcTrack.displayHeight % 2)) {
+    videoConfig.width = Math.max(2, srcTrack.displayWidth & ~1);
+    videoConfig.height = Math.max(2, srcTrack.displayHeight & ~1);
+    videoConfig.fit = "fill";
+  }
+  // Chrome on Windows has no AAC encoder below 96 kbps
+  let audioBitrate = opts.audioBitrate ?? 96000;
+  if (opts.hasAudio && audioBitrate < 96000 &&
+      !await canEncodeAudio(opts.audioCodec as "aac" | "opus", { bitrate: audioBitrate })) {
+    audioBitrate = 96000;
+  }
+  let privacy = false;
+  try { privacy = localStorage.getItem("convert-privacy") === "true"; } catch { /* ignore */ }
 
   const conversion = await Conversion.init({
     input,
     output,
     video: videoConfig,
+    ...(privacy ? { tags: {} } : {}),
     audio: opts.hasAudio
-      ? { codec: opts.audioCodec as "aac" | "opus", bitrate: opts.audioBitrate ?? 96000 }
+      ? { codec: opts.audioCodec as "aac" | "opus", bitrate: audioBitrate }
       : { discard: true },
   });
 
   // If audio was expected but got discarded, bail out so ffmpeg can handle it
   if (opts.hasAudio && conversion.discardedTracks.some(t => t.track.isAudioTrack())) {
+    try { input.dispose(); } catch { /* ignore */ }
+    return null;
+  }
+
+  // Mediabunny still calls a conversion valid when it has to drop the picture
+  if (!conversion.utilizedTracks.some(t => t.isVideoTrack())) {
     try { input.dispose(); } catch { /* ignore */ }
     return null;
   }

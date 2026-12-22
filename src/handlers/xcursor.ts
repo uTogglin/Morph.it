@@ -51,7 +51,7 @@ class xcursorHandler implements FormatHandler {
     const outputFiles: FileData[] = [];
 
     for (const inputFile of inputFiles) {
-      const view = new DataView(inputFile.bytes.buffer);
+      const view = new DataView(inputFile.bytes.buffer, inputFile.bytes.byteOffset, inputFile.bytes.byteLength);
 
       const magic = Array.from(inputFile.bytes.slice(0, 4))
         .map((c) => String.fromCharCode(c))
@@ -73,7 +73,15 @@ class xcursorHandler implements FormatHandler {
 
         const pixelSlice = inputFile.bytes.slice(offset + 36, offset + 36 + width * height * 4);
         const pixels = new Uint8ClampedArray(pixelSlice.length);
-        pixels.set(pixelSlice);
+        // Premultiplied BGRA → RGBA
+        for (let p = 0; p + 3 < pixelSlice.length; p += 4) {
+          const a = pixelSlice[p + 3];
+          const unpremultiply = (c: number) => a === 0 ? 0 : Math.round(c * 255 / a);
+          pixels[p] = unpremultiply(pixelSlice[p + 2]);
+          pixels[p + 1] = unpremultiply(pixelSlice[p + 1]);
+          pixels[p + 2] = unpremultiply(pixelSlice[p]);
+          pixels[p + 3] = a;
+        }
 
         this.#ctx.clearRect(0, 0, this.#canvas.width, this.#canvas.height);
         this.#canvas.width = width;

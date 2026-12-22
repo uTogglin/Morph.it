@@ -22,8 +22,17 @@ function createContainer(svg:string){
     // Create a div within the shadow DOM to act as
     // a container for our HTML payload.
     const container = document.createElement("div");
-    const sanitized = svg.replace(/<script[\s\S]*?<\/script>/gi, '');
-    container.innerHTML = sanitized;
+    // Parse in an inert document and keep only what the converter reads, so
+    // event handlers and embedded HTML in the file never run in this page.
+    const doc = new DOMParser().parseFromString(svg, "text/html");
+    doc.querySelectorAll("script, foreignObject, iframe, object, embed, animate, set").forEach(el => el.remove());
+    for (const el of doc.querySelectorAll("*")) {
+        for (const { name } of [...el.attributes]) {
+            if (/^on/i.test(name) || /^(xlink:)?href$/i.test(name)) el.removeAttribute(name);
+        }
+    }
+    const root = doc.querySelector("svg");
+    if (root) container.appendChild(document.importNode(root, true));
     shadow.appendChild(container);
     return container
 }
@@ -79,13 +88,17 @@ class pyTurtleHandler implements FormatHandler {
     }
     const pt = svgEl.createSVGPoint(); // this API is deprecated
 
+    const colorCtx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
     const formatColor = (col:string) => {
         if (!col || col === 'none' || col === 'transparent') return null;
-        if (col.startsWith('rgb')) {
-            const rgb = col.match(/\d+/g);
-            return "#" + (rgb!).slice(0, 3).map(x => parseInt(x).toString(16).padStart(2, '0')).join('');
-        }
-        return col;
+        // Only ever emit a parsed hex colour: raw text could inject Python code
+        if (!CSS.supports("color", col)) return null;
+        colorCtx.fillStyle = "#000";
+        colorCtx.fillStyle = col;
+        colorCtx.clearRect(0, 0, 1, 1);
+        colorCtx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = colorCtx.getImageData(0, 0, 1, 1).data;
+        return "#" + [r, g, b].map(x => x.toString(16).padStart(2, "0")).join("");
     };
 
     let allPoints = [];

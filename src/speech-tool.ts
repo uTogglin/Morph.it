@@ -1,5 +1,6 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload } from "./cdn.ts";
+import { getCachePref } from "./cached-fetch.ts";
 import {
   PLAY_SVG, PAUSE_SVG,
   formatTime, buildWordSpans, buildTimings, chunkTextForTTS,
@@ -20,98 +21,152 @@ async function getSpeechFFmpeg(): Promise<FFmpeg> {
 
 // ── Kokoro TTS via Web Worker ───────────────────────────────────────────────
 let kokoroWorker: Worker | null = null;
-let kokoroReady = false;
+let kokoroOnGpu = false;        // the current worker may be using the GPU
+let kokoroGpuFailures = 0;      // in a row; reset by a successful GPU generation
+const MAX_GPU_FAILURES = 2;     // after this many, stay on CPU until reload
+const GPU_STALL_MS = 60_000;    // no sign of life for this long = GPU is hung
 let kokoroInitPromise: Promise<void> | null = null;
 let kokoroInitResolve: (() => void) | null = null;
 let kokoroInitReject: ((e: Error) => void) | null = null;
+let kokoroInitTimer: ReturnType<typeof setTimeout> | undefined;
 let kokoroProgressCb: ((pct: number, msg: string) => void) | null = null;
 let kokoroGenId = 0;
 const pendingGens = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
 
-function createKokoroWorker() {
-  if (kokoroWorker) return;
-  kokoroWorker = new Worker(
+/** The GPU worker died or hung and was discarded; the caller should try again. */
+class KokoroGpuError extends Error {}
+
+/** Throw the worker away and fail whatever was waiting on it. */
+function dropKokoroWorker(err: Error) {
+  clearTimeout(kokoroInitTimer);
+  kokoroWorker?.terminate();
+  kokoroWorker = null;
+  kokoroInitPromise = null;
+  const waiting = [...pendingGens.values()];
+  pendingGens.clear();
+  kokoroInitReject?.(err);
+  kokoroInitResolve = kokoroInitReject = null;
+  for (const p of waiting) p.reject(err);
+}
+
+function onKokoroGpuFailure(message: string, giveUp: boolean) {
+  // Don't retry a failed load or a hang: neither is likely to go better, and
+  // each hang costs a full timeout.
+  kokoroGpuFailures = giveUp ? MAX_GPU_FAILURES : kokoroGpuFailures + 1;
+  console.warn("[Kokoro] GPU failed:", message);
+  kokoroProgressCb?.(0, kokoroGpuFailures >= MAX_GPU_FAILURES
+    ? "GPU unavailable — continuing on CPU (slower but stable)…"
+    : "GPU hiccup — restarting…");
+  dropKokoroWorker(new KokoroGpuError(message));
+}
+
+function armKokoroInitTimer() {
+  clearTimeout(kokoroInitTimer);
+  if (kokoroOnGpu && kokoroInitReject) {
+    kokoroInitTimer = setTimeout(() => onKokoroGpuFailure("GPU model load stalled", true), GPU_STALL_MS);
+  }
+}
+
+function startKokoroWorker(): Promise<void> {
+  const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
+  const forceWasm = aiDevice === "wasm" || kokoroGpuFailures >= MAX_GPU_FAILURES;
+  kokoroOnGpu = !forceWasm;
+  const worker = kokoroWorker = new Worker(
     new URL('./kokoro-worker.ts', import.meta.url),
     { type: 'module' }
   );
-  kokoroWorker.onmessage = (e: MessageEvent) => {
+  const ready = new Promise<void>((resolve, reject) => {
+    kokoroInitResolve = resolve;
+    kokoroInitReject = reject;
+  });
+  worker.onmessage = (e: MessageEvent) => {
+    if (worker !== kokoroWorker) return;
     const msg = e.data;
     switch (msg.type) {
       case 'progress':
+        armKokoroInitTimer();
         kokoroProgressCb?.(msg.pct, msg.msg);
         break;
       case 'ready':
-        kokoroReady = true;
+        clearTimeout(kokoroInitTimer);
+        kokoroOnGpu = msg.device === "webgpu";
         kokoroInitResolve?.();
-        kokoroInitResolve = null;
-        kokoroInitReject = null;
+        kokoroInitResolve = kokoroInitReject = null;
         break;
       case 'result': {
+        if (kokoroOnGpu) kokoroGpuFailures = 0;
         const p = pendingGens.get(msg.id);
         if (p) { pendingGens.delete(msg.id); p.resolve({ data: msg.audio, sampling_rate: msg.sampleRate }); }
         break;
       }
       case 'error': {
+        if (msg.gpuFailed) { onKokoroGpuFailure(msg.message, !!kokoroInitReject); break; }
         if (msg.id != null) {
           const p = pendingGens.get(msg.id);
           if (p) { pendingGens.delete(msg.id); p.reject(new Error(msg.message)); }
         } else {
-          kokoroInitPromise = null;
-          kokoroInitReject?.(new Error(msg.message));
-          kokoroInitResolve = null;
-          kokoroInitReject = null;
+          dropKokoroWorker(new Error(msg.message));
         }
         break;
       }
     }
   };
+  worker.onerror = (e) => {
+    if (worker === kokoroWorker) dropKokoroWorker(new Error(e.message || "The speech worker failed to start"));
+  };
+  worker.postMessage({ type: 'init', forceDevice: forceWasm ? "wasm" : undefined, cacheModels: getCachePref() === "yes" });
+  armKokoroInitTimer();
+  return ready;
+}
+
+/** Resolve once a worker is ready, moving to CPU if the GPU can't load the model. */
+async function ensureKokoro(): Promise<void> {
+  for (;;) {
+    try {
+      return await (kokoroInitPromise ??= startKokoroWorker());
+    } catch (err) {
+      if (!(err instanceof KokoroGpuError)) throw err;
+    }
+  }
+}
+
+function generateOnce(text: string, opts: { voice: string; speed: number }): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const id = ++kokoroGenId;
+    const timer = kokoroOnGpu
+      ? setTimeout(() => onKokoroGpuFailure("GPU generation stalled", true), GPU_STALL_MS)
+      : undefined;
+    pendingGens.set(id, {
+      resolve: (r) => { clearTimeout(timer); resolve(r); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    kokoroWorker!.postMessage({ type: 'generate', id, text, voice: opts.voice, speed: opts.speed });
+  });
 }
 
 const kokoroProxy = {
   // Retry each chunk a couple of times: on a long document a single transient
-  // failure (GPU hiccup, a stray empty-audio result) would otherwise abort the
-  // whole job after most of the work is already done. The worker already falls
-  // back GPU→CPU internally, so a retry mostly covers the rare empty result.
+  // failure (a stray empty-audio result) would otherwise abort the whole job
+  // after most of the work is already done. GPU failures don't use up a retry:
+  // the chunk is redone in a fresh worker, on CPU after two failures in a row.
   async generate(text: string, opts: { voice: string; speed: number }): Promise<any> {
     const MAX_ATTEMPTS = 3;
-    let lastErr: any;
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 1; ;) {
+      await ensureKokoro();
       try {
-        return await new Promise((resolve, reject) => {
-          const id = ++kokoroGenId;
-          pendingGens.set(id, { resolve, reject });
-          kokoroWorker!.postMessage({ type: 'generate', id, text, voice: opts.voice, speed: opts.speed });
-        });
+        return await generateOnce(text, opts);
       } catch (err) {
-        lastErr = err;
-        if (attempt < MAX_ATTEMPTS) await new Promise((r) => setTimeout(r, 300 * attempt));
+        if (err instanceof KokoroGpuError) continue;
+        if (attempt >= MAX_ATTEMPTS) throw err;
+        await new Promise((r) => setTimeout(r, 300 * attempt++));
       }
     }
-    throw lastErr;
   }
 };
 
 export async function getKokoro(onProgress?: (pct: number, msg: string) => void): Promise<any> {
-  if (kokoroReady) return kokoroProxy;
-  if (kokoroInitPromise) { await kokoroInitPromise; return kokoroProxy; }
-
-  createKokoroWorker();
-  kokoroProgressCb = onProgress ?? null;
-
-  kokoroInitPromise = new Promise<void>((resolve, reject) => {
-    kokoroInitResolve = resolve;
-    kokoroInitReject = reject;
-  });
-
-  const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
-  kokoroWorker!.postMessage({ type: 'init', forceDevice: aiDevice === "wasm" ? "wasm" : undefined });
-
-  try {
-    await kokoroInitPromise;
-  } catch (err) {
-    kokoroInitPromise = null;
-    throw err;
-  }
+  if (!kokoroInitPromise) kokoroProgressCb = onProgress ?? null;
+  await ensureKokoro();
   return kokoroProxy;
 }
 

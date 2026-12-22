@@ -42,8 +42,11 @@ class FFmpegHandler implements FormatHandler {
     this.clearStdout();
     const boundHandler = this.handleStdout.bind(this);
     this.#ffmpeg.on("log", boundHandler);
-    await callback();
-    this.#ffmpeg.off("log", boundHandler);
+    try {
+      await callback();
+    } finally {
+      this.#ffmpeg.off("log", boundHandler);
+    }
     return this.#stdout;
   }
 
@@ -86,9 +89,11 @@ class FFmpegHandler implements FormatHandler {
         ]);
       }
     } catch (e) {
+      // @ffmpeg/ffmpeg 0.13 rejects with an Error, older versions with a string.
+      const message = e instanceof Error ? e.message : e;
       if (!e || (
-        typeof e === "string"
-        && e.includes("out of bounds")
+        typeof message === "string"
+        && message.includes("out of bounds")
         && attempts > 1
       )) {
         await this.reloadFFmpeg();
@@ -123,18 +128,19 @@ class FFmpegHandler implements FormatHandler {
     const stdout = await this.getStdout(async () => {
       await this.execSafe(["-formats", "-hide_banner"], 3000, 5);
     });
-    const lines = stdout.split(" --\n")[1].split("\n");
+    // The table starts after a dashed line. FFmpeg 9 added a third flag column
+    // ("d" = capture device), so match the columns instead of splitting on spaces.
+    const lines = stdout.split(/^ -{2,}$/m)[1]?.split("\n");
+    if (!lines) throw new Error("Could not read the FFmpeg format list.");
 
-    for (let line of lines) {
+    for (const line of lines) {
 
-      line = line.replace(/\s+/g, " ").trim();
+      const match = line.match(/^ ([D ][E ])([d ]?) *(\S+) *(.*)$/);
+      if (!match || match[2] === "d") continue;
 
-      const parts = line.split(" ");
-      if (parts.length < 2) continue;
-
-      const flags = parts[0];
-      const description = parts.slice(2).join(" ");
-      const formats = parts[1].split(",");
+      const flags = match[1];
+      const description = match[4].replace(/\s+/g, " ").trim();
+      const formats = match[3].split(",");
 
       if (description.startsWith("piped ")) continue;
       if (description.toLowerCase().includes("subtitle")) continue;
@@ -212,6 +218,17 @@ class FFmpegHandler implements FormatHandler {
     // HEVC encoding stalls in WASM FFmpeg, but decoding works fine
     const hevcIdx = this.supportedFormats.findIndex(c => c.internal === "hevc");
     if (hevcIdx !== -1) this.supportedFormats[hevcIdx].to = false;
+    // These can be muxed, but FFmpeg WASM has no encoder for their codecs (or
+    // needs special input), so converting to them always fails.
+    const notWritable = new Set([
+      "ac4", "aea", "amr", "apv", "argo_cvg", "avs2", "avs3", "bit", "cavsvideo",
+      "codec2", "codec2raw", "evc", "fifo", "gsm", "iamf", "ilbc", "lc3", "mcc",
+      "obu", "oma", "pdv", "rcwt", "spx", "vc1", "vc1test", "vvc"
+    ]);
+    for (const f of this.supportedFormats) {
+      if (notWritable.has(f.internal)) f.to = false;
+    }
+    this.supportedFormats = this.supportedFormats.filter(f => f.from || f.to);
     // RTSP stalls when attempted
     const rtspIdx = this.supportedFormats.findIndex(c => c.internal === "rtsp");
     if (rtspIdx >= 0) this.supportedFormats.splice(rtspIdx, 1);
@@ -289,17 +306,41 @@ class FFmpegHandler implements FormatHandler {
       listString += `file '${entryName}'\n`;
       if (forceFPS) listString += `duration ${1 / forceFPS}\n`;
     }
+    // FFmpeg 9 drops the last image's duration in slideshows. GIF needs the last
+    // file listed again; for MP4 and MOV a constant frame rate restores it.
+    const isSlideshow = forceFPS > 0 && inputFiles.length > 1;
+    if (isSlideshow && outputFormat.internal === "gif") {
+      listString += `file 'file_${fileIndex - 1}.${inputFormat.extension}'\n`;
+    }
     await this.#ffmpeg.writeFile("list.txt", new TextEncoder().encode(listString));
 
     const command = ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "list.txt"];
     try { if (localStorage.getItem("convert-privacy") === "true") command.push("-map_metadata", "-1"); } catch {}
     command.push("-f", outputFormat.internal);
+    if (isSlideshow && ["mp4", "mov", "ipod", "3gp", "3g2"].includes(outputFormat.internal)) {
+      command.push("-fps_mode", "cfr");
+    }
+    if (outputFormat.internal === "webm" && !forceFPS) {
+      // VP9's default speed takes ~20s per second of 720p video in WASM.
+      command.push("-deadline", "realtime", "-cpu-used", "5");
+    }
     if (outputFormat.mime === "video/mp4") {
       command.push("-pix_fmt", "yuv420p");
     } else if (outputFormat.internal === "dvd") {
       command.push("-vf", "setsar=1", "-target", "ntsc-dvd", "-pix_fmt", "rgb24");
     } else if (outputFormat.internal === "vcd") {
       command.push("-vf", "scale=352:288,setsar=1", "-target", "pal-vcd", "-pix_fmt", "rgb24");
+    } else if (outputFormat.internal === "3gp" || outputFormat.internal === "3g2") {
+      // The default audio codec (AMR) has no encoder in FFmpeg WASM.
+      command.push("-c:a", "aac");
+    } else if (
+      ["flac", "oga", "wv"].includes(outputFormat.internal)
+      && !["wav", "w64", "aiff", "flac", "wv"].includes(inputFormat.internal)
+    ) {
+      // FFmpeg 9 sizes the encoder's blocks after the first audio frame, which
+      // can be tiny (e.g. 47 samples for MP3). That bloats FLAC and breaks WavPack.
+      // Lossless inputs start with a full frame, so the encoder's default is best.
+      command.push("-frame_size:a", "4096");
     }
     if (args) command.push(...args);
     command.push("output");
@@ -321,17 +362,26 @@ class FFmpegHandler implements FormatHandler {
         return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-vf", `pad=ceil(iw/${division})*${division}:ceil(ih/${division})*${division}`]);
       }
       if (stdout.includes("width and height must be a multiple of") && !oldArgs.includes("-vf")) {
-        const division = stdout.split("width and height must be a multiple of ")[1].split(" ")[0].split("")[0];
+        const division = stdout.match(/width and height must be a multiple of (\d+)/)?.[1];
+        if (!division) throw stdout;
         return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-vf", `pad=ceil(iw/${division})*${division}:ceil(ih/${division})*${division}`]);
       }
       if (stdout.includes("Valid sizes are") && !oldArgs.includes("-s")) {
-        const newSize = stdout.split("Valid sizes are ")[1].split(".")[0].split(" ").pop();
-        if (typeof newSize !== "string") throw stdout;
+        const newSize = stdout.match(/Valid sizes are ([^\n]*)/)?.[1].match(/\d+x\d+/g)?.pop();
+        if (!newSize) throw stdout;
         return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-s", newSize]);
       }
       if (stdout.includes("does not support that sample rate, choose from (") && !oldArgs.includes("-ar")) {
         const acceptedBitrate = stdout.split("does not support that sample rate, choose from (")[1].split(", ")[0];
         return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-ar", acceptedBitrate]);
+      }
+      // e.g. G.723.1: "Only 8000Hz sample rate supported"
+      const onlyRate = stdout.match(/Only (\d+)Hz sample rate supported/);
+      if (onlyRate && !oldArgs.includes("-ar")) {
+        return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-ar", onlyRate[1]]);
+      }
+      if (/only (supports )?mono/i.test(stdout) && !oldArgs.includes("-ac")) {
+        return this.doConvert(inputFiles, inputFormat, outputFormat, [...oldArgs, "-ac", "1"]);
       }
 
       throw stdout;

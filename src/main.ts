@@ -6,7 +6,7 @@ import { TraversionGraph, type DeadRoute } from "./TraversionGraph.js";
 import JSZip from "jszip";
 import { gzip as pakoGzip } from "pako";
 import { createTar } from "./handlers/archive.js";
-import { applyFileCompression, stripMetadataViaFFmpeg } from "./compress.js";
+import { applyFileCompression, stripMetadataViaFFmpeg, QUALITY_PRESETS, type CompressQuality, type CompressionNote } from "./compress.js";
 
 import { generateSubtitles } from "./subtitle-generator.js";
 // The AI tools (speech, summarize, OCR, PDF editor, editor) and their heavy
@@ -14,6 +14,7 @@ import { generateSubtitles } from "./subtitle-generator.js";
 // via ensureToolInit() — see below — to keep them out of the initial bundle.
 import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, applyHfCachePolicy, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
+import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
 
 // ── In-app console log capture ─────────────────────────────────────────────
 interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
@@ -112,9 +113,10 @@ let archiveMultiOutput: boolean = loadSetting("convert-archive-multi", true);
 let applyAll: boolean = loadSetting("convert-apply-all", false);
 
 /** Remove background: when true, image outputs have their background removed */
-let removeBg: boolean = loadSetting("convert-remove-bg", false);
+// New key: the old one may still be "true" from before the switch was removed in March 2026
+let removeBg: boolean = loadSetting("convert-remove-bg-batch", false);
 
-/** Background removal mode: "local" uses RMBG-1.4, "api" uses remove.bg */
+/** Background removal mode: "local" runs on-device, "api" uses remove.bg */
 let bgMode: "local" | "api" = (() => {
   try { return localStorage.getItem("convert-bg-mode") === "api" ? "api" : "local"; } catch { return "local" as const; }
 })();
@@ -124,7 +126,12 @@ let bgApiKey: string = (() => {
   try { return localStorage.getItem("convert-bg-api-key") ?? ""; } catch { return ""; }
 })();
 
-/** Correction: when true, preserves text/graphics during background removal */
+/** On-device model: "fast" (RMBG-1.4) or "detail" (BiRefNet, finer hair/edges, GPU only) */
+let bgModel: BgModel = (() => {
+  try { return localStorage.getItem("convert-bg-model") === "detail" ? "detail" : "fast"; } catch { return "fast" as const; }
+})();
+
+/** Correction: when true, preserves text/graphics on flat backgrounds during background removal */
 let bgCorrection: boolean = loadSetting("convert-bg-correction", false);
 
 /** Image rescaling settings */
@@ -173,11 +180,20 @@ let compressCodec: "h264" | "h265" = (() => {
 let compressSpeed: "fast" | "balanced" | "quality" = (() => {
   try {
     const v = localStorage.getItem("convert-compress-speed");
-    if (v === "fast" || v === "balanced") return v;
+    if (v === "fast" || v === "balanced" || v === "quality") return v;
     return "balanced";
   } catch { return "balanced" as const; }
 })();
 let compressWebmMode: boolean = loadSetting("convert-compress-webm", false);
+/** Quality preset, used when no target size is set */
+let compressQuality: CompressQuality = (() => {
+  try {
+    const v = localStorage.getItem("convert-compress-quality");
+    return v === "small" || v === "best" ? v : "balanced";
+  } catch { return "balanced" as const; }
+})();
+/** What to tell the user about the last compression run */
+let compressionNotes: CompressionNote[] = [];
 /** Default TTS voice */
 let ttsVoiceDefault: string = (() => {
   try { return localStorage.getItem("convert-tts-voice") ?? "af_heart"; } catch { return "af_heart"; }
@@ -304,6 +320,8 @@ const ui = {
   archiveMultiToggle: document.querySelector("#archive-multi-toggle") as HTMLButtonElement,
   removeBgToggle: document.querySelector("#remove-bg-toggle") as HTMLButtonElement,
   bgModeToggle: document.querySelector("#bg-mode-toggle") as HTMLButtonElement,
+  bgModelRow: document.querySelector("#bg-model-row") as HTMLDivElement,
+  bgModelSelect: document.querySelector("#bg-model-select") as HTMLSelectElement,
   bgCorrectionToggle: document.querySelector("#bg-correction-toggle") as HTMLButtonElement,
   bgApiKeyRow: document.querySelector("#bg-api-key-row") as HTMLDivElement,
   bgApiKeyInput: document.querySelector("#bg-api-key") as HTMLInputElement,
@@ -473,7 +491,7 @@ function formatTimeAgo(ts: number) {
 
 // ── Home page / tool navigation ──────────────────────────────────────────────
 /** Which tool view is active, or null when on the home page */
-let activeTool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor" | null = null;
+let activeTool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor" | null = null;
 let ocrTool: { stopTts: () => void } | undefined;
 let speechTool: { stopTts: () => void } | undefined;
 
@@ -484,6 +502,7 @@ const speechPage = document.querySelector("#speech-page") as HTMLElement;
 const summarizePage = document.querySelector("#summarize-page") as HTMLElement;
 const ocrPage = document.querySelector("#ocr-page") as HTMLElement;
 const pdfEditorPage = document.querySelector("#pdf-editor-page") as HTMLElement;
+const pdfPagesPage = document.querySelector("#pdf-pages-page") as HTMLElement;
 const editorPage    = document.querySelector("#editor-page")     as HTMLElement;
 
 // ── Lazy AI-tool initialization ──────────────────────────────────────────────
@@ -507,6 +526,9 @@ function ensureToolInit(tool: string): Promise<void> {
       break;
     case "pdf-editor":
       p = import("./pdf-editor-tool.js").then(m => { m.initPdfEditorTool(); });
+      break;
+    case "pdf-pages":
+      p = import("./pdf-pages-tool.js").then(m => { m.initPdfPagesTool(); });
       break;
     case "editor":
       p = import("./editor-page.js").then(m => { m.initEditorPage(); });
@@ -539,12 +561,13 @@ function showHomePage() {
   summarizePage.classList.add("hidden");
   ocrPage.classList.add("hidden");
   pdfEditorPage.classList.add("hidden");
+  pdfPagesPage.classList.add("hidden");
   editorPage.classList.add("hidden");
   animatePageIn(ui.homePage);
   renderRecentFiles();
 }
 
-function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor") {
+function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor") {
   // Clean up tool state when switching away
   if (activeTool === "compress" && tool !== "compress") compressResetState();
   if (activeTool === "image" && tool !== "image") imgResetState();
@@ -566,6 +589,7 @@ function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "
   summarizePage.classList.add("hidden");
   ocrPage.classList.add("hidden");
   pdfEditorPage.classList.add("hidden");
+  pdfPagesPage.classList.add("hidden");
   editorPage.classList.add("hidden");
 
   let pageEl: HTMLElement | null = null;
@@ -599,6 +623,9 @@ function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "
   } else if (tool === "pdf-editor") {
     pdfEditorPage.classList.remove("hidden");
     pageEl = pdfEditorPage;
+  } else if (tool === "pdf-pages") {
+    pdfPagesPage.classList.remove("hidden");
+    pageEl = pdfPagesPage;
   } else if (tool === "editor") {
     editorPage.classList.remove("hidden");
     pageEl = editorPage;
@@ -629,11 +656,11 @@ for (const card of document.querySelectorAll<HTMLButtonElement>(".home-card")) {
     const sub = (e.target as HTMLElement).closest(".home-card-sub") as HTMLElement | null;
     if (sub && sub.dataset.tool) {
       e.stopPropagation();
-      const tool = sub.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
+      const tool = sub.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor";
       showToolView(tool);
       return;
     }
-    const tool = card.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
+    const tool = card.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "pdf-pages" | "editor";
     if (tool) showToolView(tool);
   });
 }
@@ -998,7 +1025,7 @@ const renderFilePreviews = (files: File[]) => {
     if (file.type.startsWith("image/")) {
       const img = document.createElement("img");
       const url = URL.createObjectURL(file);
-      img.onload = () => URL.revokeObjectURL(url);
+      img.onload = img.onerror = () => URL.revokeObjectURL(url);
       img.src = url;
       img.alt = file.name;
       thumb.appendChild(img);
@@ -1208,7 +1235,7 @@ function presentQueueGroup(index: number) {
 ui.fileInput.addEventListener("change", fileSelectHandler);
 window.addEventListener("drop", (e) => {
   // On dedicated tool pages, let those tools handle drops
-  if (activeTool === "compress" || activeTool === "image" || activeTool === "speech" || activeTool === "summarize" || activeTool === "ocr" || activeTool === "pdf-editor") return;
+  if (activeTool === "compress" || activeTool === "image" || activeTool === "speech" || activeTool === "summarize" || activeTool === "ocr" || activeTool === "pdf-editor" || activeTool === "pdf-pages") return;
   fileSelectHandler(e);
 });
 window.addEventListener("dragover", e => e.preventDefault());
@@ -1797,6 +1824,8 @@ function updateBgUI() {
   // Correction only applies to local mode
   const correctionRow = ui.bgCorrectionToggle?.closest(".sm-switch-row");
   if (correctionRow) (correctionRow as HTMLElement).classList.toggle("hidden", bgMode === "api");
+  if (ui.bgModelRow) ui.bgModelRow.classList.toggle("hidden", bgMode === "api");
+  if (ui.bgModelSelect) ui.bgModelSelect.value = bgModel;
   // API key only shown in API mode
   if (ui.bgApiKeyRow) ui.bgApiKeyRow.classList.toggle("hidden", bgMode !== "api");
 }
@@ -1807,7 +1836,7 @@ if (ui.removeBgToggle) {
     removeBg = !removeBg;
     ui.removeBgToggle.classList.toggle("active", removeBg);
     updateBgUI();
-    try { localStorage.setItem("convert-remove-bg", String(removeBg)); } catch {}
+    try { localStorage.setItem("convert-remove-bg-batch", String(removeBg)); } catch {}
     syncImageSettingsUI();
     updateProcessButton();
   });
@@ -1824,6 +1853,11 @@ if (ui.bgModeToggle) {
     syncImageSettingsUI();
   });
 }
+
+ui.bgModelSelect?.addEventListener("change", () => {
+  bgModel = ui.bgModelSelect.value === "detail" ? "detail" : "fast";
+  try { localStorage.setItem("convert-bg-model", bgModel); } catch {}
+});
 
 if (ui.bgCorrectionToggle) {
   ui.bgCorrectionToggle.classList.toggle("active", bgCorrection);
@@ -1998,11 +2032,21 @@ if (ui.aiDeviceSelect) {
 
 // Compression is always enabled on the compress tool page (no toggle needed)
 
+/** Show the current settings in the pills on the compress page */
+function updateCompressPills() {
+  const set = (id: string, text: string) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  set("cq-codec", compressWebmMode ? "WebM" : compressCodec === "h265" ? "H.265" : "H.264");
+  set("cq-speed", { fast: "Fast", balanced: "Balanced", quality: "Quality" }[compressSpeed]);
+  set("cq-target", compressTargetMB > 0 ? `${compressTargetMB} MB` : { small: "Smaller file", balanced: "Balanced", best: "Best quality" }[compressQuality]);
+}
+updateCompressPills();
+
 if (ui.compressTargetInput) {
   if (compressTargetMB > 0) ui.compressTargetInput.value = String(compressTargetMB);
   ui.compressTargetInput.addEventListener("input", () => {
     compressTargetMB = parseFloat(ui.compressTargetInput.value) || 0;
-    if (ui.compressPresetSelect) ui.compressPresetSelect.value = "";
+    if (ui.compressPresetSelect) ui.compressPresetSelect.value = compressTargetMB > 0 ? "" : compressQuality;
+    updateCompressPills();
     try { localStorage.setItem("convert-compress-target", String(compressTargetMB)); } catch {}
     updateProcessButton();
   });
@@ -2013,11 +2057,19 @@ if (ui.compressPresetSelect) {
   if (compressTargetMB > 0) {
     const opts = Array.from(ui.compressPresetSelect.options);
     const match = opts.find(o => parseFloat(o.value) === compressTargetMB);
-    if (match) ui.compressPresetSelect.value = match.value;
+    ui.compressPresetSelect.value = match ? match.value : "";
+  } else {
+    ui.compressPresetSelect.value = compressQuality;
   }
   ui.compressPresetSelect.addEventListener("change", () => {
-    const size = parseFloat(ui.compressPresetSelect.value) || 0;
+    const picked = ui.compressPresetSelect.value;
+    if (picked in QUALITY_PRESETS) {
+      compressQuality = picked as CompressQuality;
+      try { localStorage.setItem("convert-compress-quality", compressQuality); } catch {}
+    }
+    const size = parseFloat(picked) || 0;
     compressTargetMB = size;
+    updateCompressPills();
     if (ui.compressTargetInput) ui.compressTargetInput.value = size > 0 ? String(size) : "";
     try { localStorage.setItem("convert-compress-target", String(compressTargetMB)); } catch {}
     updateProcessButton();
@@ -2043,6 +2095,7 @@ ui.codecPresetBtns.forEach(btn => {
     compressCodec = codec as "h264" | "h265";
     ui.codecPresetBtns.forEach(b => b.classList.toggle("selected", b.getAttribute("data-codec") === codec));
     updateCodecHint();
+    updateCompressPills();
     try { localStorage.setItem("convert-compress-codec", compressCodec); } catch {}
   });
 });
@@ -2055,6 +2108,7 @@ ui.speedPresetBtns.forEach(btn => {
   btn.addEventListener("click", () => {
     compressSpeed = speed as "fast" | "balanced" | "quality";
     ui.speedPresetBtns.forEach(b => b.classList.toggle("selected", b.getAttribute("data-speed") === speed));
+    updateCompressPills();
     try { localStorage.setItem("convert-compress-speed", compressSpeed); } catch {}
   });
 });
@@ -2065,6 +2119,7 @@ if (ui.webmModeToggle) {
   if (ui.webmHint) ui.webmHint.classList.toggle("hidden", !compressWebmMode);
   ui.webmModeToggle.addEventListener("click", () => {
     compressWebmMode = !compressWebmMode;
+    updateCompressPills();
     ui.webmModeToggle.classList.toggle("active", compressWebmMode);
     if (ui.webmHint) ui.webmHint.classList.toggle("hidden", !compressWebmMode);
     try { localStorage.setItem("convert-compress-webm", String(compressWebmMode)); } catch {}
@@ -2201,6 +2256,38 @@ async function runConcurrent(
  */
 const _handlerChain = new Map<string, Promise<any>>();
 
+/** Whether {@link tryWebCodecs} covers this pair of formats. Loads the codecs only for media. */
+async function canTryWebCodecs(from: ConvertPathNode, to: ConvertPathNode): Promise<boolean> {
+  if (![from, to].every(node => /^(video|audio)\//.test(node.format.mime ?? ""))) return false;
+  // In advanced mode, respect the choice of another tool
+  if (!simpleMode && to.handler.name !== "FFmpeg") return false;
+  try {
+    return (await import("./webcodecs-convert.ts")).canTryWebCodecs(from.format, to.format);
+  } catch (e) {
+    console.warn("[webcodecs] could not load, using FFmpeg:", e);
+    return false;
+  }
+}
+
+/** Convert video/audio with the browser's own codecs. Returns null if FFmpeg has to do it. */
+async function tryWebCodecs(
+  files: FileData[],
+  from: ConvertPathNode,
+  to: ConvertPathNode,
+  isCancelled: () => boolean,
+  onProgress?: (progress: number) => void
+): Promise<FileData[] | null> {
+  if (!await canTryWebCodecs(from, to)) return null;
+  const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
+  const results: FileData[] = [];
+  for (const file of files) {
+    const result = await convertWithWebCodecs(file, to.format, isCancelled, onProgress);
+    if (!result) return null;
+    results.push(result);
+  }
+  return results.length > 0 ? results : null;
+}
+
 async function convertFileDirectly(
   fileData: FileData,
   route: ConvertPathNode[],
@@ -2225,6 +2312,12 @@ async function convertFileDirectly(
     const prev = _handlerChain.get(handler.name) ?? Promise.resolve();
     const task = prev.catch(() => {}).then(async () => {
       if (cancelToken.cancelled || _batchCancelled) return null as FileData[] | null;
+      if (route.length === 2) {
+        const isCancelled = () => cancelToken.cancelled || _batchCancelled;
+        const fast = await tryWebCodecs(files, route[0], route[1], isCancelled);
+        if (fast) return fast;
+        if (isCancelled()) return null;
+      }
       return handler.doConvert(files, inputFormat!, route[i + 1].format);
     });
     _handlerChain.set(handler.name, task.catch(() => {}));
@@ -2436,26 +2529,20 @@ window.tryConvertByTraversing = async function (
   ui.popupBox.style.display = "block";
   ui.popupBackground.style.display = "block";
 
-  // ── Fast path: video → video via WebCodecs (hardware-accelerated) ──
-  const reencodeTargetMap: Record<string, "webm" | "mp4" | "mkv"> = {
-    webm: "webm", mp4: "mp4", m4v: "mp4", mov: "mp4", mkv: "mkv", matroska: "mkv",
-  };
-  const reencodeTarget = reencodeTargetMap[to.format.format] ?? reencodeTargetMap[to.format.internal];
-  if (from.format.mime?.startsWith("video/") && reencodeTarget) {
-    try {
-      const { reencodeVideo } = await import("./webcodecs-compress.ts");
-      const results: FileData[] = [];
-      let allOk = true;
-      for (const f of files) {
-        const r = await reencodeVideo(f, reencodeTarget);
-        if (r) { results.push(r); } else { allOk = false; break; }
-      }
-      if (allOk && results.length > 0) {
-        return { files: results, path: [from, to] };
-      }
-    } catch (e) { console.warn("[fast-path] error, falling back to graph search:", e); }
+  // ── Fast path: video and audio via the browser's own codecs ──
+  const fastFiles = await tryWebCodecs(files, from, to, () => _conversionCancelled, progress => {
+    const el = document.getElementById("convert-search-status");
+    if (el) el.textContent = `Converting with your browser's codecs\u2026 ${Math.min(Math.round(progress * 100), 99)}%`;
+  });
+  if (_conversionCancelled) return null;
+  if (fastFiles) return { files: fastFiles, path: [from, to] };
+  // Otherwise FFmpeg converts between these formats in one step. The graph can miss that route,
+  // or pick one that encodes twice.
+  const ffmpeg = handlers.find(h => h.name === "FFmpeg");
+  if (ffmpeg && await canTryWebCodecs(from, to)) {
+    const direct = await attemptConvertPath(files, [from, { handler: ffmpeg, format: to.format }]);
+    if (direct || _conversionCancelled) return direct;
   }
-
 
   // Live listener: update popup with the path currently being explored
   const searchListener = (state: string, path: ConvertPathNode[]) => {
@@ -2649,69 +2736,32 @@ async function removeBgViaApi(fileBytes: Uint8Array, ext: string): Promise<Uint8
   return new Uint8Array(await resp.arrayBuffer());
 }
 
-/** Remove background locally via RMBG-1.4 */
-async function removeBgLocal(f: FileData, ext: string): Promise<Uint8Array> {
-  const { pipeline, RawImage } = await import("@huggingface/transformers");
-  const segmenter = await pipeline("image-segmentation", "briaai/RMBG-1.4", {
-    device: navigator.gpu ? "webgpu" : "wasm",
-  });
+/** MIME types of image extensions whose name differs from the subtype */
+const imageMimeSubtypes: Record<string, string> = { jpg: "jpeg", tif: "tiff" };
 
-  const inputBlob = new Blob([f.bytes as BlobPart], { type: "image/" + ext });
-  const blobUrl = URL.createObjectURL(inputBlob);
-  const img = new Image();
-  await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = rej; img.src = blobUrl; });
+/** Remove background on this device. Returns PNG bytes. */
+async function removeBgLocal(f: FileData, ext: string, onProgress?: (msg: string) => void): Promise<Uint8Array> {
+  let { bytes } = f;
+  let mime = "image/" + (imageMimeSubtypes[ext] ?? ext);
+  if (mime === "image/tiff") {
+    // Most browsers can't decode TIFF
+    bytes = await transcodeImage(bytes, "png");
+    mime = "image/png";
+  }
+  return removeBackgroundLocally(bytes, mime, { model: bgModel, keepGraphics: bgCorrection, onProgress });
+}
 
-  const canvas = document.createElement("canvas");
-  canvas.width = img.width;
-  canvas.height = img.height;
-  const ctx = canvas.getContext("2d")!;
-  ctx.drawImage(img, 0, 0);
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-
-  const rawImg = await RawImage.fromURL(blobUrl);
-  URL.revokeObjectURL(blobUrl);
-  const output = await segmenter(rawImg);
-  const maskResult = (output as { mask: InstanceType<typeof RawImage> }[])[0];
-  const mask = maskResult.mask;
-
-  const resizedMask = mask.width !== img.width || mask.height !== img.height
-    ? await mask.resize(img.width, img.height)
-    : mask;
-
-  const pixels = imageData.data;
-  if (bgCorrection) {
-    let bgR = 0, bgG = 0, bgB = 0, bgCount = 0;
-    for (let i = 0; i < resizedMask.data.length; i++) {
-      if (resizedMask.data[i] < 30) {
-        bgR += pixels[i * 4];
-        bgG += pixels[i * 4 + 1];
-        bgB += pixels[i * 4 + 2];
-        bgCount++;
-      }
-    }
-    if (bgCount > 0) { bgR /= bgCount; bgG /= bgCount; bgB /= bgCount; }
-
-    const colorThreshold = 40;
-    for (let i = 0; i < resizedMask.data.length; i++) {
-      if (resizedMask.data[i] >= 128) {
-        pixels[i * 4 + 3] = 255;
-      } else {
-        const dr = pixels[i * 4] - bgR;
-        const dg = pixels[i * 4 + 1] - bgG;
-        const db = pixels[i * 4 + 2] - bgB;
-        const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-        pixels[i * 4 + 3] = dist > colorThreshold ? 255 : 0;
-      }
-    }
-  } else {
-    for (let i = 0; i < resizedMask.data.length; i++) {
-      pixels[i * 4 + 3] = resizedMask.data[i];
+/** Give a PNG cutout the extension's real encoding, or fall back to a .png name */
+async function finishCutout(png: Uint8Array, name: string, ext: string): Promise<FileData> {
+  if (ext === "png") return { name, bytes: png };
+  if (alphaExts.has(ext)) {
+    try {
+      return { name, bytes: await transcodeImage(png, ext) };
+    } catch (e) {
+      console.warn(`Could not encode the cutout as .${ext}; saving PNG instead.`, e);
     }
   }
-  ctx.putImageData(imageData, 0, 0);
-
-  const outBlob = await new Promise<Blob>((res) => canvas.toBlob(b => res(b!), "image/png", 1));
-  return new Uint8Array(await outBlob.arrayBuffer());
+  return { name: name.replace(/\.[^.]+$/, "") + ".png", bytes: png };
 }
 
 /** Apply background removal to image files if the toggle is on */
@@ -2726,11 +2776,18 @@ async function applyBgRemoval(files: FileData[]): Promise<FileData[]> {
   const isApi = bgMode === "api";
   window.showPopup(
     `<h2>Removing background...</h2>` +
-    `<p>${isApi ? "Sending" : "Processing"} ${eligible.length} image${eligible.length !== 1 ? "s" : ""}${isApi ? " to remove.bg" : ". This may take a moment on first run"}.</p>`
+    `<p>${isApi ? "Sending" : "Processing"} ${eligible.length} image${eligible.length !== 1 ? "s" : ""}${isApi ? " to remove.bg" : ". This may take a moment on first run"}.</p>` +
+    `<p id="bg-progress"></p>`
   );
+  let done = 0;
+  const showProgress = (msg: string) => {
+    const el = document.querySelector("#bg-progress");
+    if (el) el.textContent = eligible.length > 1 ? `Image ${done + 1} of ${eligible.length}: ${msg}` : msg;
+  };
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
   const result: FileData[] = [];
+  const failures: string[] = [];
   for (const f of files) {
     const ext = f.name.split(".").pop()?.toLowerCase() ?? "";
     if (!bgRemovalExts.has(ext)) {
@@ -2738,31 +2795,38 @@ async function applyBgRemoval(files: FileData[]): Promise<FileData[]> {
       continue;
     }
 
-    let outBytes = isApi
-      ? await removeBgViaApi(f.bytes, ext)
-      : await removeBgLocal(f, ext);
-
-    // Auto-resize remove.bg API output back to original dimensions
-    if (isApi) {
-      outBytes = await resizeToMatch(outBytes, f.bytes, ext);
+    try {
+      let outBytes = isApi
+        ? await removeBgViaApi(f.bytes, ext)
+        : await removeBgLocal(f, ext, showProgress);
+      // Auto-resize remove.bg API output back to original dimensions
+      if (isApi) outBytes = await resizeToMatch(outBytes, f.bytes);
+      result.push(await finishCutout(outBytes, f.name, ext));
+    } catch (e: any) {
+      // One bad file must not discard the finished ones; keep it as it was.
+      if (eligible.length === 1) throw e;
+      console.error(`Background removal failed for "${f.name}":`, e);
+      failures.push(`${f.name}: ${e?.message || e}`);
+      result.push(f);
     }
-
-    const baseName = f.name.replace(/\.[^.]+$/, "");
-    const supportsAlpha = alphaExts.has(ext);
-    const outName = supportsAlpha ? f.name : baseName + ".png";
-    result.push({ name: outName, bytes: outBytes });
+    done++;
+  }
+  // Nothing succeeded (e.g. missing API key): fail the whole job as one error
+  if (failures.length === eligible.length) throw new Error(`Background removal failed.\n${failures.join("\n")}`);
+  if (failures.length > 0) {
+    alert(`These images were kept with their background:\n${failures.join("\n")}`);
   }
   return result;
 }
 
-/** Resize image bytes to match the dimensions of a reference image */
-async function resizeToMatch(imgBytes: Uint8Array, refBytes: Uint8Array, ext: string): Promise<Uint8Array> {
+/** Resize a PNG to match the dimensions of a reference image */
+async function resizeToMatch(imgBytes: Uint8Array, refBytes: Uint8Array): Promise<Uint8Array> {
   const [imgDims, refDims] = await Promise.all([
-    getImageDimensions(imgBytes, ext),
-    getImageDimensions(refBytes, ext),
+    getImageDimensions(imgBytes, "png"),
+    getImageDimensions(refBytes, ""),
   ]);
   if (imgDims.w === refDims.w && imgDims.h === refDims.h) return imgBytes;
-  return resizeImageBytes(imgBytes, ext, refDims.w, refDims.h);
+  return resizeImageBytes(imgBytes, "png", refDims.w, refDims.h);
 }
 
 /** Lazy-init ImageMagick WASM (called once, cached) */
@@ -2790,8 +2854,13 @@ async function getImageDimensions(bytes: Uint8Array, _ext: string): Promise<{ w:
   });
 }
 
+/** Re-encode image bytes as another format via ImageMagick, keeping their size */
+function transcodeImage(bytes: Uint8Array, ext: string): Promise<Uint8Array> {
+  return resizeImageBytes(bytes, ext);
+}
+
 /** Resize image bytes to target dimensions via ImageMagick (lossless) */
-async function resizeImageBytes(bytes: Uint8Array, ext: string, w: number, h: number): Promise<Uint8Array> {
+async function resizeImageBytes(bytes: Uint8Array, ext: string, w?: number, h?: number): Promise<Uint8Array> {
   await ensureMagick();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
   const extToMagickFormat: Record<string, typeof MagickFormat[keyof typeof MagickFormat]> = {
@@ -2803,7 +2872,7 @@ async function resizeImageBytes(bytes: Uint8Array, ext: string, w: number, h: nu
   const fmt = extToMagickFormat[ext] ?? MagickFormat.Png;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return ImageMagick.read(bytes as any, (img: any) => {
-    img.resize(w, h);
+    if (w && h) img.resize(w, h);
     img.quality = 100;
     return img.write(fmt, (out: any) => new Uint8Array(out));
   });
@@ -2816,6 +2885,14 @@ const rescaleExts = new Set(["png", "webp", "avif", "tiff", "tif", "gif", "jpg",
 const MIGAN_MODEL_URL = "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx";
 const LAMA_MODEL_URL = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx";
 
+/**
+ * MI-GAN's mask bounding-box and blending reductions. The WebGPU runtime miscomputes them for many
+ * image sizes, which garbles the filled area, so they run on the CPU. The network
+ * itself stays on the GPU.
+ */
+const MIGAN_CPU_NODES = ([["/ReduceMax", 12], ["/ReduceMin", 8], ["/ReduceSum", 2], ["/ReduceMean", 2]] as const)
+  .flatMap(([name, count]) => Array.from({ length: count }, (_, i) => i ? `${name}_${i}` : name));
+
 /** Lazy-load ONNX Runtime session for the selected inpainting model */
 async function ensureInpaintSession() {
   const wanted = inpaintModel;
@@ -2823,14 +2900,19 @@ async function ensureInpaintSession() {
   if (inpaintSession && inpaintSessionModel === wanted) return inpaintSession;
   if (inpaintSession) { try { inpaintSession.release(); } catch {} inpaintSession = null; }
 
-  const ort = await import("onnxruntime-web");
-  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
+  const ort = await import("onnxruntime-web/webgpu");
+  // Derived from the installed version so the JS glue and WASM can't drift apart
+  ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ort.env.versions.web}/dist/`;
   const url = wanted === "lama" ? LAMA_MODEL_URL : MIGAN_MODEL_URL;
   const modelResp = await cachedFetch(url);
   const modelBytes = new Uint8Array(await modelResp.arrayBuffer());
   // LaMa's Fourier convolutions (FFC) are incompatible with WebGPU — force WASM
-  const providers: string[] = [];
-  if (wanted !== "lama" && navigator.gpu) providers.push("webgpu");
+  const providers: any[] = [];
+  let forcedCpu = false;
+  try { forcedCpu = localStorage.getItem("convert-ai-device") === "wasm"; } catch {}
+  if (wanted !== "lama" && !forcedCpu && navigator.gpu) {
+    providers.push({ name: "webgpu", forceCpuNodeNames: MIGAN_CPU_NODES });
+  }
   providers.push("wasm");
   inpaintSession = await ort.InferenceSession.create(modelBytes.buffer, {
     executionProviders: providers,
@@ -2841,7 +2923,7 @@ async function ensureInpaintSession() {
 
 /** Run MI-GAN pipeline inpainting — accepts arbitrary resolution, uint8 in/out */
 async function runMiganInpainting(imageBytes: Uint8Array, ext: string, maskImageData: ImageData): Promise<Uint8Array> {
-  const ort = await import("onnxruntime-web");
+  const ort = await import("onnxruntime-web/webgpu");
   const session = await ensureInpaintSession();
 
   // Load image to canvas at original size
@@ -2918,7 +3000,7 @@ async function runMiganInpainting(imageBytes: Uint8Array, ext: string, maskImage
       outImgData.data[dstIdx] = isFloat ? Math.max(0, Math.min(255, Math.round(r))) : r;
       outImgData.data[dstIdx + 1] = isFloat ? Math.max(0, Math.min(255, Math.round(g))) : g;
       outImgData.data[dstIdx + 2] = isFloat ? Math.max(0, Math.min(255, Math.round(b))) : b;
-      outImgData.data[dstIdx + 3] = 255;
+      outImgData.data[dstIdx + 3] = imgData.data[dstIdx + 3]; // keep existing transparency
     }
   }
   outCtx.putImageData(outImgData, 0, 0);
@@ -2929,7 +3011,7 @@ async function runMiganInpainting(imageBytes: Uint8Array, ext: string, maskImage
 
 /** Run LaMa inpainting — fixed 512x512, float32, composited back to original resolution */
 async function runLamaInpainting(imageBytes: Uint8Array, ext: string, maskImageData: ImageData): Promise<Uint8Array> {
-  const ort = await import("onnxruntime-web");
+  const ort = await import("onnxruntime-web/webgpu");
   const session = await ensureInpaintSession();
 
   const blob = new Blob([imageBytes as BlobPart], { type: "image/" + ext });
@@ -3132,7 +3214,8 @@ async function applyRescale(files: FileData[]): Promise<FileData[]> {
 /** Apply processing steps gated by the active tool */
 async function applyToolProcessing(files: FileData[]): Promise<FileData[]> {
   if (activeTool === "convert") {
-    // Convert: only strip metadata (privacy)
+    // Convert: BG removal (if switched on) → metadata strip (privacy)
+    files = await applyBgRemoval(files);
     files = await applyMetadataStrip(files);
   } else if (activeTool === "compress") {
     // Compress: strip image metadata (privacy) + compression
@@ -3159,7 +3242,24 @@ async function applyToolProcessing(files: FileData[]): Promise<FileData[]> {
 async function applyCompression(files: FileData[]): Promise<FileData[]> {
   if (!compressEnabled) return files;
   const targetBytes = compressTargetMB > 0 ? compressTargetMB * 1024 * 1024 : 0;
-  return await applyFileCompression(files, targetBytes, compressMode, compressSpeed, 23, compressCodec, compressWebmMode);
+  compressionNotes = [];
+  return await applyFileCompression(files, targetBytes, compressMode, compressSpeed, QUALITY_PRESETS[compressQuality].crf, compressCodec, compressWebmMode, compressQuality, compressionNotes);
+}
+
+/** Say which files came back as originals (or missed the target size) and why */
+function getCompressionNotesHtml(): string {
+  const messages: Record<CompressionNote["reason"], string> = {
+    "not-smaller": "Original kept, compressing would not make it smaller:",
+    "under-target": "Original kept, already under the target size:",
+    "over-target": "Could not reach the target size:",
+    "failed": "Could not be compressed, original kept:",
+    "metadata-kept": "Metadata could not be removed from:",
+  };
+  return Object.entries(messages).map(([reason, text]) => {
+    const names = compressionNotes.filter(n => n.reason === reason).map(n => escapeHtml(n.name));
+    if (names.length === 0) return "";
+    return `<p><b>${text}</b> ${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}</p>`;
+  }).join("");
 }
 
 const videoCompressionExts = new Set([
@@ -3241,8 +3341,8 @@ function isVideoFile(name: string): boolean {
 function getVideoCompressionHtml(inputFiles: File[], outputFiles: FileData[]): string {
   const compressionActive = compressEnabled;
   if (!compressionActive) return "";
-  const videoInputs = inputFiles.filter(f => isVideoFile(f.name));
-  const videoOutputs = outputFiles.filter(f => isVideoFile(f.name));
+  const videoInputs = inputFiles.filter(f => activeTool === "compress" || isVideoFile(f.name));
+  const videoOutputs = outputFiles.filter(f => activeTool === "compress" || isVideoFile(f.name));
   if (videoInputs.length === 0 || videoOutputs.length === 0) return "";
   const before = videoInputs.reduce((s, f) => s + f.size, 0);
   const after = videoOutputs.reduce((s, f) => s + f.bytes.length, 0);
@@ -3396,6 +3496,18 @@ const clipboardImageMimes = new Set([
   "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp",
   "image/avif", "image/svg+xml", "image/tiff"
 ]);
+
+/**
+ * What a batch was really saved as. Background removal turns formats without
+ * transparency into .png, so the chosen output format may not match the files.
+ */
+function getSavedFormat(files: FileData[], chosen: FileFormat): { label: string; mime: string } {
+  const isPng = (f: FileData) => f.name.toLowerCase().endsWith(".png");
+  if (chosen.extension === "png" || !files.some(isPng)) return { label: chosen.format, mime: chosen.mime };
+  return files.every(isPng)
+    ? { label: "png", mime: "image/png" }
+    : { label: `${chosen.format} and png`, mime: chosen.mime };
+}
 
 /**
  * Build "Copy to Clipboard" button HTML for success popups.
@@ -3888,10 +4000,11 @@ async function loadImageIntoMiniPaint(file: File): Promise<void> {
         width_original: img.naturalWidth || img.width,
         height_original: img.naturalHeight || img.height,
       };
+      // Keep the blob URL: miniPaint reads the image's src again (undo, copy, save)
       win.Layers.insert(layer);
       resolve();
     };
-    img.onerror = () => resolve();
+    img.onerror = () => { URL.revokeObjectURL(img.src); resolve(); };
     img.src = URL.createObjectURL(file);
   });
 }
@@ -3915,11 +4028,11 @@ async function loadBytesIntoMiniPaint(bytes: Uint8Array, name: string): Promise<
         width_original: img.naturalWidth || img.width,
         height_original: img.naturalHeight || img.height,
       };
+      // Keep the blob URL: miniPaint reads the image's src again (undo, copy, save)
       win.Layers.insert(layer);
-      URL.revokeObjectURL(img.src);
       resolve();
     };
-    img.onerror = () => resolve();
+    img.onerror = () => { URL.revokeObjectURL(img.src); resolve(); };
     img.src = URL.createObjectURL(blob);
   });
 }
@@ -4088,6 +4201,22 @@ function qiShowImage(bytes: Uint8Array) {
     ui.qiResizeH.value = String(qiOrigH);
     URL.revokeObjectURL(url);
   };
+  img.onerror = async () => {
+    URL.revokeObjectURL(url);
+    // Without this the canvas would keep showing the previously loaded image.
+    try {
+      // e.g. TIFF, which most browsers can't display
+      const png = await transcodeImage(bytes, "png");
+      if (qiImageBytes !== bytes) return; // replaced meanwhile
+      qiFileName = qiFileName.replace(/\.[^.]+$/, "") + ".png";
+      qiShowImage(png);
+    } catch {
+      if (qiImageBytes !== bytes) return;
+      qiResetState();
+      window.showPopup(`<p style="text-align:center;padding:24px;color:var(--error)">This image could not be opened.</p>`);
+      setTimeout(() => window.hidePopup(), 3000);
+    }
+  };
   img.src = url;
   ui.qiDropZone?.classList.add("hidden");
   ui.qiWorkspace?.classList.remove("hidden");
@@ -4211,11 +4340,15 @@ ui.qiResizeApply?.addEventListener("click", async () => {
 // Remove background
 ui.qiRemoveBg?.addEventListener("click", async () => {
   if (!qiImageBytes) return;
-  window.showPopup(`<p style="text-align:center;padding:24px">Removing background…</p>`);
+  window.showPopup(`<p id="bg-progress" style="text-align:center;padding:24px">Removing background…</p>`);
+  const showProgress = (msg: string) => {
+    const el = document.querySelector("#bg-progress");
+    if (el) el.textContent = msg;
+  };
   try {
     const ext = qiFileName.split(".").pop()?.toLowerCase() || "png";
     const f: FileData = { name: qiFileName, bytes: qiImageBytes };
-    const result = bgMode === "api" ? await removeBgViaApi(f.bytes, ext) : await removeBgLocal(f, ext);
+    const result = bgMode === "api" ? await removeBgViaApi(f.bytes, ext) : await removeBgLocal(f, ext, showProgress);
     window.hidePopup();
     qiFileName = qiFileName.replace(/\.[^.]+$/, ".png");
     qiShowImage(result);
@@ -4373,7 +4506,7 @@ window.addEventListener("message", async (e) => {
   if (e.origin !== window.location.origin) return;
   if (e.data?.type !== "removebg-request") return;
   const iframe = ui.imgFrame;
-  if (!iframe?.contentWindow) return;
+  if (!iframe?.contentWindow || e.source !== iframe.contentWindow) return;
 
   try {
     const imageBytes = new Uint8Array(e.data.image as ArrayBuffer);
@@ -4620,6 +4753,7 @@ ui.convertButton.onclick = async function () {
           `<h2>Processed ${fileData.length} file${fileData.length !== 1 ? "s" : ""}!</h2>` +
           `<p>Total size: ${formatFileSize(totalSize)}</p>` +
           compressionHtml +
+          (activeTool === "compress" ? getCompressionNotesHtml() : "") +
           (fileData.length > 1 && archiveMultiOutput ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
           `<button onclick="window.hidePopup()">OK</button>`
         );
@@ -4683,25 +4817,30 @@ ui.convertButton.onclick = async function () {
       _batchCancelled = false;
       _inBatchMode = true;
 
-      // ── Step 1: find the conversion route using the first non-passthrough file ──
-      let cachedRoute: ConvertPathNode[] | null = null;
-      const firstConvertable = batchStates.find(s =>
-        s.inputOption.format.mime !== outputFormat.mime || s.inputOption.format.format !== outputFormat.format
-      );
+      // ── Step 1: find a conversion route per input format, using its first file ──
+      // A route found for JPG may go through a handler that can't read TIFF.
+      const routeKey = (s: BatchFileState) => `${s.inputOption.format.mime}|${s.inputOption.format.format}`;
+      const cachedRoutes = new Map<string, ConvertPathNode[] | null>();
 
-      if (firstConvertable) {
-        firstConvertable.status = "converting";
+      for (const state of batchStates) {
+        const { format } = state.inputOption;
+        if (format.mime === outputFormat.mime && format.format === outputFormat.format) continue;
+        if (_batchCancelled) break;
+        if (cachedRoutes.has(routeKey(state))) continue;
+        if (state.cancelToken.cancelled) continue;
+
+        state.status = "converting";
         showBatchProgressPopup(batchStates);
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-        const fd = fileDataMap.get(firstConvertable.file)!;
-        const output = await window.tryConvertByTraversing([fd], firstConvertable.inputOption, outputOption);
+        const fd = fileDataMap.get(state.file)!;
+        const output = await window.tryConvertByTraversing([fd], state.inputOption, outputOption);
+        cachedRoutes.set(routeKey(state), output ? output.path : null);
         if (output) {
-          cachedRoute = output.path;
-          firstConvertable.result = output.files;
-          firstConvertable.status = "done";
+          state.result = output.files;
+          state.status = "done";
         } else {
-          firstConvertable.status = _conversionCancelled ? "skipped" : "failed";
+          state.status = _conversionCancelled ? "skipped" : "failed";
         }
       }
 
@@ -4719,8 +4858,8 @@ ui.convertButton.onclick = async function () {
 
       showBatchProgressPopup(batchStates);
 
-      if (cachedRoute && !_batchCancelled) {
-        const remaining = batchStates.filter(s => s.status === "queued");
+      if (!_batchCancelled) {
+        const remaining = batchStates.filter(s => s.status === "queued" && cachedRoutes.get(routeKey(s)));
 
         const tasks = remaining.map(state => async () => {
           if (_batchCancelled || state.cancelToken.cancelled) {
@@ -4734,7 +4873,7 @@ ui.convertButton.onclick = async function () {
 
           const fd = fileDataMap.get(state.file)!;
           try {
-            const result = await convertFileDirectly(fd, cachedRoute!, state.cancelToken);
+            const result = await convertFileDirectly(fd, cachedRoutes.get(routeKey(state))!, state.cancelToken);
             if (result) {
               state.result = result;
               state.status = "done";
@@ -4808,6 +4947,7 @@ ui.convertButton.onclick = async function () {
       const totalSize = processedOutputFiles.reduce((s, f) => s + f.bytes.length, 0);
       const compressionHtml = getVideoCompressionHtml(inputFiles, processedOutputFiles);
       lastConvertedFiles = processedOutputFiles;
+      const saved = getSavedFormat(processedOutputFiles, outputFormat);
       const redirectHtml1 = getRedirectSuggestionHtml(processedOutputFiles);
       const failureHtml1 = batchFailures.length > 0
         ? `<p style="color:#e74c3c"><b>${batchFailures.length} file${batchFailures.length !== 1 ? "s" : ""} failed:</b> ${batchFailures.join(", ")}</p>`
@@ -4816,20 +4956,20 @@ ui.convertButton.onclick = async function () {
         ? `<p style="opacity:0.7"><b>${batchSkipped.length} file${batchSkipped.length !== 1 ? "s" : ""} skipped</b></p>`
         : ``;
       window.showPopup(
-        `<h2>Converted ${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} to ${outputFormat.format}!</h2>` +
+        `<h2>Converted ${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} to ${saved.label}!</h2>` +
         `<p>Total size: ${formatFileSize(totalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
         compressionHtml +
         failureHtml1 +
         skippedHtml1 +
         (processedOutputFiles.length > 1 && archiveMultiOutput ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
         `<div class="popup-actions">` +
-        getClipboardCopyHtml(processedOutputFiles, outputFormat.mime) +
+        getClipboardCopyHtml(processedOutputFiles, saved.mime) +
         `<button onclick="window.hidePopup()">OK</button>` +
         `</div>` +
         redirectHtml1
       );
       attachRedirectHandlers();
-      onConversionComplete(`${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} converted to ${outputFormat.format}`);
+      onConversionComplete(`${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} converted to ${saved.label}`);
 
     } else if (conversionQueue.length > 1) {
       // ── Mixed-category queue: convert current group, advance queue ──
@@ -4967,6 +5107,9 @@ ui.convertButton.onclick = async function () {
             `<button onclick="window.hidePopup()">OK</button>`
           );
           return;
+        } else if (_batchCancelled) {
+          window.hidePopup();
+          return;
         }
       }
 
@@ -5056,8 +5199,8 @@ ui.convertButton.onclick = async function () {
             singleResults.push(...output.files);
             state.status = "done";
           } else {
-            state.status = "failed";
-            singleFailures.push(singleFile.name);
+            state.status = _conversionCancelled ? "skipped" : "failed";
+            (_conversionCancelled ? singleSkipped : singleFailures).push(singleFile.name);
           }
         } catch (e) {
           console.error(`Failed to convert ${singleFile.name}:`, e);
@@ -5150,7 +5293,8 @@ ui.convertButton.onclick = async function () {
             );
           }
         } else {
-          showConversionFailedPopup(inputOption.format.format, outputOption.format.format);
+          // Nothing failed, so the user cancelled
+          window.hidePopup();
         }
         return;
       }
@@ -5177,6 +5321,7 @@ ui.convertButton.onclick = async function () {
       const singleTotalSize = processedSingleFiles.reduce((s, f) => s + f.bytes.length, 0);
       const compressionHtml = getVideoCompressionHtml(inputFiles, processedSingleFiles);
       lastConvertedFiles = processedSingleFiles;
+      const saved = getSavedFormat(processedSingleFiles, outputOption.format);
       const redirectHtml3 = getRedirectSuggestionHtml(processedSingleFiles);
       const singleFailureHtml = singleFailures.length > 0
         ? `<p style="color:#e74c3c"><b>${singleFailures.length} file${singleFailures.length !== 1 ? "s" : ""} failed:</b> ${singleFailures.join(", ")}</p>`
@@ -5185,20 +5330,20 @@ ui.convertButton.onclick = async function () {
         ? `<p style="opacity:0.7"><b>${singleSkipped.length} file${singleSkipped.length !== 1 ? "s" : ""} skipped</b></p>`
         : ``;
       window.showPopup(
-        `<h2>Converted ${processedSingleFiles.length} file${processedSingleFiles.length !== 1 ? "s" : ""} to ${outputOption.format.format}!</h2>` +
+        `<h2>Converted ${processedSingleFiles.length} file${processedSingleFiles.length !== 1 ? "s" : ""} to ${saved.label}!</h2>` +
         `<p>Size: ${formatFileSize(singleTotalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
         compressionHtml +
         singleFailureHtml +
         singleSkippedHtml +
         (processedSingleFiles.length > 1 && archiveMultiOutput ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
         `<div class="popup-actions">` +
-        getClipboardCopyHtml(processedSingleFiles, outputOption.format.mime) +
+        getClipboardCopyHtml(processedSingleFiles, saved.mime) +
         `<button onclick="window.hidePopup()">OK</button>` +
         `</div>` +
         redirectHtml3
       );
       attachRedirectHandlers();
-      onConversionComplete(`${processedSingleFiles.length} file${processedSingleFiles.length !== 1 ? "s" : ""} converted to ${outputOption.format.format}`);
+      onConversionComplete(`${processedSingleFiles.length} file${processedSingleFiles.length !== 1 ? "s" : ""} converted to ${saved.label}`);
     }
 
   } catch (e) {

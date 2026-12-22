@@ -95,7 +95,7 @@
         </div>
         <div class="home-stat-divider"></div>
         <div class="home-stat">
-          <span class="home-stat-number">8</span>
+          <span class="home-stat-number">9</span>
           <span class="home-stat-label">Tools</span>
         </div>
         <div class="home-stat-divider"></div>
@@ -232,6 +232,19 @@
           <p>Annotate, sign, and edit PDFs in your browser.</p>
         </div>
         <span class="home-card-tag">Sign & annotate</span>
+        <span class="home-card-arrow">
+          <svg width="20" height="20"><use href="#icon-arrow-right"/></svg>
+        </span>
+      </button>
+      <button class="home-card" data-tool="pdf-pages">
+        <div class="home-card-icon">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="13" height="16" rx="2"></rect><path d="M16 18v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3"></path></svg>
+        </div>
+        <div class="home-card-content">
+          <h3>PDF Pages</h3>
+          <p>Merge PDFs, rearrange or extract pages, and add a watermark.</p>
+        </div>
+        <span class="home-card-tag">Merge & organize</span>
         <span class="home-card-arrow">
           <svg width="20" height="20"><use href="#icon-arrow-right"/></svg>
         </span>
@@ -421,7 +434,7 @@
       <!-- Compress panel -->
       <div class="sm-panel" data-panel="compress">
         <h3 class="sm-panel-title">Compress</h3>
-        <p class="sm-hint">Re-encodes video at best quality. Set a target size to constrain file size.</p>
+        <p class="sm-hint">Pick a quality preset, or set a target size. If the result isn't smaller, you get your original back.</p>
         <div id="compress-options">
           <div class="sm-group">
             <span class="sm-label">Codec</span>
@@ -448,13 +461,18 @@
             <p id="webm-hint" class="sm-hint hidden">Tries VP9 first for faster, smaller files. Output will be .webm.</p>
           </div>
           <div class="sm-group">
-            <span class="sm-label">Target size</span>
+            <span class="sm-label">Quality or target size</span>
             <div class="sm-size-row">
-              <input type="number" id="compress-target-mb" placeholder="Target MB (optional)" min="0.1" step="0.1">
+              <input type="number" id="compress-target-mb" placeholder="Target MB (optional)" aria-label="Target size in MB" min="0.1" step="0.1">
               <span class="sm-unit">MB</span>
             </div>
-            <select id="compress-preset-select" class="sm-select">
-              <option value="">No preset</option>
+            <select id="compress-preset-select" class="sm-select" aria-label="Quality or target size preset">
+              <option value="" disabled>Custom size</option>
+              <optgroup label="Quality">
+                <option value="small">Smaller file — visible quality loss</option>
+                <option value="balanced" selected>Balanced — recommended</option>
+                <option value="best">Best quality — larger file</option>
+              </optgroup>
               <optgroup label="Discord">
                 <option value="10">10 MB — Free</option>
                 <option value="50">50 MB — Basic</option>
@@ -474,14 +492,25 @@
         <h3 class="sm-panel-title">Image Tools</h3>
         <div class="sm-group">
           <span class="sm-label">Background removal</span>
-          <button id="bg-mode-toggle" class="sm-btn">Mode: Local</button>
           <label class="sm-switch-row">
-            <span class="sm-switch-label">Correction</span>
+            <span class="sm-switch-label">Remove backgrounds when converting to images</span>
+            <button id="remove-bg-toggle" class="sm-switch" role="switch" aria-checked="false"></button>
+          </label>
+          <button id="bg-mode-toggle" class="sm-btn">Mode: Local</button>
+          <div id="bg-model-row">
+            <select id="bg-model-select" class="sm-select" aria-label="Background removal model">
+              <option value="fast">Fast — RMBG-1.4 (~45–90 MB)</option>
+              <option value="detail">Fine detail — BiRefNet (~125 MB, needs GPU)</option>
+            </select>
+            <p class="sm-hint">Fine detail keeps hair and soft edges cleaner on people and animals. Fast is better for objects, and is used automatically when no compatible GPU is available.</p>
+          </div>
+          <label class="sm-switch-row">
+            <span class="sm-switch-label">Keep text &amp; graphics on plain backgrounds</span>
             <button id="bg-correction-toggle" class="sm-switch" role="switch" aria-checked="false"></button>
           </label>
           <div id="bg-api-key-row" class="hidden">
             <input type="password" id="bg-api-key" placeholder="remove.bg API key" autocomplete="off">
-            <p class="sm-hint">Get a free key at <a href="https://www.remove.bg/api" target="_blank" rel="noopener">remove.bg/api</a>. Images are sent to remove.bg servers.</p>
+            <p class="sm-hint">Get a free key at <a href="https://www.remove.bg/api" target="_blank" rel="noopener">remove.bg/api</a>. Images are sent to remove.bg servers. Note: remove.bg is being wound down (its website now redirects to Leonardo). The API still works for now but may stop.</p>
           </div>
         </div>
         <div class="sm-group">
@@ -568,10 +597,10 @@
         <div class="sm-group">
           <span class="sm-label">Default STT Model</span>
           <select id="sm-stt-model" class="sm-select">
-            <option value="large-v3-turbo">Best — Large V3 Turbo (~1.5 GB)</option>
+            <option value="large-v3-turbo">Best — Large V3 Turbo (~0.8–1.6 GB)</option>
             <option value="medium">Balanced — Medium (~1 GB)</option>
-            <option value="small">Fast — Small (~250 MB)</option>
-            <option value="base" selected>Fastest — Base (~75 MB)</option>
+            <option value="small">Fast — Small (~250–490 MB)</option>
+            <option value="base" selected>Fastest — Base (~75–150 MB)</option>
           </select>
         </div>
         <div class="sm-group">
@@ -597,7 +626,7 @@
         </div>
         <div class="sm-group">
           <span class="sm-label">Processing</span>
-          <p class="sm-hint">TTS uses Kokoro 82M neural model (~92 MB). STT uses Whisper AI locally — model size depends on selection. Everything runs in-browser; no files leave your device.</p>
+          <p class="sm-hint">TTS uses Kokoro 82M neural model (~92–330 MB). STT uses Whisper AI locally — model size depends on selection. Everything runs in-browser; no files leave your device.</p>
         </div>
       </div>
 
@@ -897,7 +926,7 @@
               <div class="qi-setting-row">
                 <label class="qi-setting-label">remove.bg API Key</label>
                 <input type="password" id="qi-bg-api-key" placeholder="remove.bg API key" autocomplete="off">
-                <p class="qi-hint">Get a free key at <a href="https://www.remove.bg/api" target="_blank" rel="noopener">remove.bg/api</a></p>
+                <p class="qi-hint">Get a free key at <a href="https://www.remove.bg/api" target="_blank" rel="noopener">remove.bg/api</a>. Note: remove.bg is being wound down (its website now redirects to Leonardo). The API still works for now but may stop.</p>
               </div>
               <div class="qi-setting-row">
                 <label class="qi-setting-label">OpenRouter API Key</label>
@@ -1047,10 +1076,10 @@
               <div class="speech-stt-lang-row">
                 <label class="speech-option-label">Model</label>
                 <select id="speech-stt-mic-model" class="sm-select">
-                  <option value="large-v3-turbo">Best — Large V3 Turbo (~1.5 GB)</option>
+                  <option value="large-v3-turbo">Best — Large V3 Turbo (~0.8–1.6 GB)</option>
                   <option value="medium">Balanced — Medium (~1 GB)</option>
-                  <option value="small">Fast — Small (~250 MB)</option>
-                  <option value="base" selected>Fastest — Base (~75 MB)</option>
+                  <option value="small">Fast — Small (~250–490 MB)</option>
+                  <option value="base" selected>Fastest — Base (~75–150 MB)</option>
                 </select>
               </div>
             </div>
@@ -1102,10 +1131,10 @@
               <div id="speech-stt-file-model-row" class="speech-stt-lang-row">
                 <label class="speech-option-label">Model</label>
                 <select id="speech-stt-file-model" class="sm-select">
-                  <option value="large-v3-turbo">Best — Large V3 Turbo (~1.5 GB)</option>
+                  <option value="large-v3-turbo">Best — Large V3 Turbo (~0.8–1.6 GB)</option>
                   <option value="medium">Balanced — Medium (~1 GB)</option>
-                  <option value="small">Fast — Small (~250 MB)</option>
-                  <option value="base" selected>Fastest — Base (~75 MB)</option>
+                  <option value="small">Fast — Small (~250–490 MB)</option>
+                  <option value="base" selected>Fastest — Base (~75–150 MB)</option>
                 </select>
               </div>
             </div>
@@ -1701,6 +1730,58 @@
     <input id="pde-file-input" type="file" accept=".pdf" style="display:none">
     <input id="pde-img-input" type="file" accept="image/*" style="display:none">
     <input id="pde-merge-file-input" type="file" accept=".pdf" multiple style="display:none">
+  </section>
+
+  <!-- PDF Pages tool page (src/pdf-pages-tool.ts) -->
+  <section id="pdf-pages-page" class="tool-page hidden" aria-label="PDF Pages" style="padding-top:0;min-height:calc(100vh - 100px)">
+    <p id="pdp-error" class="pdp-error" role="alert" hidden></p>
+    <div id="pdp-upload" class="pde-upload-card">
+      <button id="pdp-drop-area" class="pde-drop-zone">
+        <span class="pde-drop-icon"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="13" height="16" rx="2"></rect><path d="M16 18v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3"></path></svg></span>
+        <span class="pde-drop-title">Drop one or more PDFs here, or click to browse</span>
+        <span class="pde-drop-formats">Merge, reorder, rotate, delete or extract pages, and add a watermark</span>
+      </button>
+    </div>
+
+    <div id="pdp-workspace" hidden>
+      <div class="pde-toolbar pdp-bar">
+        <button id="pdp-add" class="pde-tool-btn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg><span>Add PDFs</span></button>
+        <button id="pdp-undo" class="pde-tool-btn" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg><span>Undo</span></button>
+        <button id="pdp-clear" class="pde-tool-btn"><span>Clear all</span></button>
+        <div class="pde-toolbar-spacer"></div>
+        <button id="pdp-mark-toggle" class="pde-tool-btn" aria-expanded="false" aria-controls="pdp-mark"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.7l5.66 5.66a8 8 0 1 1-11.31 0z"></path></svg><span>Watermark</span></button>
+        <button id="pdp-extract" class="pde-download-btn pde-export-images-btn" title="Save only the selected pages as a new PDF" disabled><span>Extract selected</span></button>
+        <button id="pdp-save" class="pde-download-btn"><svg width="16" height="16"><use href="#icon-download"/></svg><span>Save PDF</span></button>
+      </div>
+      <div id="pdp-mark" class="pde-toolbar pdp-bar" hidden>
+        <label>Watermark text<input id="pdp-mark-text" class="pdp-input" type="text" maxlength="120" value="CONFIDENTIAL"></label>
+        <label>Pages<input id="pdp-mark-pages" class="pdp-input" type="text" placeholder="All pages" autocomplete="off"></label>
+        <label>Color<input id="pdp-mark-color" type="color" value="#e53935"></label>
+        <label><span>Size <span id="pdp-mark-size-label">70%</span></span><input id="pdp-mark-size" type="range" min="15" max="85" value="70"></label>
+        <label><span>Opacity <span id="pdp-mark-opacity-label">25%</span></span><input id="pdp-mark-opacity" type="range" min="5" max="100" step="5" value="25"></label>
+        <label class="pdp-check"><input id="pdp-mark-diagonal" type="checkbox" checked>Diagonal</label>
+        <p id="pdp-mark-error" class="pdp-error" role="alert" hidden></p>
+      </div>
+      <div id="pdp-files" class="pde-toolbar pdp-bar" role="group" aria-label="Files" hidden></div>
+      <div class="pde-toolbar pdp-bar pdp-actions">
+        <button id="pdp-select-all" class="pde-tool-btn">Select all</button>
+        <form id="pdp-range-form"><input id="pdp-range" class="pdp-input" type="text" placeholder="1-3, 7, 10-" aria-label="Pages to select" autocomplete="off"><button class="pde-tool-btn">Select</button></form>
+        <span id="pdp-count"></span>
+        <div class="pde-toolbar-spacer"></div>
+        <button class="pde-tool-btn" data-pdp="left" title="Rotate left" aria-label="Rotate left" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg><span>Rotate left</span></button>
+        <button class="pde-tool-btn" data-pdp="right" title="Rotate right" aria-label="Rotate right" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg><span>Rotate right</span></button>
+        <button class="pde-tool-btn" data-pdp="earlier" title="Move earlier" aria-label="Move earlier" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span>Move earlier</span></button>
+        <button class="pde-tool-btn" data-pdp="later" title="Move later" aria-label="Move later" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg><span>Move later</span></button>
+        <button class="pde-tool-btn" data-pdp="delete" title="Delete" aria-label="Delete" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg><span>Delete</span></button>
+      </div>
+      <div id="pdp-scroll" class="pdp-scroll">
+        <div id="pdp-grid" role="listbox" aria-multiselectable="true" aria-label="Pages"></div>
+      </div>
+    </div>
+    <p id="pdp-status" role="status"></p>
+    <p class="pdp-hint pdp-keys">Drag to reorder. Keyboard: arrows move between pages, Shift+arrows move the page, Space selects, R rotates, Delete removes.</p>
+    <p class="pdp-hint">Bookmarks, links and form fields are kept. File attachments, scripts, accessibility tags and digital signatures are not.</p>
+    <input id="pdp-file-input" type="file" accept=".pdf,application/pdf" multiple style="display:none">
   </section>
 
   <!-- ── Timeline Editor page ───────────────────────────────────────────── -->

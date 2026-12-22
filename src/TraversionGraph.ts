@@ -579,40 +579,41 @@ export class TraversionGraph {
                 cur = cur.parent;
             }
 
-            this.categoryAdaptiveCosts.forEach(c => {
-                // pathPtr walks from 0 (last path node) upward = backward through path
-                // This mirrors the original: pathPtr starts at categoriesInPath.length - 1
-                let pathPtr = 0, categoryPtr = c.categories.length - 1;
-                while (true) {
+            // Whether the path, ignoring its last `skip` nodes, ends with the category sequence
+            const endsWithSequence = (categories: string[], skip: number): boolean => {
+                // pathPtr walks from `skip` (0 = last path node) upward = backward through path
+                let pathPtr = skip, categoryPtr = categories.length - 1;
+                while (pathPtr < pathLength) {
                     const cats = reversedCats[pathPtr];
                     const includes = Array.isArray(cats)
-                        ? cats.includes(c.categories[categoryPtr])
-                        : cats === c.categories[categoryPtr];
+                        ? cats.includes(categories[categoryPtr])
+                        : cats === categories[categoryPtr];
                     if (includes) {
                         categoryPtr--;
                         pathPtr++;
 
-                        if (categoryPtr < 0) {
-                            cost += c.cost;
-                            break;
-                        }
-                        if (pathPtr >= pathLength) break;
+                        if (categoryPtr < 0) return true;
                     }
                     else {
-                        const nextCat = c.categories[categoryPtr + 1];
-                        if (categoryPtr + 1 < c.categories.length) {
+                        const nextCat = categories[categoryPtr + 1];
+                        if (categoryPtr + 1 < categories.length) {
                             const nextIncludes = Array.isArray(cats)
                                 ? cats.includes(nextCat)
                                 : cats === nextCat;
                             if (nextIncludes) {
                                 pathPtr++;
-                                if (pathPtr >= pathLength) break;
                                 continue;
                             }
                         }
-                        break;
+                        return false;
                     }
                 }
+                return false;
+            };
+            // Costs accumulate along the path, so charge a sequence only on the
+            // step that completes it, not again on every later step.
+            this.categoryAdaptiveCosts.forEach(c => {
+                if (endsWithSequence(c.categories, 0) && !endsWithSequence(c.categories, 1)) cost += c.cost;
             });
         }
         return cost;

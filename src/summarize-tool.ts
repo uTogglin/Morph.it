@@ -1,4 +1,6 @@
 import JSZip from "jszip";
+import { getCachePref } from "./cached-fetch.ts";
+import { openPdf } from "./utils/pdfjs.ts";
 import { getKokoro, encodeWavFromChunks } from "./speech-tool.js";
 import {
   PLAY_SVG, PAUSE_SVG,
@@ -58,9 +60,7 @@ function extractTextFromHtml(html: string): string {
 }
 
 async function extractTextFromPdf(bytes: Uint8Array): Promise<string> {
-  const pdfjsLib = await import("pdfjs-dist");
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-  const pdf = await pdfjsLib.getDocument({ data: bytes, useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+  const pdf = await openPdf(bytes);
   const parts: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -146,7 +146,7 @@ async function summarizeText(
   const modelKey = getSumModel();
   createSumWorker();
   const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
-  await sumWorkerRequest({ type: 'load', modelKey, forceDevice: aiDevice === "wasm" ? "wasm" : undefined }, onProgress);
+  await sumWorkerRequest({ type: 'load', modelKey, forceDevice: aiDevice === "wasm" ? "wasm" : undefined, cacheModels: getCachePref() === "yes" }, onProgress);
 
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length <= wordLimit) return text; // Already short enough

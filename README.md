@@ -112,7 +112,7 @@ Re-encode videos with quality control and target file size constraints. Supports
 ### Image Tools
 > **AI-powered** image manipulation
 
-Background removal via on-device RMBG-1.4 (WebGPU/WASM) or remove.bg API with correction mode for text and fine details. AI image generation and editing via OpenRouter API. Plus rescaling with aspect ratio lock and metadata stripping.
+On-device background removal with two models: **Fast** (RMBG-1.4, WebGPU or CPU) and **Fine detail** (BiRefNet-lite, for hair and soft edges; needs a WebGPU GPU with 16-bit shader support, otherwise Fast is used). An option keeps text and graphics on plain backgrounds. The remove.bg API is also supported, but that service is being wound down. AI image generation and editing via OpenRouter API. Plus rescaling with aspect ratio lock and metadata stripping.
 
 </td>
 <td width="50%" valign="top">
@@ -263,7 +263,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 | **Text-to-Speech** | Kokoro TTS (82M params) |
 | **Speech-to-Text** | Whisper via Transformers.js |
 | **Summarization** | DistilBART / BART via Transformers.js |
-| **Background Removal** | RMBG-1.4 via Transformers.js |
+| **Background Removal** | RMBG-1.4 (weights licensed for non-commercial use only) and BiRefNet-lite (MIT) via ONNX Runtime Web |
 | **PDF** | pdfjs-dist + Fabric.js + pdf-lib |
 | **3D Models** | Three.js |
 | **Archives** | 7z-WASM, JSZip, pako |

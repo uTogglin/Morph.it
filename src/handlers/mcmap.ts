@@ -165,7 +165,7 @@ class mcMapHandler implements FormatHandler {
                     image.addEventListener("load", resolve);
                     image.addEventListener("error", reject);
                     image.src = URL.createObjectURL(blob);
-                });
+                }).finally(() => URL.revokeObjectURL(image.src));
 
                 if (outputFormat.internal == 'mcmap_grid') {
 
@@ -182,14 +182,14 @@ class mcMapHandler implements FormatHandler {
 
                     const colours = mapRGBA2ColourIDs(pixels.data);
 
-                    for (let column = 0; column < columns; column++) {
+                    for (let row = 0; row < rows; row++) {
 
-                        for (let row = 0; row < rows; row++) {
+                        for (let column = 0; column < columns; column++) {
 
                             const tile = new Uint8Array(128 * 128);
 
                             for (let t = 0; t < 128; t++) {
-                                const tileOffset = 128 * (this.#canvas.width * column + row)
+                                const tileOffset = 128 * (this.#canvas.width * row + column)
                                 const start = this.#canvas.width * t + tileOffset;
                                 const end = start + 128;
 
@@ -326,7 +326,8 @@ function map2rgba(colors: Uint8Array, width: number, height: number): number[] {
             color = ERROR_COLOR;
         }
 
-        out.push(...color, 255);
+        // Color IDs 0-3 are transparent
+        out.push(...color, color_id < 4 ? 0 : 255);
     }
 
     return out;
@@ -334,6 +335,8 @@ function map2rgba(colors: Uint8Array, width: number, height: number): number[] {
 
 // Pre-compute shades array once at module level
 const precomputedShades = getShades();
+// The first 4 shades are transparent, so opaque pixels must not match them
+const opaqueShades = precomputedShades.slice(4);
 
 function mapRGBA2ColourIDs(data: Uint8ClampedArray): Uint8Array {
 
@@ -341,9 +344,11 @@ function mapRGBA2ColourIDs(data: Uint8ClampedArray): Uint8Array {
 
     for (let cursor = 0; cursor < data.length / 4; cursor++) {
 
-        const { index } = getClosestColor({ R: data[cursor * 4], G: data[cursor * 4 + 1], B: data[cursor * 4 + 2], A: data[cursor * 4 + 3] }, precomputedShades);
+        if (data[cursor * 4 + 3] < 128) continue; // ID 0, transparent
 
-        colourIDs[cursor] = index;
+        const { index } = getClosestColor({ R: data[cursor * 4], G: data[cursor * 4 + 1], B: data[cursor * 4 + 2], A: data[cursor * 4 + 3] }, opaqueShades);
+
+        colourIDs[cursor] = index + 4;
     }
 
     return colourIDs;

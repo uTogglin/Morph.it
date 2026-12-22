@@ -1,6 +1,7 @@
 import CommonFormats from "src/CommonFormats.ts";
 import type { FileData, FileFormat, FormatHandler } from "../FormatHandler.ts";
 import { getBaseName } from "../utils/file-utils.ts";
+import { openPdf } from "../utils/pdfjs.ts";
 
 /** Render a canvas to image bytes via toBlob (no base64 round-trip). */
 function canvasToBytes(canvas: HTMLCanvasElement, mime: string, quality?: number): Promise<Uint8Array> {
@@ -48,17 +49,11 @@ class pdftoimgHandler implements FormatHandler {
 
     // Render with pdfjs-dist directly — same engine the OCR/editor tools use,
     // so we don't bundle a second copy of pdf.js just for this handler.
-    const pdfjsLib = await import("pdfjs-dist");
-    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-
     const outputFiles: FileData[] = [];
 
     for (const inputFile of inputFiles) {
 
-      // getDocument detaches the buffer it's given; copy so the caller's bytes
-      // (which may be reused for other outputs) stay intact.
-      const data = inputFile.bytes.slice();
-      const pdf = await pdfjsLib.getDocument({ data, useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+      const pdf = await openPdf(inputFile.bytes);
 
       const baseName = getBaseName(inputFile.name);
 
@@ -76,7 +71,7 @@ class pdftoimgHandler implements FormatHandler {
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, canvas.width, canvas.height);
           }
-          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
 
           const bytes = await canvasToBytes(canvas, mime, quality);
           const name = `${baseName}_${i - 1}.${outputFormat.extension}`;
@@ -87,7 +82,7 @@ class pdftoimgHandler implements FormatHandler {
           canvas.width = canvas.height = 0;
         }
       } finally {
-        await pdf.destroy();
+        await pdf.loadingTask.destroy();
       }
 
     }

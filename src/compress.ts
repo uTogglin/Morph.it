@@ -45,17 +45,34 @@ let ffmpegReady: Promise<void> | null = null;
 
 async function getFFmpeg(): Promise<FFmpeg> {
   if (!compressFFmpeg) compressFFmpeg = new FFmpeg();
-  if (!ffmpegReady) ffmpegReady = compressFFmpeg.load({ coreURL: await cdnUrlPreload("ffmpegCore") }).then(() => {});
-  await ffmpegReady;
-  return compressFFmpeg;
+  const ff = compressFFmpeg;
+  if (ffmpegReady) await ffmpegReady.catch(() => {});
+  // Not loaded: first use, a failed download, or a crash that killed the worker
+  if (!ff.loaded) {
+    ffmpegReady = cdnUrlPreload("ffmpegCore").then(coreURL => ff.load({ coreURL })).then(() => {});
+    await ffmpegReady;
+  }
+  return ff;
 }
 
+/** Restart the worker. Keeps the same FFmpeg object, so callers holding it stay valid. */
 async function reloadFFmpeg(): Promise<FFmpeg> {
-  if (compressFFmpeg) compressFFmpeg.terminate();
-  compressFFmpeg = new FFmpeg();
-  ffmpegReady = compressFFmpeg.load({ coreURL: await cdnUrlPreload("ffmpegCore") }).then(() => {});
-  await ffmpegReady;
-  return compressFFmpeg;
+  compressFFmpeg?.terminate();
+  return getFFmpeg();
+}
+
+/** The input being processed, so it can be restored after a crash wipes FFmpeg's files */
+let currentInput: { name: string; bytes: Uint8Array } | null = null;
+
+/** Copy a file into FFmpeg. By default writeFile() moves the bytes, leaving the original empty. */
+async function writeInput(ff: FFmpeg, name: string, bytes: Uint8Array): Promise<void> {
+  currentInput = { name, bytes };
+  await ff.writeFile(name, bytes, { transfer: false });
+}
+
+/** FFmpeg 0.13 rejects with an Error and stops its worker; older versions threw a string */
+function isCrash(e: unknown): boolean {
+  return /out of bounds|RuntimeError|crashed/i.test(String(e));
 }
 
 async function ffExec(args: string[], timeout = -1): Promise<void> {
@@ -73,9 +90,9 @@ async function ffExec(args: string[], timeout = -1): Promise<void> {
       ]));
     }
   } catch (e) {
-    if (typeof e === "string" && e.includes("out of bounds")) {
-      await reloadFFmpeg();
-      const ff2 = await getFFmpeg();
+    if (isCrash(e)) {
+      const ff2 = await reloadFFmpeg();
+      if (currentInput) await writeInput(ff2, currentInput.name, currentInput.bytes);
       checkExit(await ff2.exec(args));
     } else {
       throw e;
@@ -219,10 +236,13 @@ function parseDuration(ffmpegLog: string): number {
 // ── Image compression ──
 
 async function compressImage(file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
+  const ext = getExt(file.name);
+  // ImageMagick.read() only sees the first frame, which would drop the animation
+  if (ext === "gif") return compressGif(file, targetBytes);
+
   await ensureMagick();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
 
-  const ext = getExt(file.name);
   const baseName = file.name.replace(/\.[^.]+$/, "");
   const losslessFormats = new Set(["png", "bmp", "tiff", "tif"]);
   const qualityFormats = new Set(["jpg", "jpeg", "webp", "avif", "heif", "heic"]);
@@ -329,11 +349,6 @@ async function compressImage(file: FileData, targetBytes: number, mode: "auto" |
     return { name: baseName + ".webp", bytes: resized.bytes };
   }
 
-  // GIF: reduce via FFmpeg
-  if (ext === "gif") {
-    return compressGif(file, targetBytes);
-  }
-
   return file;
 }
 
@@ -376,12 +391,23 @@ async function resizeToFit(
   return { name: baseName + "." + outExt, bytes: bestBytes };
 }
 
-async function compressGif(file: FileData, targetBytes: number): Promise<FileData> {
+async function compressGif(file: FileData, targetBytes: number, quality: CompressQuality = "balanced"): Promise<FileData> {
   const ff = await getFFmpeg();
   const inputName = "compress_input.gif";
   const outputName = "compress_output.gif";
 
-  await ff.writeFile(inputName, file.bytes);
+  await writeInput(ff, inputName, file.bytes);
+
+  // No target size: one pass with the preset's settings
+  if (targetBytes === 0) {
+    const { fps, colors, scale } = QUALITY_PRESETS[quality].gif;
+    const vf = `fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${colors}[p];[s1][p]paletteuse`;
+    await ffExecWithProgress(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName], 0, "Compressing GIF...");
+    const bytes = ensureUint8Array(await ff.readFile(outputName));
+    await ff.deleteFile(inputName).catch(() => {});
+    await ff.deleteFile(outputName).catch(() => {});
+    return { name: file.name, bytes };
+  }
 
   const fpsOptions = [15, 10, 8];
   let bestBytes: Uint8Array | null = null;
@@ -448,7 +474,7 @@ async function compressGif(file: FileData, targetBytes: number): Promise<FileDat
     console.warn(`Could not compress GIF "${file.name}" to target size.`);
     return { name: file.name, bytes: bestBytes };
   }
-  return file;
+  throw new Error("GIF could not be encoded");
 }
 
 // ── Video compression ──
@@ -459,11 +485,12 @@ async function compressVideo(
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
   crf?: number,
   codec: "h264" | "h265" = "h264",
-  webmMode?: boolean
+  webmMode?: boolean,
+  audioBitrate = 96000
 ): Promise<FileData> {
   // ── WebCodecs fast path (hardware-accelerated) ──
   if (isWebCodecsAvailable()) {
-    const result = await compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode);
+    const result = await compressVideoWebCodecs(file, targetBytes, encoderSpeed, crf, codec, webmMode, audioBitrate);
     if (result !== null) return result;
     console.info(`WebCodecs unavailable for "${file.name}", falling back to ffmpeg.wasm`);
     await showCompressPopup(
@@ -476,8 +503,10 @@ async function compressVideo(
   const ff = await getFFmpeg();
   const ext = getExt(file.name);
   const inputName = "compress_input." + ext;
-  const outputName = "compress_output." + ext;
-  const isWebM = ext === "webm";
+  const outExt = webmMode ? "webm" : ext;
+  const outputName = "compress_output." + outExt;
+  const isWebM = outExt === "webm";
+  const resultName = outExt === ext ? file.name : file.name.replace(/\.[^.]+$/, "." + outExt);
 
   // Codec selection
   const videoCodec = isWebM ? "libvpx-vp9" : (codec === "h265" ? "libx265" : "libx264");
@@ -487,7 +516,7 @@ async function compressVideo(
   // Stall detection: if progress stays at 0% for 15s, codec likely unsupported in this WASM build
   const stallTimeout = (codec === "h265" && !isWebM) ? 15000 : -1;
 
-  await ff.writeFile(inputName, file.bytes);
+  await writeInput(ff, inputName, file.bytes);
 
   // Probe duration and audio presence
   const probeLog = await ffExecWithLog(["-hide_banner", "-i", inputName, "-f", "null", "-"]);
@@ -504,13 +533,13 @@ async function compressVideo(
   // ── Quality / re-encode mode (CRF only, no target size) ──
   if (targetBytes === 0 && crf !== undefined) {
     const crfArgs: string[] = isWebM
-      ? ["-crf", String(crf), "-b:v", "0"]
+      ? ["-crf", String(crf + 9), "-b:v", "0"] // VP9's scale: 32 looks like x264's 23
       : ["-crf", String(crf)];
 
     const args = [
       "-hide_banner", "-y", "-i", inputName,
       "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs, ...crfArgs,
-      ...(hasAudio ? ["-c:a", "copy"] : ["-an"]),
+      ...(!hasAudio ? ["-an"] : outExt === ext ? ["-c:a", "copy"] : ["-c:a", audioCodec, "-b:a", String(audioBitrate)]),
       ...privacyArgs(),
       outputName,
     ];
@@ -525,11 +554,10 @@ async function compressVideo(
           buildProgressPopupHtml("H.265 failed, falling back to H.264...", file.name, "H.265 is not supported in this browser build. Re-encoding with H.264 instead.")
         );
         await reloadFFmpeg();
-        return compressVideo(file, targetBytes, encoderSpeed, crf, "h264");
+        return compressVideo(file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
       }
       await ff.deleteFile(inputName).catch(() => {});
-      console.warn(`Video re-encode failed for "${file.name}":`, e);
-      return file;
+      throw e;
     }
 
     const data = await ff.readFile(outputName);
@@ -537,19 +565,13 @@ async function compressVideo(
     await ff.deleteFile(inputName).catch(() => {});
     await ff.deleteFile(outputName).catch(() => {});
 
-    // If re-encode is larger than original, keep original
-    if (bytes.length >= file.bytes.length) {
-      console.warn(`Re-encode of "${file.name}" is larger than original (${(bytes.length / 1024 / 1024).toFixed(1)} MB vs ${(file.bytes.length / 1024 / 1024).toFixed(1)} MB), keeping original.`);
-      return file;
-    }
-    return { name: file.name, bytes };
+    return { name: resultName, bytes };
   }
 
   // ── Target size mode ──
   if (duration <= 0) {
     await ff.deleteFile(inputName).catch(() => {});
-    console.warn(`Could not determine duration for "${file.name}", skipping compression.`);
-    return file;
+    throw new Error("could not determine duration");
   }
 
   // Calculate target bitrate (3% safety margin for container overhead)
@@ -580,11 +602,10 @@ async function compressVideo(
         buildProgressPopupHtml("H.265 failed, falling back to H.264...", file.name, "H.265 is not supported in this browser build. Compressing with H.264 instead.")
       );
       await reloadFFmpeg();
-      return compressVideo(file, targetBytes, encoderSpeed, crf, "h264");
+      return compressVideo(file, targetBytes, encoderSpeed, crf, "h264", webmMode, audioBitrate);
     }
     await ff.deleteFile(inputName).catch(() => {});
-    console.warn(`Video compression failed for "${file.name}":`, e);
-    return file;
+    throw e;
   }
 
   const data = await ff.readFile(outputName);
@@ -592,12 +613,6 @@ async function compressVideo(
 
   await ff.deleteFile(inputName).catch(() => {});
   await ff.deleteFile(outputName).catch(() => {});
-
-  // If re-encode is larger than original, keep original
-  if (bytes.length >= file.bytes.length) {
-    console.warn(`Re-encode of "${file.name}" is larger than original, keeping original.`);
-    return file;
-  }
 
   if (bytes.length > targetBytes) {
     // ffmpeg couldn't hit target — try VP9 as last resort (changes format to WebM)
@@ -611,7 +626,7 @@ async function compressVideo(
     console.warn(`Could not compress "${file.name}" to target size. Best: ${(bytes.length / 1024 / 1024).toFixed(1)} MB`);
   }
 
-  return { name: file.name, bytes };
+  return { name: resultName, bytes };
   }
 }
 
@@ -623,7 +638,7 @@ async function compressAudio(file: FileData, targetBytes: number, mode: "auto" |
   const inputName = "compress_input." + ext;
   const baseName = file.name.replace(/\.[^.]+$/, "");
 
-  await ff.writeFile(inputName, file.bytes);
+  await writeInput(ff, inputName, file.bytes);
 
   // Lossless: WAV → FLAC
   if (mode === "auto" && ext === "wav") {
@@ -714,7 +729,7 @@ export async function stripMetadataViaFFmpeg(bytes: Uint8Array, ext: string): Pr
   const ff = await getFFmpeg();
   const inputName = "strip_input." + ext;
   const outputName = "strip_output." + ext;
-  await ff.writeFile(inputName, bytes);
+  await writeInput(ff, inputName, bytes);
   try {
     await ffExec(["-hide_banner", "-y", "-i", inputName, "-map_metadata", "-1", "-c", "copy", outputName]);
     const data = await ff.readFile(outputName);
@@ -722,7 +737,36 @@ export async function stripMetadataViaFFmpeg(bytes: Uint8Array, ext: string): Pr
   } finally {
     try { await ff.deleteFile(inputName); } catch {}
     try { await ff.deleteFile(outputName); } catch {}
+    currentInput = null;
   }
+}
+
+export type CompressQuality = "small" | "balanced" | "best";
+
+/** Used when no target size is set. "balanced" is what the app always did for video. */
+export const QUALITY_PRESETS: Record<CompressQuality, { crf: number; audioBitrate: number; gif: { fps: number; colors: number; scale: number } }> = {
+  small: { crf: 28, audioBitrate: 64000, gif: { fps: 10, colors: 64, scale: 0.75 } },
+  balanced: { crf: 23, audioBitrate: 96000, gif: { fps: 15, colors: 128, scale: 1 } },
+  best: { crf: 18, audioBitrate: 160000, gif: { fps: 50, colors: 256, scale: 1 } },
+};
+
+/** Something the user should know about one file */
+export interface CompressionNote {
+  name: string;
+  reason: "not-smaller" | "under-target" | "over-target" | "failed" | "metadata-kept";
+}
+
+/** Hand back the original, still honouring privacy mode (images are stripped before compression) */
+async function keepOriginal(file: FileData, notes: CompressionNote[]): Promise<FileData> {
+  if (privacyArgs().length === 0 || !["video", "audio"].includes(getMediaType(file.name))) return file;
+  try {
+    const bytes = await stripMetadataViaFFmpeg(file.bytes, getExt(file.name));
+    if (bytes.length > 0) return { name: file.name, bytes };
+  } catch (e) {
+    console.warn(`Could not strip metadata from "${file.name}":`, e);
+  }
+  notes.push({ name: file.name, reason: "metadata-kept" });
+  return file;
 }
 
 export async function applyFileCompression(
@@ -732,21 +776,27 @@ export async function applyFileCompression(
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
   crf?: number,
   codec: "h264" | "h265" = "h264",
-  webmMode?: boolean
+  webmMode?: boolean,
+  quality: CompressQuality = "balanced",
+  notes: CompressionNote[] = []
 ): Promise<FileData[]> {
   const isReencode = targetBytes === 0 && crf !== undefined;
   const result: FileData[] = [];
 
-  // Re-encode mode: only process video files. Target mode: only files above target.
+  const changesFormat = (f: FileData) => !!webmMode && getMediaType(f.name) === "video" && getExt(f.name) !== "webm";
+
+  // Re-encode mode: only process videos and GIFs. Target mode: only files above target,
+  // plus any that WebM mode has to convert.
   const toProcess = isReencode
-    ? files.filter(f => getMediaType(f.name) === "video")
-    : files.filter(f => f.bytes.length > targetBytes);
+    ? files.filter(f => getMediaType(f.name) === "video" || getExt(f.name) === "gif")
+    : files.filter(f => f.bytes.length > targetBytes || changesFormat(f));
 
   const targetMB = isReencode ? null : (targetBytes / 1024 / 1024).toFixed(1);
 
   for (const f of files) {
     if (!toProcess.includes(f)) {
-      result.push(f);
+      if (!isReencode) notes.push({ name: f.name, reason: "under-target" });
+      result.push(await keepOriginal(f, notes));
       continue;
     }
 
@@ -764,23 +814,38 @@ export async function applyFileCompression(
       buildProgressPopupHtml(headingText, fileLabel, subtitle)
     );
 
-    switch (type) {
-      case "image":
-        if (!isReencode) result.push(await compressImage(f, targetBytes, mode));
-        else result.push(f);
-        break;
-      case "video":
-        result.push(await compressVideo(f, targetBytes, encoderSpeed, crf, codec, webmMode));
-        break;
-      case "audio":
-        if (!isReencode) result.push(await compressAudio(f, targetBytes, mode));
-        else result.push(f);
-        break;
-      default:
-        result.push(f);
-        break;
+    let out = f;
+    let failed = false;
+    try {
+      switch (type) {
+        case "image":
+          out = isReencode ? await compressGif(f, 0, quality) : await compressImage(f, targetBytes, mode);
+          break;
+        case "video":
+          // A file already under target is only here to become WebM: keep it at its current size or less
+          out = await compressVideo(f, Math.min(targetBytes, f.bytes.length), encoderSpeed, crf, codec, webmMode, QUALITY_PRESETS[quality].audioBitrate);
+          break;
+        case "audio":
+          if (!isReencode) out = await compressAudio(f, targetBytes, mode);
+          break;
+      }
+      if (out.bytes.length === 0) throw new Error("empty output");
+    } catch (e) {
+      // One unreadable file must not stop the rest of the batch
+      console.warn(`Compression failed for "${f.name}":`, e);
+      failed = true;
     }
+
+    // Same format and no smaller: the original is the better file
+    if (failed || (getExt(out.name) === getExt(f.name) && out.bytes.length >= f.bytes.length)) {
+      notes.push({ name: f.name, reason: failed ? "failed" : "not-smaller" });
+      out = await keepOriginal(f, notes);
+    } else if (targetBytes > 0 && out.bytes.length > targetBytes) {
+      notes.push({ name: f.name, reason: "over-target" });
+    }
+    result.push(out);
   }
 
+  currentInput = null;
   return result;
 }

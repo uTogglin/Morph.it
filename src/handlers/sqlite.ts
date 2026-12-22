@@ -120,17 +120,26 @@ class sqlite3Handler implements FormatHandler {
             header: false,
             skipEmptyLines: true,
             complete: function(result) {
-              const tableName = file.name.replace(".csv", "");
-              const header = result.data[0] as string[];
-              const firstRow = result.data[1] as string[];
+              const table = quoteIdent(file.name.replace(/\.csv$/i, ""));
+              const [header, ...rows] = result.data as string[][];
+              if (!header?.length) throw new Error(`${file.name} has no header row.`);
 
-              const schema = inferSchema(header, firstRow);
-              const quotedCols = schema.map(v => `"${v[0].replace(/"/g, '""')}" ${v[1]}`).join(", ");
-              db.exec(`CREATE TABLE "${tableName.replace(/"/g, '""')}" (${quotedCols})`);
+              const schema = inferSchema(header, rows);
+              const columns = schema.map(([name]) => quoteIdent(name));
+              db.exec(`CREATE TABLE ${table} (${schema.map(([, type], i) => `${columns[i]} ${type}`).join(", ")})`);
 
-              const quotedHeader = header.map(h => `"${h.replace(/"/g, '""')}"`).join(", ");
-              for (const row of result.data.slice(1) as string[][]) {
-                db.exec(`INSERT INTO "${tableName.replace(/"/g, '""')}" (${quotedHeader}) VALUES (${row.map((v, i) => formatValue(v, schema[i][1]))})`)
+              const insert = db.prepare(
+                `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`
+              );
+              try {
+                db.transaction(() => {
+                  for (const row of rows) {
+                    insert.bind(schema.map(([, type], i) => toSqlValue(row[i], type)));
+                    insert.stepReset();
+                  }
+                });
+              } finally {
+                insert.finalize();
               }
             }
           });
@@ -149,24 +158,25 @@ class sqlite3Handler implements FormatHandler {
 
 export default sqlite3Handler;
 
-function formatValue(value: string, type: string) {
-    value = value.substring(1); // Strip leading space
-    if (value === "") return "NULL";
-    if (type === "TEXT") return `'${value.replace(/'/g, "''")}'`;
-    return value;
+function quoteIdent(name: string): string {
+    return `"${name.replace(/"/g, '""')}"`;
 }
 
-function inferType(value: string): string {
-    if (!isNaN(Number(value))) {
-        if (Number.isInteger(Number(value))) return "INTEGER";
-        return "REAL";
-    }
-    return "TEXT";
+/** Convert a CSV cell to a value to bind */
+function toSqlValue(value: string | undefined, type: string): string | number | null {
+    if (value === undefined || value === "") return null;
+    return type === "TEXT" ? value : Number(value);
 }
 
-function inferSchema(header: string[], row: string[]): string[][] {
-    return header.map((h, i) => {
-        const type = inferType(row[i]);
-        return [h, type];
+/** Plain decimals only: "007" and IDs too long for a double must stay text */
+function isExactNumber(value: string): boolean {
+    return /^-?(0|[1-9]\d*)(\.\d+)?$/.test(value) && value.replace(/\D/g, "").length <= 15;
+}
+
+function inferSchema(header: string[], rows: string[][]): [string, string][] {
+    return header.map((name, i) => {
+        const values = rows.map(row => row[i]).filter(v => v !== undefined && v !== "");
+        if (!values.length || !values.every(isExactNumber)) return [name, "TEXT"];
+        return [name, values.every(v => Number.isInteger(Number(v))) ? "INTEGER" : "REAL"];
     });
 }

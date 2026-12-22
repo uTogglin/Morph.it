@@ -200,7 +200,7 @@ class n64romHandler implements FormatHandler {
       image.addEventListener("load", resolve);
       image.addEventListener("error", reject);
       image.src = URL.createObjectURL(blob);
-    });
+    }).finally(() => URL.revokeObjectURL(image.src));
 
     this.#canvas.width = image.naturalWidth;
     this.#canvas.height = image.naturalHeight;

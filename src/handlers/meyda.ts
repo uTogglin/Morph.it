@@ -157,7 +157,7 @@ class meydaHandler implements FormatHandler {
           if (magnitude > max) max = magnitude;
         }
         for (let i = 0; i < audioData.length; i ++) {
-          audioData[i] /= max;
+          audioData[i] /= max || 1;
         }
 
         const wav = new WaveFile();

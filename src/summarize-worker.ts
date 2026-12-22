@@ -1,6 +1,6 @@
 // Web Worker for BART/DistilBART summarization inference
 
-import { detectDevice, getDefaultDtype } from "./utils/worker-gpu-utils";
+import { detectDevice, getDefaultDtype, loadTransformers } from "./utils/worker-gpu-utils";
 
 const ctx = self as unknown as Worker;
 
@@ -27,7 +27,7 @@ ctx.onmessage = async (e: MessageEvent) => {
     if (summarizer) { ctx.postMessage({ type: "loaded" }); return; }
 
     try {
-      const { pipeline } = await import("@huggingface/transformers");
+      const { pipeline } = await loadTransformers(e.data.cacheModels);
 
       const device = await detectDevice(e.data.forceDevice);
       const dtype = getDefaultDtype(device);
@@ -36,7 +36,8 @@ ctx.onmessage = async (e: MessageEvent) => {
       ctx.postMessage({ type: "progress", pct: 0, msg: `Loading ${modelInfo.label} (${device})...` });
 
       let lastUpdate = 0;
-      summarizer = await pipeline("summarization", modelInfo.id, {
+      // Transformers.js v4 dropped the "summarization" alias of this pipeline
+      summarizer = await pipeline("text2text-generation", modelInfo.id, {
         device,
         dtype,
         progress_callback: (info: any) => {
@@ -68,7 +69,7 @@ ctx.onmessage = async (e: MessageEvent) => {
 
     try {
       const result = await summarizer(text, { max_length: maxLength, min_length: minLength });
-      ctx.postMessage({ type: "result", summary: result[0].summary_text });
+      ctx.postMessage({ type: "result", summary: result[0].generated_text });
     } catch (err: any) {
       ctx.postMessage({ type: "error", message: err?.message || "Summarization failed" });
     }

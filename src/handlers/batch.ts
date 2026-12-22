@@ -40,7 +40,7 @@ class batchHandler implements FormatHandler {
               case "|": buf.push("^|"); break;
               case "<": buf.push("^<"); break;
               case ">": buf.push("^>"); break;
-              case "!": buf.push("^^!"); break;
+              case '"': buf.push('^"'); break;
               default:  buf.push(ch);
             }
           }
@@ -49,14 +49,11 @@ class batchHandler implements FormatHandler {
         };
 
 
-        out = "@echo off\r\n";
+        out = "@echo off\r\nchcp 65001 >nul\r\n";
 
         for (const line of lines) {
-          if (line === "") {
-            out += "echo.\r\n";
-          } else {
-            out += `echo ${escapeBat(line)}\r\n`;
-          }
+          // "echo(" also prints empty lines, "off" and "/?" literally
+          out += `echo(${escapeBat(line)}\r\n`;
         }
         // Add a pause at the end to keep the window open
         out += "pause\r\n"; 

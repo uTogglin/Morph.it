@@ -7,7 +7,7 @@ import { WaveFile } from "wavefile";
 export class espeakngHandler implements FormatHandler {
   public name: string = "espeakng";
   public ready: boolean = true;
-  #tts: SimpleTTS | undefined = undefined;
+  #tts: Promise<SimpleTTS> | undefined = undefined;
 
   public supportedFormats: FileFormat[] = [
     CommonFormats.TEXT.supported("text", true, false),
@@ -19,21 +19,24 @@ export class espeakngHandler implements FormatHandler {
   }
 
   // here so we lazy load the TTS instead of waiting for it in `init`
-  async getTTS(): Promise<SimpleTTS> {
+  getTTS(): Promise<SimpleTTS> {
     if(this.#tts == undefined) {
-      await new Promise<void>(resolve => {
-        this.#tts = new SimpleTTS({
+      this.#tts = new Promise<SimpleTTS>((resolve, reject) => {
+        const tts = new SimpleTTS({
           defaultVoice: "en",
           defaultRate: 220,
           defaultPitch: 200,
           enhanceAudio: true
         });
-        this.#tts.onReady(() => {
-          resolve();
+        tts.onReady((error?: unknown) => {
+          if (error) reject(new Error("eSpeak NG failed to start", { cause: error }));
+          else resolve(tts);
         })
       });
+      // Allow another attempt after a failure
+      this.#tts.catch(() => { this.#tts = undefined; });
     }
-    return this.#tts!;
+    return this.#tts;
   }
 
   async doConvert (

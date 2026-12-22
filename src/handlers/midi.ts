@@ -69,6 +69,8 @@ function loadFluidSynth(): Promise<{ JSSynth: any; sfontBin: ArrayBuffer }> {
       const sfontBin = await cdnFetch("soundfont").then(r => r.arrayBuffer());
       return { JSSynth, sfontBin };
     })();
+    // Allow another attempt after a failure
+    midiInitPromise.catch(() => { midiInitPromise = null; });
   }
   return midiInitPromise;
 }

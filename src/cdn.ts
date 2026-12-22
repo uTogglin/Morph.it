@@ -26,13 +26,13 @@ type AssetKey =
 
 const CDN_MAP: Record<AssetKey, string[]> = {
   ffmpegCore: [
-    "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.js",
-    "https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.js",
+    "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm/ffmpeg-core.js",
+    "https://unpkg.com/@ffmpeg/core@0.13.0/dist/esm/ffmpeg-core.js",
     "/wasm/ffmpeg-core.js",
   ],
   magickWasm: [
-    "https://cdn.jsdelivr.net/npm/@imagemagick/magick-wasm@0.0.37/dist/magick.wasm",
-    "https://unpkg.com/@imagemagick/magick-wasm@0.0.37/dist/magick.wasm",
+    "https://cdn.jsdelivr.net/npm/@imagemagick/magick-wasm@0.0.47/dist/x86/magick.wasm",
+    "https://unpkg.com/@imagemagick/magick-wasm@0.0.47/dist/x86/magick.wasm",
     "/wasm/magick.wasm",
   ],
   sevenZip: [
@@ -46,33 +46,33 @@ const CDN_MAP: Record<AssetKey, string[]> = {
     "/wasm/reflo_bg.wasm",
   ],
   fluidsynth: [
-    "https://cdn.jsdelivr.net/npm/js-synthesizer@1.11.0/externals/libfluidsynth-2.4.6.js",
-    "https://unpkg.com/js-synthesizer@1.11.0/externals/libfluidsynth-2.4.6.js",
+    "https://cdn.jsdelivr.net/npm/js-synthesizer@1.13.0/externals/libfluidsynth-2.4.6.js",
+    "https://unpkg.com/js-synthesizer@1.13.0/externals/libfluidsynth-2.4.6.js",
     "/wasm/libfluidsynth-2.4.6.js",
   ],
   jsSynthesizer: [
-    "https://cdn.jsdelivr.net/npm/js-synthesizer@1.11.0/dist/js-synthesizer.js",
-    "https://unpkg.com/js-synthesizer@1.11.0/dist/js-synthesizer.js",
+    "https://cdn.jsdelivr.net/npm/js-synthesizer@1.13.0/dist/js-synthesizer.js",
+    "https://unpkg.com/js-synthesizer@1.13.0/dist/js-synthesizer.js",
     "/wasm/js-synthesizer.js",
   ],
   pandocWasm: [
     // jsDelivr has a 50 MB file limit for GitHub repos; skip it
-    "https://raw.githubusercontent.com/uTogglin/convert.it/master/src/handlers/pandoc/pandoc.wasm",
+    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/pandoc/pandoc.wasm",
     "/wasm/pandoc.wasm",
   ],
   libopenmptWasm: [
-    "https://cdn.jsdelivr.net/gh/uTogglin/convert.it@master/src/handlers/libopenmpt/libopenmpt.wasm",
-    "https://raw.githubusercontent.com/uTogglin/convert.it/master/src/handlers/libopenmpt/libopenmpt.wasm",
+    "https://cdn.jsdelivr.net/gh/uTogglin/Morph.it@master/src/handlers/libopenmpt/libopenmpt.wasm",
+    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/libopenmpt/libopenmpt.wasm",
     "/wasm/libopenmpt.wasm",
   ],
   libopenmptJs: [
-    "https://cdn.jsdelivr.net/gh/uTogglin/convert.it@master/src/handlers/libopenmpt/libopenmpt.js",
-    "https://raw.githubusercontent.com/uTogglin/convert.it/master/src/handlers/libopenmpt/libopenmpt.js",
+    "https://cdn.jsdelivr.net/gh/uTogglin/Morph.it@master/src/handlers/libopenmpt/libopenmpt.js",
+    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/libopenmpt/libopenmpt.js",
     "/wasm/libopenmpt.js",
   ],
   soundfont: [
-    "https://cdn.jsdelivr.net/gh/uTogglin/convert.it@master/src/handlers/midi/TimGM6mb.sf2",
-    "https://raw.githubusercontent.com/uTogglin/convert.it/master/src/handlers/midi/TimGM6mb.sf2",
+    "https://cdn.jsdelivr.net/gh/uTogglin/Morph.it@master/src/handlers/midi/TimGM6mb.sf2",
+    "https://raw.githubusercontent.com/uTogglin/Morph.it/master/src/handlers/midi/TimGM6mb.sf2",
     "/wasm/TimGM6mb.sf2",
   ],
 };

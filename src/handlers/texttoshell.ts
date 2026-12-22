@@ -30,9 +30,9 @@ class textToShellHandler implements FormatHandler {
         throw new Error("Invalid output format.");
       }
 
-      let text = new TextDecoder().decode(file.bytes).replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("`", "\\`").replaceAll("$", "\\$").replaceAll("!", "\\!");
+      let text = new TextDecoder().decode(file.bytes).replaceAll("'", "'\"'\"'");
 
-      let newText = `#!/bin/sh\necho "${text}"`;
+      let newText = `#!/bin/sh\nprintf '%s\\n' '${text}'`;
       const name = getBaseName(file.name) +
         "." +
         outputFormat.extension;

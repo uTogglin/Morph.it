@@ -96,13 +96,12 @@ class wadHandler implements FormatHandler {
 
         // Write directory
         let dirPos = headerSize + dataSize;
-        const encoder = new TextEncoder();
         for (let i = 0; i < lumps.length; i++) {
             view.setInt32(dirPos, lumpOffsets[i], true);
             view.setInt32(dirPos + 4, lumps[i].data.length, true);
             // Lump name: 8 bytes, null-padded (preserve original casing)
-            const nameBytes = encoder.encode(lumps[i].name.substring(0, 8));
-            buffer.set(nameBytes, dirPos + 8);
+            const name = lumps[i].name.substring(0, 8);
+            for (let j = 0; j < name.length; j++) buffer[dirPos + 8 + j] = name.charCodeAt(j);
             dirPos += 16;
         }
 
@@ -176,7 +175,7 @@ class wadHandler implements FormatHandler {
                 }
             }
 
-        } else if (inputFormat.internal === "zip") {
+        } else if (inputFormat.internal === "zip" && outputFormat.internal === "wad") {
             // ZIP → WAD: each zip entry becomes a lump
             for (const file of inputFiles) {
                 const baseName = getBaseName(file.name);
@@ -230,6 +229,8 @@ class wadHandler implements FormatHandler {
                 const wadBytes = this.buildWAD(lumps, wadType);
                 outputFiles.push({ bytes: wadBytes, name: baseName + ".wad" });
             }
+        } else {
+            throw new Error("Invalid input-output.");
         }
 
         return outputFiles;

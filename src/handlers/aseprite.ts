@@ -14,6 +14,7 @@ const CHUNK_TYPE_PALETTE_LEGACY_6BIT = 0x0011;
 
 interface LayerInfo {
   visible: boolean;
+  background: boolean;
   opacity: number;
   blendMode: number;
 }
@@ -142,6 +143,7 @@ function decodeAseprite(bytes: Uint8Array): ParsedAseprite {
         readStringLE(bytes, chunkDataStart + 16);
         layers.push({
           visible: (flags & 1) !== 0,
+          background: (flags & 8) !== 0,
           opacity,
           blendMode
         });
@@ -159,7 +161,7 @@ function decodeAseprite(bytes: Uint8Array): ParsedAseprite {
           palette[p] = r;
           palette[p + 1] = g;
           palette[p + 2] = b;
-          palette[p + 3] = a;
+          palette[p + 3] = colorIndex === transparentPaletteIndex ? 0 : a;
           entryOffset += 6;
           if ((flags & 1) !== 0) {
             const parsed = readStringLE(bytes, entryOffset);
@@ -248,7 +250,8 @@ function decodeAseprite(bytes: Uint8Array): ParsedAseprite {
               pixelData[p] = palette[pp];
               pixelData[p + 1] = palette[pp + 1];
               pixelData[p + 2] = palette[pp + 2];
-              pixelData[p + 3] = palette[pp + 3];
+              // The transparent index is opaque on background layers
+              pixelData[p + 3] = layers[layerIndex]?.background && index === transparentPaletteIndex ? 255 : palette[pp + 3];
             }
           }
 

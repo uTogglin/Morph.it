@@ -11,6 +11,9 @@ const bsonFormat = new FormatDefinition(
   Category.DATA
 );
 
+/** Marks an array we wrapped, so converting back returns the array itself. */
+const ARRAY_ROOT_KEY = "$convertArrayRoot";
+
 class bsonHandler implements FormatHandler {
 
   public name: string = "bson";
@@ -43,7 +46,7 @@ class bsonHandler implements FormatHandler {
 
           // BSON required the root to be an object.
           if (Array.isArray(jsonData)) {
-            jsonData = { root: jsonData };
+            jsonData = { [ARRAY_ROOT_KEY]: jsonData };
           }
 
           const bsonResult = BSON.serialize(jsonData);
@@ -62,7 +65,9 @@ class bsonHandler implements FormatHandler {
 
         return inputFiles.map(file => {
           const bsonData = BSON.deserialize(file.bytes);
-          const text = JSON.stringify(bsonData);
+          const wrapped = bsonData[ARRAY_ROOT_KEY];
+          const isWrappedArray = Object.keys(bsonData).length === 1 && Array.isArray(wrapped);
+          const text = JSON.stringify(isWrappedArray ? wrapped : bsonData);
 
           const name = file.name.split(".")[0] + ".json";
 

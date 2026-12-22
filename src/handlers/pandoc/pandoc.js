@@ -53,7 +53,8 @@ const fds = [
 const options = { debug: false };
 const wasi = new WASI(args, env, fds, options);
 const { instance } = await WebAssembly.instantiateStreaming(
-  cdnFetch("pandocWasm"),
+  // GitHub serves it as octet-stream, which streaming compilation rejects
+  cdnFetch("pandocWasm").then(r => new Response(r.body, { headers: { "Content-Type": "application/wasm" } })),
   {
     wasi_snapshot_preview1: wasi.wasiImport,
   }

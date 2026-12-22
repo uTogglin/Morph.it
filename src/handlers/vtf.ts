@@ -309,15 +309,14 @@ function decodeDxt1 (
         [0, 0, 0, 255]
       ];
 
-      const useTransparent = oneBitAlpha && color0 <= color1;
-      if (useTransparent) {
+      if (color0 <= color1) {
         palette[2] = [
           Math.round((c0[0] + c1[0]) / 2),
           Math.round((c0[1] + c1[1]) / 2),
           Math.round((c0[2] + c1[2]) / 2),
           255
         ];
-        palette[3] = [0, 0, 0, 0];
+        palette[3] = [0, 0, 0, oneBitAlpha ? 0 : 255];
       } else {
         palette[2] = [
           Math.round(((2 * c0[0]) + c1[0]) / 3),
@@ -614,7 +613,7 @@ function decodeUncompressed (
       }
       case VTF_IMAGE_FORMAT.RGB565: {
         const packed = view.getUint16(inOffset2, true);
-        const [r, g, b] = unpack565(packed);
+        const [b, g, r] = unpack565(packed); // red is in the low bits
         out[outOffset] = r;
         out[outOffset + 1] = g;
         out[outOffset + 2] = b;
@@ -623,9 +622,7 @@ function decodeUncompressed (
       }
       case VTF_IMAGE_FORMAT.BGR565: {
         const packed = view.getUint16(inOffset2, true);
-        const b = Math.round((((packed >> 11) & 0x1F) * 255) / 31);
-        const g = Math.round((((packed >> 5) & 0x3F) * 255) / 63);
-        const r = Math.round(((packed & 0x1F) * 255) / 31);
+        const [r, g, b] = unpack565(packed); // blue is in the low bits
         out[outOffset] = r;
         out[outOffset + 1] = g;
         out[outOffset + 2] = b;
@@ -634,9 +631,9 @@ function decodeUncompressed (
       }
       case VTF_IMAGE_FORMAT.BGRX5551: {
         const packed = view.getUint16(inOffset2, true);
-        const b = Math.round((((packed >> 11) & 0x1F) * 255) / 31);
-        const g = Math.round((((packed >> 6) & 0x1F) * 255) / 31);
-        const r = Math.round((((packed >> 1) & 0x1F) * 255) / 31);
+        const r = Math.round((((packed >> 10) & 0x1F) * 255) / 31);
+        const g = Math.round((((packed >> 5) & 0x1F) * 255) / 31);
+        const b = Math.round(((packed & 0x1F) * 255) / 31);
         out[outOffset] = r;
         out[outOffset + 1] = g;
         out[outOffset + 2] = b;
@@ -645,10 +642,10 @@ function decodeUncompressed (
       }
       case VTF_IMAGE_FORMAT.BGRA5551: {
         const packed = view.getUint16(inOffset2, true);
-        const b = Math.round((((packed >> 11) & 0x1F) * 255) / 31);
-        const g = Math.round((((packed >> 6) & 0x1F) * 255) / 31);
-        const r = Math.round((((packed >> 1) & 0x1F) * 255) / 31);
-        const a = (packed & 0x1) ? 255 : 0;
+        const r = Math.round((((packed >> 10) & 0x1F) * 255) / 31);
+        const g = Math.round((((packed >> 5) & 0x1F) * 255) / 31);
+        const b = Math.round(((packed & 0x1F) * 255) / 31);
+        const a = (packed & 0x8000) ? 255 : 0;
         out[outOffset] = r;
         out[outOffset + 1] = g;
         out[outOffset + 2] = b;
@@ -657,10 +654,10 @@ function decodeUncompressed (
       }
       case VTF_IMAGE_FORMAT.BGRA4444: {
         const packed = view.getUint16(inOffset2, true);
-        const b = ((packed >> 12) & 0x0F) * 17;
-        const g = ((packed >> 8) & 0x0F) * 17;
-        const r = ((packed >> 4) & 0x0F) * 17;
-        const a = (packed & 0x0F) * 17;
+        const r = ((packed >> 8) & 0x0F) * 17;
+        const g = ((packed >> 4) & 0x0F) * 17;
+        const b = (packed & 0x0F) * 17;
+        const a = ((packed >> 12) & 0x0F) * 17;
         out[outOffset] = r;
         out[outOffset + 1] = g;
         out[outOffset + 2] = b;

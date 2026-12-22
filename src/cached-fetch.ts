@@ -10,8 +10,9 @@
  *   - "transformers-cache"  — @huggingface/transformers (Whisper, Kokoro, BART)
  */
 
-const CACHE_NAME = "convert-assets-v1";
+export const ASSET_CACHE_NAME = "convert-assets-v1";
 const HF_CACHE_NAME = "transformers-cache";
+const KOKORO_CACHE_NAME = "kokoro-voices";
 const LS_KEY = "convert-cache-models";
 
 /** Read the user's caching preference (null = not yet decided). */
@@ -33,7 +34,7 @@ export { getCachePref };
 export async function cachedFetch(url: string): Promise<Response> {
   if (getCachePref() !== "yes") return fetch(url);
   try {
-    const cache = await caches.open(CACHE_NAME);
+    const cache = await caches.open(ASSET_CACHE_NAME);
     const cached = await cache.match(url);
     if (cached) {
       console.log(`[Cache] Hit: ${url}`);
@@ -72,8 +73,9 @@ export async function requestPersistentStorage(): Promise<void> {
  * model cache (Whisper, Kokoro TTS, BART summarizer).
  */
 export async function clearModelCache(): Promise<void> {
-  try { await caches.delete(CACHE_NAME); } catch {}
+  try { await caches.delete(ASSET_CACHE_NAME); } catch {}
   try { await caches.delete(HF_CACHE_NAME); } catch {}
+  try { await caches.delete(KOKORO_CACHE_NAME); } catch {}
   console.log("[Cache] Cleared all model caches");
 }
 
@@ -84,7 +86,7 @@ export async function getCacheStats(): Promise<{ totalSize: number; fileCount: n
   let totalSize = 0;
   let fileCount = 0;
   try {
-    for (const name of [CACHE_NAME, HF_CACHE_NAME]) {
+    for (const name of [ASSET_CACHE_NAME, HF_CACHE_NAME, KOKORO_CACHE_NAME]) {
       const exists = await caches.has(name);
       if (!exists) continue;
       const cache = await caches.open(name);
@@ -108,8 +110,9 @@ export async function getCacheStats(): Promise<{ totalSize: number; fileCount: n
  * Clear all site data: caches, localStorage, sessionStorage, then reload.
  */
 export async function clearAllSiteData(): Promise<void> {
-  try { await caches.delete(CACHE_NAME); } catch {}
+  try { await caches.delete(ASSET_CACHE_NAME); } catch {}
   try { await caches.delete(HF_CACHE_NAME); } catch {}
+  try { await caches.delete(KOKORO_CACHE_NAME); } catch {}
   try { localStorage.clear(); } catch {}
   try { sessionStorage.clear(); } catch {}
   location.reload();

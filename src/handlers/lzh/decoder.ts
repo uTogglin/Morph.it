@@ -96,7 +96,7 @@ export class LZHDecoder {
     }
 
     const headerSize = this.readByte();
-    if (headerSize === 0 || headerSize > 128) {
+    if (headerSize === 0) {
       return null; // End of archive or invalid header
     }
 

@@ -1,5 +1,6 @@
 import { getKokoro, encodeWavFromChunks } from "./speech-tool.js";
 import { getOcrWorker, setOcrProgress } from "./ocr-worker.js";
+import { openPdf } from "./utils/pdfjs.ts";
 import {
   PLAY_SVG, PAUSE_SVG,
   formatTime, buildWordSpans, buildTimings, chunkTextForTTS,
@@ -9,9 +10,7 @@ import {
 
 // ── PDF page-to-image helper ────────────────────────────────────────────────
 async function pdfToImages(bytes: Uint8Array): Promise<HTMLCanvasElement[]> {
-  const pdfjsLib = await import("pdfjs-dist");
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-  const pdf = await pdfjsLib.getDocument({ data: bytes, useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+  const pdf = await openPdf(bytes);
   const canvases: HTMLCanvasElement[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -20,7 +19,7 @@ async function pdfToImages(bytes: Uint8Array): Promise<HTMLCanvasElement[]> {
     canvas.width = vp.width;
     canvas.height = vp.height;
     const ctx = canvas.getContext("2d")!;
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
     canvases.push(canvas);
   }
   return canvases;
@@ -64,9 +63,7 @@ export function initOcrTool() {
       pdfPreview.classList.remove("hidden");
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const pdfjsLib = await import("pdfjs-dist");
-        pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-        const pdf = await pdfjsLib.getDocument({ data: bytes, useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+        const pdf = await openPdf(bytes);
         for (let i = 1; i <= pdf.numPages; i++) {
           const page = await pdf.getPage(i);
           const vp = page.getViewport({ scale: 1.5 });
@@ -74,7 +71,7 @@ export function initOcrTool() {
           canvas.width = vp.width;
           canvas.height = vp.height;
           const ctx = canvas.getContext("2d")!;
-          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
           pdfPreview.appendChild(canvas);
         }
       } catch (e) {

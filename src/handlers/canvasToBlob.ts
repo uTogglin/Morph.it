@@ -98,10 +98,15 @@ class canvasToBlobHandler implements FormatHandler {
           image.addEventListener("load", resolve);
           image.addEventListener("error", reject);
           image.src = url;
-        });
+        }).finally(() => URL.revokeObjectURL(url));
 
         this.#canvas.width = image.naturalWidth;
         this.#canvas.height = image.naturalHeight;
+        if (outputFormat.mime === "image/jpeg") {
+          // JPEG has no alpha; transparent areas would otherwise turn black
+          this.#ctx.fillStyle = "white";
+          this.#ctx.fillRect(0, 0, this.#canvas.width, this.#canvas.height);
+        }
         this.#ctx.drawImage(image, 0, 0);
 
       }

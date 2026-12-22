@@ -42,7 +42,7 @@ function sfntToSvg(inputFile: FileData, encoder: TextEncoder) {
         cmd.y2 = -cmd.y2;
     });
     const d = path.toPathData(5);
-    glyphElements.push(`<glyph unicode="${escapeHtml(String.fromCharCode(glyph.unicode))}" glyph-name="${glyph.name || ""}" horiz-adv-x="${glyph.advanceWidth}" d="${d}"/>`);
+    glyphElements.push(`<glyph unicode="${escapeHtml(String.fromCodePoint(glyph.unicode))}" glyph-name="${glyph.name || ""}" horiz-adv-x="${glyph.advanceWidth}" d="${d}"/>`);
 
     // alphabetStringWidth = width of "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz"
     if (glyph.unicode === 32 || glyph.unicode >= 65 && glyph.unicode <= 90 || glyph.unicode >= 97 && glyph.unicode <= 122) {

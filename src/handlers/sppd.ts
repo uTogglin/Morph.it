@@ -461,6 +461,10 @@ class sppdHandler implements FormatHandler {
 
       // Mesh being drawn does not correspond to this entity
       if (object.entity !== entity) {
+        if (object.renderable) {
+          this.scene.remove(object.renderable);
+          object.renderable = null;
+        }
 
         const modelBuilder = getModelBuilder(THREE, this.CSG, model);
         if (modelBuilder) {
@@ -478,9 +482,6 @@ class sppdHandler implements FormatHandler {
           const geometry = new THREE.BoxGeometry(size.y, size.z, size.x);
           const offset = toThreeVector(THREE, center.Sub(pos));
           geometry.translate(offset.x, offset.y, offset.z);
-          if (object.renderable) {
-            this.scene.remove(object.renderable);
-          }
           object.renderable = new THREE.Mesh(geometry, isBrush ? this.brushMaterial : this.propMaterial);
           this.scene.add(object.renderable);
         }

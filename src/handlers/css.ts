@@ -17,6 +17,16 @@ const SCSS_FORMAT = new FormatDefinition(
   Category.CODE
 );
 
+/** LESS `@plugin` runs arbitrary JavaScript in the page, so never load any. */
+class NoPluginLoader {
+  loadPlugin() {
+    return Promise.reject(new Error("LESS plugins are not supported"));
+  }
+  loadPluginSync(): never {
+    throw new Error("LESS plugins are not supported");
+  }
+}
+
 class cssHandler implements FormatHandler {
   public name: string = "CSS";
   public supportedFormats?: FileFormat[];
@@ -48,8 +58,9 @@ class cssHandler implements FormatHandler {
 
       if (inputFormat.internal === "less") {
         // @ts-ignore — less has no type declarations
-        const less = await import("less");
-        const { css: compiled } = await less.default.render(source);
+        const { default: less } = await import("less");
+        less.PluginLoader = NoPluginLoader;
+        const { css: compiled } = await less.render(source, { disablePluginRule: true });
         css = compiled;
       } else if (inputFormat.internal === "scss") {
         const sass = await import("sass");

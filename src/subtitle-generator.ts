@@ -2,6 +2,7 @@ import type { FileData } from "./FormatHandler.ts";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload } from "./cdn.ts";
+import { getCachePref } from "./cached-fetch.ts";
 
 // ── Lazy FFmpeg instance for audio extraction ─────────────────────────────────
 let wavFFmpeg: FFmpeg | null = null;
@@ -53,29 +54,86 @@ async function extractAudioAsWav(file: File): Promise<Uint8Array> {
 let whisperWorker: Worker | null = null;
 let loadedModelKey: string | null = null;
 
-function createWhisperWorker() {
-  if (whisperWorker) return;
-  whisperWorker = new Worker(
-    new URL('./whisper-worker.ts', import.meta.url),
-    { type: 'module' }
-  );
+let whisperGpuFailed = false;   // GPU failed once: use CPU until reload
+const GPU_STALL_MS = 120_000;   // no message for this long = GPU is hung
+
+class WhisperGpuError extends Error {}
+
+/** Discard the worker. ONNX Runtime can't be reused in it after a failure. */
+function dropWhisperWorker() {
+  whisperWorker?.terminate();
+  whisperWorker = null;
+  loadedModelKey = null;
 }
 
 function whisperRequest(
   msg: any,
-  transfer: Transferable[] | undefined,
+  transfer: Transferable[],
+  onGpu: boolean,
   onProgress?: (stage: string, pct: number) => void,
 ): Promise<any> {
+  whisperWorker ??= new Worker(
+    new URL('./whisper-worker.ts', import.meta.url),
+    { type: 'module' }
+  );
+  const worker = whisperWorker;
   return new Promise((resolve, reject) => {
-    whisperWorker!.onmessage = (e: MessageEvent) => {
-      const data = e.data;
-      if (data.type === 'progress') onProgress?.(data.msg, data.pct);
-      else if (data.type === 'loaded') resolve(data);
-      else if (data.type === 'result') resolve(data);
-      else if (data.type === 'error') reject(new Error(data.message));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fail = (err: Error) => {
+      clearTimeout(timer);
+      if (worker === whisperWorker) dropWhisperWorker();
+      reject(err);
     };
-    whisperWorker!.postMessage(msg, transfer || []);
+    const armTimer = () => {
+      clearTimeout(timer);
+      if (onGpu) timer = setTimeout(() => fail(new WhisperGpuError("GPU stalled")), GPU_STALL_MS);
+    };
+    worker.onmessage = (e: MessageEvent) => {
+      const data = e.data;
+      armTimer();
+      if (data.type === 'progress') onProgress?.(data.msg, data.pct);
+      else if (data.type === 'loaded' || data.type === 'result') { clearTimeout(timer); resolve(data); }
+      else if (data.type === 'error') fail(data.gpuFailed ? new WhisperGpuError(data.message) : new Error(data.message));
+    };
+    worker.onerror = (e) => fail(new Error(e.message || "The transcription worker failed to start"));
+    worker.postMessage(msg, transfer);
+    armTimer();
   });
+}
+
+/** Load the model and transcribe, starting over on CPU if the GPU fails. */
+async function transcribe(
+  wavBytes: Uint8Array,
+  modelKey: string,
+  language: string | undefined,
+  onProgress?: (stage: string, pct: number) => void,
+): Promise<any> {
+  const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
+  const onGpu = aiDevice !== "wasm" && !whisperGpuFailed;
+  try {
+    const { device } = await whisperRequest(
+      { type: 'load', modelKey, forceDevice: onGpu ? undefined : "wasm", cacheModels: getCachePref() === "yes" },
+      [], onGpu, onProgress,
+    );
+    loadedModelKey = modelKey;
+
+    // WAV format: 44 byte header, then PCM data (16-bit LE)
+    const audioData = new Float32Array((wavBytes.length - 44) / 2);
+    const dataView = new DataView(wavBytes.buffer, wavBytes.byteOffset + 44);
+    for (let i = 0; i < audioData.length; i++) {
+      audioData[i] = dataView.getInt16(i * 2, true) / 32768;
+    }
+    return await whisperRequest(
+      { type: 'transcribe', modelKey, audioData, options: { language } },
+      [audioData.buffer], device === "webgpu", onProgress,
+    );
+  } catch (err) {
+    if (!(err instanceof WhisperGpuError)) throw err;
+    console.warn("[Whisper] GPU failed, switching to CPU:", err.message);
+    whisperGpuFailed = true;
+    onProgress?.("GPU unavailable — continuing on CPU (slower)…", 10);
+    return transcribe(wavBytes, modelKey, language, onProgress);
+  }
 }
 
 /**
@@ -122,28 +180,10 @@ export async function generateSubtitles(
   onProgress?.("Extracting audio...", 5);
   const wavBytes = await extractAudioAsWav(file);
 
-  // Step 2: Load Whisper model in worker (lazy, cached per model key)
-  createWhisperWorker();
-  const aiDevice = (() => { try { return localStorage.getItem("convert-ai-device") ?? "auto"; } catch { return "auto"; } })();
-  await whisperRequest({ type: 'load', modelKey, forceDevice: aiDevice === "wasm" ? "wasm" : undefined }, undefined, onProgress);
-  loadedModelKey = modelKey;
+  // Step 2: Load the Whisper model and transcribe in the worker
+  const result = await transcribe(wavBytes, modelKey, language, onProgress);
 
-  // Step 3: Convert WAV bytes to Float32Array for Whisper
-  // WAV format: 44 byte header, then PCM data (16-bit LE)
-  const audioData = new Float32Array((wavBytes.length - 44) / 2);
-  const dataView = new DataView(wavBytes.buffer, wavBytes.byteOffset + 44);
-  for (let i = 0; i < audioData.length; i++) {
-    audioData[i] = dataView.getInt16(i * 2, true) / 32768;
-  }
-
-  // Step 4: Transcribe in worker (transfer buffer for zero-copy)
-  const result = await whisperRequest(
-    { type: 'transcribe', modelKey, audioData, options: { language } },
-    [audioData.buffer],
-    onProgress,
-  );
-
-  // Step 5: Format output as SRT
+  // Step 3: Format output as SRT
   onProgress?.("Formatting subtitles...", 90);
 
   const chunks: Array<{ text: string; timestamp: [number, number | null] }> =

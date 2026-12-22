@@ -1,6 +1,5 @@
 /**
- * Shared WebGPU utility helpers for worker files.
- * Consolidates duplicated GPU detection, dtype selection, and tensor readback patching.
+ * Shared helpers for the AI worker files.
  */
 
 /** Detect WebGPU availability and return the device type. */
@@ -11,25 +10,31 @@ export async function detectDevice(forceDevice?: string): Promise<"webgpu" | "wa
   return hasWebGPU ? "webgpu" : "wasm";
 }
 
+/** True if the GPU can run fp16 models. */
+export async function hasShaderF16(): Promise<boolean> {
+  const adapter = await (navigator as any).gpu?.requestAdapter().catch(() => null);
+  return !!adapter?.features.has("shader-f16");
+}
+
 /** Get the appropriate dtype based on device: "fp32" for WebGPU, "q8" for WASM. */
 export function getDefaultDtype(device: "webgpu" | "wasm"): string {
   return device === "webgpu" ? "fp32" : "q8";
 }
 
 /**
- * Patch a model's __call__ method to force WebGPU tensor readback to CPU.
- * No-op if device is not "webgpu" or model has no __call__.
+ * Load Transformers.js with the user's caching choice applied.
+ *
+ * Every worker has its own copy of `env` and no localStorage, so the choice has
+ * to be sent along with the load request or it is silently ignored.
  */
-export function patchWebGPUReadback(model: any, device: "webgpu" | "wasm", label: string): void {
-  if (device !== "webgpu" || !model?.__call__) return;
-  const origCall = model.__call__.bind(model);
-  model.__call__ = async function (...args: any[]) {
-    const output = await origCall(...args);
-    for (const key of Object.keys(output)) {
-      const tensor = output[key];
-      if (tensor && typeof tensor.getData === "function") await tensor.getData();
-    }
-    return output;
-  };
-  console.log(`[${label}] Patched __call__ for WebGPU tensor readback`);
+export async function loadTransformers(cacheModels: boolean) {
+  const transformers = await import("@huggingface/transformers");
+  transformers.env.useBrowserCache = cacheModels;
+  transformers.env.useWasmCache = cacheModels;
+  return transformers;
+}
+
+/** True for a failed download, where switching device would not help. */
+export function isNetworkError(err: any): boolean {
+  return /network|failed to fetch|load failed|timed? ?out/i.test(err?.message || String(err));
 }

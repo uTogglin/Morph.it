@@ -52,7 +52,11 @@ class TypstHandler implements FormatHandler {
           bytes: new Uint8Array(pdfData),
         });
       } else if (outputFormat.internal === "svg") {
-        const svgString = await this.$typst.svg({ mainContent });
+        // Leave out the interactive viewer script: its unescaped "&&" is invalid XML
+        const svgString = await this.$typst.svg({
+          mainContent,
+          data_selection: { body: true, defs: true, css: true, js: false },
+        });
         outputFiles.push({
           name: `${baseName}.svg`,
           bytes: new TextEncoder().encode(svgString),

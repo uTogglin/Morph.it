@@ -23,8 +23,8 @@ function decodeUTF16(bytes: Uint8Array, littleEndian: boolean) {
   for (let i = 0; i + 2 <= dv.byteLength; ) {
     const w1 = dv.getUint16(i, littleEndian);
     i += 2;
-    if (w1 >= 0xd800 && w1 <= 0xdbff && i + 2 <= dv.byteLength) {
-      const w2 = dv.getUint16(i, littleEndian);
+    const w2 = i + 2 <= dv.byteLength ? dv.getUint16(i, littleEndian) : -1;
+    if (w1 >= 0xd800 && w1 <= 0xdbff && w2 >= 0xdc00 && w2 <= 0xdfff) {
       i += 2;
       const cp = (((w1 - 0xd800) << 10) | (w2 - 0xdc00)) + 0x10000;
       out += String.fromCodePoint(cp);
@@ -69,7 +69,7 @@ function encodeUTF32(str: string, littleEndian: boolean, addBOM = false) {
   const dv = new DataView(buf);
   let offset = 0;
   if (addBOM) {
-    if (littleEndian) dv.setUint32(0, 0xFF_FE_00_00, true);
+    if (littleEndian) dv.setUint32(0, 0x00_00_FE_FF, true);
     else dv.setUint32(0, 0x00_00_FE_FF, false);
     offset += 4;
   }
@@ -146,6 +146,9 @@ export default class TextEncodingHandler implements FormatHandler {
           text = decodeUsingTextDecoder(inBytes, "utf-8");
         }
       }
+
+      // A leading BOM is an encoding detail, not content; encoders add their own
+      if (text.startsWith("\uFEFF")) text = text.slice(1);
 
       // Now encode to output format
       const outf = (outputFormat && outputFormat.internal) || "utf8NB";

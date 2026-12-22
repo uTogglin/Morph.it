@@ -103,7 +103,7 @@ class otaHandler implements FormatHandler {
                     image.addEventListener("load", resolve);
                     image.addEventListener("error", reject);
                     image.src = URL.createObjectURL(blob);
-                });
+                }).finally(() => URL.revokeObjectURL(image.src));
 
                 if (image.naturalWidth > 255) {
                     this.#canvas.width = 255;
@@ -117,6 +117,8 @@ class otaHandler implements FormatHandler {
                 else {
                     this.#canvas.height = image.height;
                 }
+                this.#ctx.fillStyle = "white";
+                this.#ctx.fillRect(0, 0, this.#canvas.width, this.#canvas.height);
                 this.#ctx.drawImage(image, 0, 0, this.#canvas.width, this.#canvas.height);
 
                 const pixels = this.#ctx.getImageData(0, 0, this.#canvas.width, this.#canvas.height);

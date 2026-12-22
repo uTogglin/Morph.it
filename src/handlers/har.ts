@@ -55,6 +55,14 @@ class harHandler implements FormatHandler {
         if (pathName[pathName.length - 1] !== "/") pathName += "/";
         pathName += "index.html";
       }
+      // Keep responses that differ only by query string from overwriting each other
+      if (url.search) {
+        const slash = pathName.lastIndexOf("/") + 1;
+        const file = pathName.slice(slash) || "index";
+        const dot = file.lastIndexOf(".") > 0 ? file.lastIndexOf(".") : file.length;
+        const query = url.search.slice(1).replace(/[\\/:*?"<>|]/g, "_").slice(0, 100);
+        pathName = pathName.slice(0, slash) + file.slice(0, dot) + "_" + query + file.slice(dot);
+      }
 
       const content = entry.response.content;
       let contentData;

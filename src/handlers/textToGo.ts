@@ -37,7 +37,7 @@ class textToGoHandler implements FormatHandler {
     for (const inputFile of inputFiles) {
       console.log(inputFiles, inputFormat, outputFormat);
 
-      const text = new TextDecoder().decode(inputFile.bytes).replace(/\r?\n/, "\n").replace("`", "` + \"`\" + `");
+      const text = new TextDecoder().decode(inputFile.bytes);
       let out = "";
 
       out += "package main\n";
@@ -45,7 +45,7 @@ class textToGoHandler implements FormatHandler {
       out += "import \"fmt\"\n";
       out += "\n";
       out += "func main() {\n";
-      out += `\tfmt.Println(\`${text}\`)\n`
+      out += `\tfmt.Println(${JSON.stringify(text)})\n`
       out += "}\n";
 
       const name = inputFile.name.split(".")[0]+".go";

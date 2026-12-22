@@ -172,7 +172,8 @@ test("docx → html → typst → pdf", async () => {
     "text/html", "text/typst", "application/pdf"
   ]);
   const fileSize = Object.values(conversion!.files[0].bytes).length;
-  expect(fileSize).toBeWithin(55000, 65000);
+  // Typst 0.14 (typst.ts 0.7) tags PDFs for screen readers, which adds about 15 KB
+  expect(fileSize).toBeWithin(65000, 85000);
 
 }, { timeout: 60000 });
 

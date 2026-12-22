@@ -3119,11 +3119,77 @@ a:hover {
 	   One-click: composites visible layers → sends to parent
 	   for AI background removal → inserts result as new layer.
 	   ══════════════════════════════════════════════════════ */
+
+	/* Shows a processed image in place of the layers it was made from, as ONE undo
+	   step. The originals are only hidden, so nothing is lost. miniPaint does not
+	   expose its action classes, so this implements the same interface. */
+	function replaceLayers(description, sourceIds, settings, img) {
+		var hidden = [], previousLayer = null, previousIncrement = null, inserted = null;
+		function refresh() {
+			Layers.render();
+			Layers.refresh_gui();
+			AppConfig.need_render = true;
+		}
+		return State.do_action({
+			action_id: 'ai_replace_layers',
+			action_description: description,
+			memory_estimate: 0,
+			database_estimate: 0,
+			do: async function() {
+				previousLayer = AppConfig.layer;
+				previousIncrement = Layers.auto_increment;
+				hidden = AppConfig.layers.filter(function(l) { return sourceIds.indexOf(l.id) >= 0 && l.visible; });
+				hidden.forEach(function(l) { l.visible = false; });
+				if (!inserted) {
+					var id = Layers.auto_increment;
+					inserted = Object.assign({
+						id: id, parent_id: 0, type: 'image', link: img, data: null,
+						x: 0, y: 0,
+						width: img.naturalWidth, height: img.naturalHeight,
+						width_original: img.naturalWidth, height_original: img.naturalHeight,
+						visible: true, is_vector: false, hide_selection_if_active: false,
+						opacity: 100, order: id, composition: 'source-over', rotate: 0,
+						params: {}, status: null, color: AppConfig.COLOR, filters: [], render_function: null
+					}, settings);
+				}
+				AppConfig.layers.push(inserted);
+				AppConfig.layer = inserted;
+				Layers.auto_increment = Math.max(Layers.auto_increment, inserted.id + 1);
+				refresh();
+			},
+			undo: async function() {
+				var at = AppConfig.layers.indexOf(inserted);
+				if (at >= 0) AppConfig.layers.splice(at, 1);
+				hidden.forEach(function(l) { l.visible = true; });
+				hidden = [];
+				AppConfig.layer = previousLayer;
+				Layers.auto_increment = previousIncrement;
+				refresh();
+			},
+			free: function() { hidden = []; previousLayer = null; inserted = null; }
+		});
+	}
+
 	function initRemoveBgTool() {
 		var toolbar = document.getElementById('tools_container');
 		if (!toolbar) return;
 
 		var busy = false;
+		var pending = null; /* what the running request was made from */
+
+		/* The selected layer if it is a visible picture, else the topmost visible picture */
+		function pickImageLayer() {
+			function usable(l) { return l && l.visible && l.type === 'image' && l.link && l.link.naturalWidth > 0; }
+			if (usable(AppConfig.layer)) return AppConfig.layer;
+			return Layers.get_sorted_layers().filter(usable)[0] || null;
+		}
+
+		/* An order value directly above a layer and below its next neighbour */
+		function orderAbove(layer) {
+			var above = AppConfig.layers.map(function(l) { return l.order; })
+				.filter(function(o) { return o > layer.order; });
+			return above.length ? (layer.order + Math.min.apply(null, above)) / 2 : layer.order + 1;
+		}
 
 		/* ── Toolbar button ── */
 		var btn = document.createElement('button');
@@ -3145,12 +3211,32 @@ a:hover {
 			overlay.style.display = 'flex';
 
 			try {
-				var dims = Layers.get_dimensions();
+				var layer = pickImageLayer();
 				var compCanvas = document.createElement('canvas');
-				compCanvas.width = dims.width;
-				compCanvas.height = dims.height;
 				var compCtx = compCanvas.getContext('2d');
-				Layers.convert_layers_to_canvas(compCtx);
+				if (layer && !layer.is_vector) {
+					/* Work on the picture's own pixels, so position, size, rotation,
+					   opacity and effects carry over unchanged */
+					compCanvas.width = layer.link.naturalWidth;
+					compCanvas.height = layer.link.naturalHeight;
+					compCtx.drawImage(layer.link, 0, 0);
+					pending = { ids: [layer.id], settings: {
+						x: layer.x, y: layer.y, width: layer.width, height: layer.height,
+						rotate: layer.rotate, opacity: layer.opacity, composition: layer.composition,
+						filters: JSON.parse(JSON.stringify(layer.filters || [])),
+						order: orderAbove(layer)
+					} };
+				} else {
+					/* Vector picture, or only text/shapes: use what is on the canvas */
+					var sources = layer ? [layer] : AppConfig.layers.filter(function(l) { return l.visible && l.type; });
+					if (!sources.length) { finish('Add an image first.'); return; }
+					var dims = Layers.get_dimensions();
+					compCanvas.width = dims.width;
+					compCanvas.height = dims.height;
+					Layers.convert_layers_to_canvas(compCtx, layer ? layer.id : null);
+					pending = { ids: sources.map(function(l) { return l.id; }), settings: layer ? { order: orderAbove(layer) } : {} };
+				}
+				pending.settings.name = 'No Background';
 
 				compCanvas.toBlob(function(blob) {
 					if (!blob) { finish('Failed to export image.'); return; }
@@ -3185,18 +3271,9 @@ a:hover {
 				var blob = new Blob([new Uint8Array(resultBuf)], { type: 'image/png' });
 				var img = new Image();
 				img.onload = function() {
-					Layers.insert({
-						name: 'No Background',
-						type: 'image',
-						data: img,
-						width: img.naturalWidth || img.width,
-						height: img.naturalHeight || img.height,
-						width_original: img.naturalWidth || img.width,
-						height_original: img.naturalHeight || img.height
-					});
-					URL.revokeObjectURL(img.src);
-					AppConfig.need_render = true;
-					finish(null);
+					/* The blob URL stays valid: copying or saving the layer reads it again */
+					replaceLayers('Remove Background', pending.ids, pending.settings, img)
+						.then(function() { finish(null); });
 				};
 				img.onerror = function() { finish('Failed to load result image.'); };
 				img.src = URL.createObjectURL(blob);
@@ -3428,7 +3505,7 @@ a:hover {
 						width_original: iw,
 						height_original: ih
 					});
-					URL.revokeObjectURL(img.src);
+					/* The blob URL stays valid: undo, copy and save read it again */
 					AppConfig.need_render = true;
 					finish(null);
 				};
@@ -3468,6 +3545,8 @@ a:hover {
 		/* ── State ── */
 		var inpaintActive = false;
 		var preExistingIds = {}; /* layer IDs that existed before inpaint mode */
+		var historyMark = null;  /* undo history as it was before inpaint mode */
+		var MASK_ACTIONS = ['activate_tool', 'new_brush_layer', 'update_brush_layer'];
 		var savedColor = '';
 		var savedAlpha = 1;
 		var savedTool = null;
@@ -3561,6 +3640,7 @@ a:hover {
 			for (var i = 0; i < AppConfig.layers.length; i++) {
 				preExistingIds[AppConfig.layers[i].id] = true;
 			}
+			historyMark = { index: State.action_history_index, last: State.action_history[State.action_history_index - 1] };
 
 			/* Set brush color/alpha for mask painting */
 			AppConfig.COLOR = '#ff0000';
@@ -3577,12 +3657,12 @@ a:hover {
 		}
 
 		/* ── Deactivate / cleanup ── */
-		function deactivate() {
+		async function deactivate() {
 			if (!inpaintActive) return;
 			inpaintActive = false;
 
 			/* Delete all mask layers (any layers created during inpaint mode) */
-			deleteNewLayers();
+			await deleteNewLayers();
 
 			/* Restore state */
 			AppConfig.COLOR = savedColor;
@@ -3596,10 +3676,24 @@ a:hover {
 		}
 
 		/* Delete all layers created during inpaint mode */
-		function deleteNewLayers() {
+		async function deleteNewLayers() {
+			/* Roll the mask strokes back out of the undo history too; otherwise the
+			   next undo steps would refer to layers that no longer exist. Only when
+			   nothing but painting happened, so no other edit is ever reverted. */
+			var mark = historyMark;
+			historyMark = null;
+			var since = mark ? State.action_history.slice(mark.index, State.action_history_index) : [];
+			var onlyPainting = mark && State.action_history_index >= mark.index &&
+				State.action_history[mark.index - 1] === mark.last &&
+				since.every(function(a) { return MASK_ACTIONS.indexOf(a.action_id) >= 0; });
+			if (onlyPainting) {
+				while (State.action_history_index > mark.index) await State.undo_action();
+				State.action_history.splice(mark.index).forEach(function(a) { try { a.free(); } catch (err) {} });
+			}
 			var layers = AppConfig.layers;
 			/* Set active layer to a pre-existing one (synchronous, avoids async Layers.select) */
 			for (var j = 0; j < layers.length; j++) {
+				if (AppConfig.layer && preExistingIds[AppConfig.layer.id]) break; /* already on one */
 				if (preExistingIds[layers[j].id]) {
 					AppConfig.layer = layers[j];
 					break;
@@ -3724,21 +3818,13 @@ a:hover {
 				var resultBuf = e.data.image; /* ArrayBuffer */
 				var blob = new Blob([new Uint8Array(resultBuf)], { type: 'image/png' });
 				var img = new Image();
-				img.onload = function() {
+				img.onload = async function() {
 					/* Delete all mask/brush layers created during inpaint mode */
-					deleteNewLayers();
+					await deleteNewLayers();
 
-					/* Insert result as new layer */
-					Layers.insert({
-						name: 'Inpainted',
-						type: 'image',
-						data: img,
-						width: img.naturalWidth || img.width,
-						height: img.naturalHeight || img.height,
-						width_original: img.naturalWidth || img.width,
-						height_original: img.naturalHeight || img.height
-					});
-					URL.revokeObjectURL(img.src);
+					/* Show the result instead of the layers it was made from */
+					var shown = AppConfig.layers.filter(function(l) { return l.visible && l.type; });
+					await replaceLayers('Remove Object', shown.map(function(l) { return l.id; }), { name: 'Inpainted' }, img);
 
 					/* Restore state */
 					AppConfig.COLOR = savedColor;

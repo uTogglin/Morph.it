@@ -1,6 +1,6 @@
 // Web Worker for Whisper STT — runs model loading and transcription off the main thread
 
-import { detectDevice, patchWebGPUReadback } from "./utils/worker-gpu-utils";
+import { detectDevice, hasShaderF16, isNetworkError, loadTransformers } from "./utils/worker-gpu-utils";
 
 const ctx = self as unknown as Worker;
 
@@ -10,7 +10,7 @@ let detectedDevice: "webgpu" | "wasm" | null = null;
 const MODELS: Record<string, { id: string; label: string }> = {
   base: { id: "onnx-community/whisper-base", label: "Base" },
   small: { id: "onnx-community/whisper-small", label: "Small" },
-  medium: { id: "Xenova/whisper-medium", label: "Medium" },
+  medium: { id: "onnx-community/whisper-medium-ONNX", label: "Medium" },
   "large-v3-turbo": { id: "onnx-community/whisper-large-v3-turbo", label: "Large V3 Turbo" },
 };
 
@@ -21,15 +21,57 @@ async function getDevice(forceDevice?: string): Promise<"webgpu" | "wasm"> {
   return detectedDevice;
 }
 
-function getDtype(modelKey: string, device: "webgpu" | "wasm"): any {
+async function getDtype(modelKey: string, device: "webgpu" | "wasm"): Promise<any> {
   if (device === "webgpu") {
+    const f16 = await hasShaderF16();
     if (modelKey === "large-v3-turbo" || modelKey === "medium") {
-      return { encoder_model: "fp16", decoder_model_merged: "q4" };
+      return { encoder_model: f16 ? "fp16" : "q4", decoder_model_merged: "q4" };
     }
-    return "fp32";
+    // fp16 gives the same text as fp32 for half the download.
+    return f16 ? "fp16" : "fp32";
   }
   if (modelKey === "large-v3-turbo") return "q4";
   return "q8";
+}
+
+type Chunk = { text: string; timestamp: [number, number | null] };
+
+/**
+ * Transcribe audio of any length in 30 s windows, each starting where the last
+ * complete segment ended.
+ *
+ * The pipeline's own `chunk_length_s` uses overlapping windows and guesses how
+ * to stitch the text, which repeats or drops sentences at the joins.
+ */
+async function transcribeWindows(pipe: any, audio: Float32Array, opts: any): Promise<Chunk[]> {
+  const RATE = 16000, WINDOW = 30, MIN_STEP = 5; // Hz, seconds, seconds
+  const duration = audio.length / RATE;
+  const out: Chunk[] = [];
+
+  for (let start = 0; start < duration;) {
+    const end = Math.min(start + WINDOW, duration);
+    // Copy: the pipeline must not see (or transfer) the rest of the recording.
+    const result = await pipe(audio.slice(Math.round(start * RATE), Math.round(end * RATE)), opts);
+    const segments: Chunk[] = (result.chunks || []).filter((c: Chunk) => c.text.trim());
+    let next = end;
+
+    if (end < duration && segments.length) {
+      const last = segments[segments.length - 1];
+      if (segments.length > 1 && last.timestamp[0] >= MIN_STEP) {
+        // The last segment may be cut off by the window, so redo it in the next one.
+        segments.pop();
+        next = start + last.timestamp[0];
+      } else {
+        next = Math.min(end, start + Math.max(last.timestamp[1] ?? WINDOW, MIN_STEP));
+      }
+    }
+    for (const { text, timestamp: [from, to] } of segments) {
+      out.push({ text, timestamp: [start + from, to === null ? null : Math.min(start + to, duration)] });
+    }
+    start = next;
+    ctx.postMessage({ type: "progress", pct: 55 + Math.round((start / duration) * 35), msg: "Transcribing..." });
+  }
+  return out;
 }
 
 ctx.onmessage = async (e: MessageEvent) => {
@@ -39,12 +81,12 @@ ctx.onmessage = async (e: MessageEvent) => {
     const { modelKey } = e.data;
     const cfg = MODELS[modelKey];
     if (!cfg) { ctx.postMessage({ type: "error", message: `Unknown model: ${modelKey}` }); return; }
-    if (pipelines.has(modelKey)) { ctx.postMessage({ type: "loaded" }); return; }
+    if (pipelines.has(modelKey)) { ctx.postMessage({ type: "loaded", device: detectedDevice }); return; }
 
     try {
-      const { pipeline } = await import("@huggingface/transformers");
+      const { pipeline } = await loadTransformers(e.data.cacheModels);
       const device = await getDevice(e.data.forceDevice);
-      const dtype = getDtype(modelKey, device);
+      const dtype = await getDtype(modelKey, device);
       const dtypeLabel = typeof dtype === "string" ? dtype : "mixed";
       ctx.postMessage({ type: "progress", pct: 10, msg: `Loading ${cfg.label} model (${device}, ${dtypeLabel})...` });
 
@@ -80,13 +122,11 @@ ctx.onmessage = async (e: MessageEvent) => {
         },
       });
 
-      // WebGPU fix: patch model.__call__ to force tensor readback to CPU
-      patchWebGPUReadback(pipe.model, device, "Whisper Worker");
-
       pipelines.set(modelKey, pipe);
-      ctx.postMessage({ type: "loaded" });
+      ctx.postMessage({ type: "loaded", device: detectedDevice });
     } catch (err: any) {
-      ctx.postMessage({ type: "error", message: err?.message || "Failed to load Whisper model" });
+      const gpuFailed = detectedDevice === "webgpu" && !isNetworkError(err);
+      ctx.postMessage({ type: "error", gpuFailed, message: err?.message || "Failed to load Whisper model" });
     }
     return;
   }
@@ -99,22 +139,35 @@ ctx.onmessage = async (e: MessageEvent) => {
     try {
       ctx.postMessage({ type: "progress", pct: 55, msg: "Transcribing..." });
 
+      // Report each token (at most once a second) so the page can tell a long
+      // recording from a hung GPU.
+      const { BaseStreamer } = await import("@huggingface/transformers");
+      let lastBeat = 0;
+      const streamer = new (class extends BaseStreamer {
+        put() {
+          const now = performance.now();
+          if (now - lastBeat < 1000) return;
+          lastBeat = now;
+          ctx.postMessage({ type: "alive" });
+        }
+        end() {}
+      })();
+
       const pipelineOpts: any = {
+        streamer,
         return_timestamps: true,
-        chunk_length_s: 30,
-        stride_length_s: 5,
       };
       if (options?.language) {
         pipelineOpts.language = options.language;
         pipelineOpts.task = "transcribe";
       }
 
-      const result = await pipe(audioData, pipelineOpts);
+      const chunks = await transcribeWindows(pipe, audioData, pipelineOpts);
 
       ctx.postMessage({ type: "progress", pct: 90, msg: "Formatting subtitles..." });
-      ctx.postMessage({ type: "result", chunks: result.chunks || [], text: result.text || "" });
+      ctx.postMessage({ type: "result", chunks, text: chunks.map((c) => c.text).join("") });
     } catch (err: any) {
-      ctx.postMessage({ type: "error", message: err?.message || "Transcription failed" });
+      ctx.postMessage({ type: "error", gpuFailed: detectedDevice === "webgpu", message: err?.message || "Transcription failed" });
     }
     return;
   }

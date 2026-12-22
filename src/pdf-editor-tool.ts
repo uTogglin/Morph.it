@@ -2,6 +2,8 @@
 // Renders PDF pages with pdfjs-dist, lets users annotate with Fabric.js,
 // and exports the annotated PDF with pdf-lib.
 
+import { loadPdfjs, openPdf } from "./utils/pdfjs.ts";
+
 type PdeTool = "select" | "text" | "draw" | "highlight" | "redact" | "image";
 type HlMode = "pen" | "box";
 
@@ -394,10 +396,7 @@ export function initPdfEditorTool() {
     try {
       pdfBytes = new Uint8Array(await file.arrayBuffer());
       pdfFileName = file.name;
-      const pdfjsLib = await import("pdfjs-dist");
-      pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-      // Pass a copy to pdfjs — it detaches the ArrayBuffer, and we need the original for pdf-lib export
-      pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(pdfBytes), useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+      pdfDoc = await openPdf(pdfBytes);
       initPageOrder();
       currentPage = 1;
       zoom = 1;
@@ -445,7 +444,7 @@ export function initPdfEditorTool() {
       c.width = vp.width;
       c.height = vp.height;
       const ctx = c.getContext("2d")!;
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      await page.render({ canvas: c, canvasContext: ctx, viewport: vp }).promise;
 
       const displayIdx = idx + 1;
       const item = document.createElement("div");
@@ -641,10 +640,9 @@ export function initPdfEditorTool() {
   mergeFileInput.addEventListener("change", async () => {
     const files = mergeFileInput.files;
     if (!files) return;
-    const pdfjsLib = await import("pdfjs-dist");
     for (const f of Array.from(files)) {
       const bytes = new Uint8Array(await f.arrayBuffer());
-      const doc = await pdfjsLib.getDocument({ data: new Uint8Array(bytes), useWorkerFetch: false, isEvalSupported: false, useSystemFonts: true }).promise;
+      const doc = await openPdf(bytes);
       const mergeIdx = pdfMergeFiles.length;
       pdfMergeFiles.push({ name: f.name, bytes, doc });
       for (let p = 1; p <= doc.numPages; p++) {
@@ -1811,8 +1809,9 @@ export function initPdfEditorTool() {
       const { getOcrWorker } = await import("./ocr-worker.js");
       const worker = await getOcrWorker("eng", (pct, msg) => updateOcrProgress(pct, msg));
       updateOcrProgress(25, "Recognizing text");
-      const { data } = await worker.recognize(canvas);
-      const lines: any[] = data.lines || [];
+      // Tesseract.js only returns layout when asked, nested by block and paragraph
+      const { data } = await worker.recognize(canvas, {}, { blocks: true });
+      const lines: any[] = (data.blocks ?? []).flatMap((b: any) => b.paragraphs.flatMap((p: any) => p.lines));
       if (lines.length === 0) { showOcrOverlay(false); return; }
 
       const scale = currentZoom * 1.5; // must match renderPage scale
@@ -1922,7 +1921,7 @@ export function initPdfEditorTool() {
     // Render PDF page to background canvas
     const ctx = bgCanvas.getContext("2d")!;
     ctx.clearRect(0, 0, w, h);
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    await page.render({ canvas: bgCanvas, canvasContext: ctx, viewport: vp }).promise;
 
     setAnnotationToolsEnabled(true);
 
@@ -2942,7 +2941,7 @@ export function initPdfEditorTool() {
     if (label) label.textContent = "Exporting...";
 
     try {
-      const { OPS } = await import("pdfjs-dist");
+      const { OPS } = await loadPdfjs();
       const A = OPS as any;
       // All image-painting operators (some missing from TS types)
       const namedOps = new Set([OPS.paintImageXObject, A.paintJpegImageXObject, A.paintImageMaskXObject].filter(Boolean));

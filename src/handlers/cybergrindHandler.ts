@@ -53,7 +53,7 @@ class cybergrindHandler implements FormatHandler {
         image.addEventListener("load", resolve);
         image.addEventListener("error", reject);
         image.src = URL.createObjectURL(blob);
-      });
+      }).finally(() => URL.revokeObjectURL(image.src));
 
       this.#canvas.width = 16;
       this.#canvas.height = 16;
@@ -106,7 +106,7 @@ class cybergrindHandler implements FormatHandler {
           : greens.some((x) => x.index === index)
             ? "n"
             : reds.some((x) => x.index === index)
-              ? "H"
+              ? "p"
               : "0";
       }
 

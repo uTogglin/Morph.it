@@ -69,7 +69,7 @@ class rgbaHandler implements FormatHandler {
                         image.addEventListener("load", resolve);
                         image.addEventListener("error", reject);
                         image.src = URL.createObjectURL(blob);
-                    });
+                    }).finally(() => URL.revokeObjectURL(image.src));
 
                     this.#canvas.width = image.width;
                     this.#canvas.height = image.height;

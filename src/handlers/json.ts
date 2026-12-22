@@ -100,7 +100,7 @@ export class fromJsonHandler {
         case "text/csv": {
           let keys: string[] = [];
           function csvEscape(str: string): string {
-            if(str.includes(",") || str.includes("\""))
+            if(/[",\r\n]/.test(str))
               return `"${str.replaceAll("\"", "\"\"")}"`;
             return str;
           }
@@ -120,7 +120,7 @@ export class fromJsonHandler {
           }
           const keySet = new Set<string>();
           for(const value of object) {
-            if(typeof value != "object" || Array.isArray(value)) {
+            if(value === null || typeof value != "object" || Array.isArray(value)) {
               keySet.add("_value");
               continue;
             }
@@ -133,8 +133,8 @@ export class fromJsonHandler {
           text += keys.map(x => csvEscape(x)).join(",")+"\n";
           for(const value of object) {
             text += keys.map(key => {
-              if(key == "_value" && (typeof value != "object" || Array.isArray(value)))
-                return value;
+              if(value === null || typeof value != "object" || Array.isArray(value))
+                return key == "_value" ? value ?? "" : "";
               return value[key] ?? "";
             }).map(x => csvEscape(typeof x == "string" ? x : JSON.stringify(x))).join(",")+"\n";
           }
@@ -149,31 +149,32 @@ export class fromJsonHandler {
               .replaceAll("\"", "&quot;")
               .replaceAll("'", "&apos;");
           }
+          // Keys that aren't valid XML names become <Item key="...">
+          function xmlTags(name: string): [string, string] {
+            if(/^[\p{L}_][\p{L}\p{N}_.-]*$/u.test(name)) return [`<${name}>`, `</${name}>`];
+            return [`<Item key="${xmlEscape(name)}">`, "</Item>"];
+          }
           function write(value: any, tagName: string | null = null) {
-            if(tagName != null)
-              tagName = xmlEscape(tagName);
-            if(typeof value != "object") {
+            if(value === null || typeof value != "object") {
               const str = xmlEscape(typeof value == "string" ? value : JSON.stringify(value));
-              if(tagName != null)
-                text += `<${tagName}>${str}</${tagName}>`;
-              else
-                text += str;
+              const [open, close] = tagName != null ? xmlTags(tagName) : ["", ""];
+              text += open + str + close;
               return;
             }
             if(Array.isArray(value)) {
-              tagName ??= "Array";
-              text += `<${tagName}>`
+              const [open, close] = xmlTags(tagName ?? "Array");
+              text += open;
               for(const item of value) {
                 write(item, "Item");
               }
-              text += `</${tagName}>`;
+              text += close;
               return;
             }
             const isXMLTag = typeof value._tag == "string" && Array.isArray(value._children); // is serialized XML tag
             if(isXMLTag)
               tagName ??= value._tag;
-            tagName ??= "Object";
-            text += `<${tagName}>`
+            const [open, close] = xmlTags(tagName ?? "Object");
+            text += open;
             for(const [k, v] of Object.entries(value)) {
               if(isXMLTag && (k == "_tag" || k == "_children"))
                 continue;
@@ -184,7 +185,7 @@ export class fromJsonHandler {
                 write(child);
               }
             }
-            text += `</${tagName}>`;
+            text += close;
           }
           write(object);
           break;

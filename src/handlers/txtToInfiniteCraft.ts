@@ -30,6 +30,9 @@ class txtToInfiniteCraftHandler implements FormatHandler {
         inputFormat: FileFormat,
         outputFormat: FileFormat
     ): Promise<FileData[]> {
+        if (inputFiles.length > 1) {
+            return (await Promise.all(inputFiles.map(f => this.doConvert([f], inputFormat, outputFormat)))).flat();
+        }
         const inputFile = inputFiles[0];
         const text = new TextDecoder().decode(inputFile.bytes);
         const words = text
