@@ -68,8 +68,9 @@ export { parseCubeLut, loadCubeLutFile } from './LutParser.ts';
 export type { PanelChangeCallback } from './ColorGradingPanel.ts';
 export { ColorGradingPanel } from './ColorGradingPanel.ts';
 
+// Exporter.ts and MediaFile.ts pull in mediabunny, so they are only imported when needed
 export type { ExportOptions, ExportResult } from './Exporter.ts';
-export { Exporter } from './Exporter.ts';
+export { openExportDialog } from './ExportDialog.ts';
 
 export { WaveformCache }   from './WaveformCache.ts';
 export { ThumbnailCache } from './ThumbnailCache.ts';

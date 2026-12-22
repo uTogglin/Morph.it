@@ -5007,6 +5007,38 @@ kbd {
   border-radius: 3px;
   transition: width 0.15s linear;
 }
+.editor-export-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13px;
+  color: var(--text-secondary, #a0a0b8);
+}
+.editor-export-field select {
+  width: 250px;
+  padding: 7px 8px;
+  font: inherit;
+  color: var(--text-primary, #f0f0ff);
+  background: var(--input-bg, #2a2a3a);
+  border: 1px solid var(--card-border, #3a3a50);
+  border-radius: 6px;
+}
+.editor-export-error {
+  max-width: 330px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #ff8a80;
+}
+.editor-export-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: 12px;
+}
+.editor-export-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .editor-export-footer {
   display: flex;
   align-items: center;

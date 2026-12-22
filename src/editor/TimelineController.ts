@@ -677,6 +677,9 @@ export class TimelineController {
 
   private handlePointerLockChange(): void {
     this.pointerLocked = document.pointerLockElement === this.canvas;
+    // After a quick click the lock arrives when the button is already up. Without this,
+    // the cursor would stay hidden and further clicks would fail.
+    if (this.pointerLocked && !this.drag) document.exitPointerLock();
     if (!this.pointerLocked) {
       this.accumulatedDx = 0;
       this.accumulatedDy = 0;

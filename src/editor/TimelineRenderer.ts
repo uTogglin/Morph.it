@@ -1,5 +1,5 @@
 import type { Project, Track, Clip, AdjustmentClip } from './types.ts';
-import { clipTimelineDuration } from './types.ts';
+import { clipSourceTime, clipTimelineDuration } from './types.ts';
 import type { TextClip } from './TextClip.ts';
 import {
   TRACK_HEADER_WIDTH,
@@ -682,8 +682,9 @@ export class TimelineRenderer {
     const visX2  = clipX + clipW;
     const peakCount = peaks.length;
 
-    // How many seconds the full peaks array covers = clip source duration
-    const srcDur = clip.sourceEnd - clip.sourceStart;
+    // How many seconds the full peaks array covers = the whole source file
+    const fileDur = this._waveforms.getDuration(clip.id);
+    const clipDur = clipTimelineDuration(clip);
     // Pixels per second at current zoom
     const pps    = state.zoom;
 
@@ -700,10 +701,10 @@ export class TimelineRenderer {
       // Timeline time for this pixel
       const tTimeline = (px - clipX) / pps;
       // Clamp to clip bounds
-      if (tTimeline < 0 || tTimeline > srcDur) continue;
+      if (tTimeline < 0 || tTimeline > clipDur) continue;
       // Map to peak index
-      const peakIdx = Math.min(Math.floor((tTimeline / srcDur) * peakCount), peakCount - 1);
-      const peak    = peaks[peakIdx];
+      const tSource = clipSourceTime(clip, clip.timelineStart + tTimeline);
+      const peak    = peaks[Math.floor((tSource / fileDur) * peakCount)] ?? 0;
       const dy      = peak * amp;
       const x       = px + 0.5;
 

@@ -478,6 +478,9 @@ export class EffectChain {
     this.resizeTex(this.scratch.tex);
   }
 
+  /** True after a GPU reset or dispose(). Results are black from then on. */
+  get contextLost(): boolean { return this.gl.isContextLost(); }
+
   dispose(): void {
     const gl = this.gl;
     for (const p of this.programs.values()) {
@@ -499,6 +502,8 @@ export class EffectChain {
       gl.deleteTexture(tex);
     }
     this.lutTexCache.clear();
+    // Free the context now: browsers allow only a few, and garbage collection may take long
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
   // ── Private helpers ──────────────────────────────────────────────────────

@@ -3,6 +3,7 @@
 // All File references are held by Clip; no bytes are copied or mutated here.
 
 import type { TextClip } from './TextClip.ts';
+import type { EQBand } from './AudioMixer.ts';
 
 export type TrackKind = 'video' | 'audio' | 'adjustment' | 'text';
 
@@ -57,6 +58,7 @@ export interface Track {
   locked: boolean;
   volume: number;          // 0.0–2.0  (1.0 = unity)
   pan: number;             // -1.0 (L) to 1.0 (R), audio tracks only
+  eq?: EQBand[];           // audio tracks only; missing = flat
   linkedTrackId?: string;  // ID of a paired track (video↔audio)
   clips: Clip[];
   adjustmentClips?: AdjustmentClip[];  // only used when kind === 'adjustment'
@@ -342,6 +344,7 @@ export function cloneProject(p: Project): Project {
     ...p,
     tracks: p.tracks.map(t => ({
       ...t,
+      eq: t.eq?.map(band => ({ ...band })),
       clips: t.clips.map(c => ({
         ...c,
         // sourceFile is deliberately shared — Files are immutable

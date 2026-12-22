@@ -44,6 +44,13 @@ const DEFAULT_EQ_BANDS: EQBand[] = [
   { freq: 14000, gain: 0 },
 ];
 
+/** One peaking filter per band, not connected yet. */
+export function createEqFilters(ctx: BaseAudioContext, bands: EQBand[] = DEFAULT_EQ_BANDS): BiquadFilterNode[] {
+  return bands.map(band => new BiquadFilterNode(ctx, {
+    type: 'peaking', frequency: band.freq, Q: 1.4, gain: band.gain,
+  }));
+}
+
 export class AudioMixer {
   private ctx: AudioContext;
   private masterGain: GainNode;
@@ -74,15 +81,7 @@ export class AudioMixer {
     muteGain.gain.value = config.muted ? 0 : 1;
 
     // Build EQ chain
-    const bands = config.eq ?? DEFAULT_EQ_BANDS;
-    const eqFilters = bands.map(band => {
-      const f = this.ctx.createBiquadFilter();
-      f.type = 'peaking';
-      f.frequency.value = band.freq;
-      f.Q.value = 1.4;
-      f.gain.value = band.gain;
-      return f;
-    });
+    const eqFilters = createEqFilters(this.ctx, config.eq);
 
     // Wire: trackGain → panner → eq[0] → … → muteGain → master
     trackGain.connect(panner);
@@ -180,7 +179,7 @@ export class AudioMixer {
     t.muteGain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.005);
   }
 
-  setEQ(trackId: string, bands: EQBand[]): void {
+  setEQ(trackId: string, bands: EQBand[] = DEFAULT_EQ_BANDS): void {
     const t = this.tracks.get(trackId);
     if (!t) return;
     for (let i = 0; i < Math.min(bands.length, t.eqFilters.length); i++) {

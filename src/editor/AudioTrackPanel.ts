@@ -10,7 +10,6 @@ export class AudioTrackPanel {
   private container: HTMLElement;
   private mixer: AudioMixer;
   private onChange: AudioPanelChangeCallback;
-  private eqState = new Map<string, EQBand[]>();
 
   constructor(container: HTMLElement, mixer: AudioMixer, onChange: AudioPanelChangeCallback) {
     this.container = container;
@@ -29,10 +28,7 @@ export class AudioTrackPanel {
       return;
     }
 
-    if (!this.eqState.has(track.id)) {
-      this.eqState.set(track.id, DEFAULT_EQ_FREQS.map(freq => ({ freq, gain: 0 })));
-    }
-    const bands = this.eqState.get(track.id)!;
+    const bands: EQBand[] = track.eq ?? DEFAULT_EQ_FREQS.map(freq => ({ freq, gain: 0 }));
 
     const panel = document.createElement('div');
     panel.className = 'atp-panel';
@@ -93,6 +89,7 @@ export class AudioTrackPanel {
       const idx = i;
       panel.appendChild(this.makeSlider(`${band.freq} Hz`, 'atp-eq-band', -12, 12, 0.1, band.gain, val => {
         bands[idx].gain = val;
+        track.eq = bands;
         this.mixer.setEQ(track.id, bands);
         this.onChange(track.id);
       }));

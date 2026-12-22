@@ -15,6 +15,12 @@
 // Note: requestVideoFrameCallback is available in Chrome 83+, Edge, and
 // Safari 15.4+. The type declarations live in global.d.ts.
 
+// Media elements can't open every file that can be exported (e.g. MPEG-TS).
+// Those get a copy in another container for the preview.
+const previewFiles = new WeakMap<File, File>();
+export function setPreviewFile(source: File, preview: File): void { previewFiles.set(source, preview); }
+export function previewFile(source: File): File { return previewFiles.get(source) ?? source; }
+
 export type FrameCallback = (frame: VideoFrame, presentedTime: number) => void;
 
 export class ClipDecoder {
@@ -47,7 +53,7 @@ export class ClipDecoder {
   onEnded: (() => void) | null = null;
 
   constructor(file: File) {
-    this.objectUrl = URL.createObjectURL(file);
+    this.objectUrl = URL.createObjectURL(previewFile(file));
     this.video = document.createElement('video');
     // Do NOT mute: Chrome routes zeros through MediaElementAudioSourceNode when
     // the source element is muted, causing silence even through the Web Audio graph.
@@ -133,6 +139,12 @@ export class ClipDecoder {
     });
   }
 
+  /** Start playing from a position without waiting for a frame, for audio clips. */
+  playFrom(seconds: number): Promise<void> {
+    this.video.currentTime = Math.max(0, seconds);
+    return this.play();
+  }
+
   /** Start continuous playback. Frames are delivered via onFrame callback. */
   async play(): Promise<void> {
     await this._ready;
@@ -148,7 +160,7 @@ export class ClipDecoder {
 
   /** Set playback rate (speed). 0.25–4.0 are well-supported. */
   setPlaybackRate(rate: number): void {
-    this.video.playbackRate = rate;
+    if (this.video.playbackRate !== rate) this.video.playbackRate = rate;
   }
 
   /** Set audio volume (0.0–1.0). Note: for timeline mixing use AudioMixer instead. */
@@ -240,6 +252,11 @@ export class ClipDecoderPool {
       this.pool.set(clipId, decoder);
     }
     return decoder;
+  }
+
+  /** Pause everything that is playing. */
+  pauseAll(): void {
+    for (const decoder of this.pool.values()) if (decoder.playing) decoder.pause();
   }
 
   /** Remove and dispose a single decoder. */

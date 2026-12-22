@@ -1,36 +1,44 @@
 // ── Exporter ──────────────────────────────────────────────────────────────────
-// Renders the full timeline to a WebM file using WebCodecs VideoEncoder +
-// AudioEncoder, composited through EffectChain and mixed via OfflineAudioContext.
+// Renders the full timeline to an MP4 (H.264 + AAC) or WebM (VP9/VP8 + Opus)
+// file. Load this module lazily, it pulls in mediabunny.
 //
-// Strategy:
-//   1. Video: Create a fresh EffectChain + ClipDecoderPool (independent of live
-//      preview). Encode each frame VP9/VP8 via VideoEncoder.
-//   2. Audio: Render the entire audio mix to a PCM AudioBuffer via
-//      OfflineAudioContext (no real-time playback required). Encode to Opus
-//      via AudioEncoder.
-//   3. Mux: Interleave video + audio SimpleBlocks into WebM clusters.
+//   1. ClipFrames decodes the clips, EffectChain applies their effects.
+//   2. ProjectAudio mixes the sound in chunks of a few seconds.
+//   3. mediabunny encodes and muxes both, and slows the renderer down when the
+//      encoders can't keep up. The file is collected in blobs, not in memory.
 //
-// Output: video/webm  (VP9+Opus or VP8+Opus; video-only if audio fails or
-//         AudioEncoder is unavailable).
-//
-// Requires WebCodecs (Chrome 94+, Edge 94+, Safari 16.4+).
+// If an encoder fails or hangs, the export starts over with the next one.
 
+import {
+  AudioBufferSource, BlobSource, CanvasSource, Input, MP4, Mp4OutputFormat, NullTarget, Output,
+  Quality, WEBM, WebMOutputFormat, canEncodeAudio,
+} from 'mediabunny';
 import type { Project, Clip } from './types.ts';
-import { clipActiveAt, clipSourceTime, adjustmentClipActiveAt } from './types.ts';
+import { clipActiveAt, clipSourceTime, adjustmentClipActiveAt, cloneProject } from './types.ts';
 import { EffectChain } from './EffectChain.ts';
-import { ExportDecoderPool } from './ExportDecoder.ts';
+import { ClipFrames, ExportMedia, SourceError } from './ExportDecoder.ts';
+import { ProjectAudio } from './AudioExport.ts';
+import { BlobWriter } from './MediaFile.ts';
 import { evaluateEffectParam } from './KeyframeEngine.ts';
 import { TextRenderer } from './TextRenderer.ts';
 import { textClipActiveAt } from './TextClip.ts';
 
+export type ExportFormat  = 'mp4' | 'webm';
+export type ExportQuality = 'high' | 'standard' | 'small';
+
 export interface ExportOptions {
-  /** Target bitrate in bits/s. Default: width * height * fps * 0.07 */
-  bitrate?: number;
-  /** Called each rendered frame with 0–1 progress. */
+  /** Default: MP4 if the browser can encode it, otherwise WebM. */
+  format?: ExportFormat;
+  /** Default: 'standard'. */
+  quality?: ExportQuality;
+  /** Output size. Default: the project's. Odd sizes are rounded up, since video codecs need even ones. */
+  width?: number;
+  height?: number;
+  /** Called with 0–1 progress. */
   onProgress?: (progress: number) => void;
   /** AbortSignal — reject and clean up if aborted. */
   signal?: AbortSignal;
-  /** Called when EffectChain encounters a GPU limitation during export. */
+  /** Called about anything the user should know, e.g. missing sound or GPU limits. */
   onWarning?: (msg: string) => void;
 }
 
@@ -40,804 +48,470 @@ export interface ExportResult {
   filename: string;
 }
 
+// ── Formats ───────────────────────────────────────────────────────────────────
+
+type VideoCodec = 'avc' | 'vp9' | 'vp8';
+interface VideoEncoderChoice {
+  codec: VideoCodec;
+  hardwareAcceleration: 'no-preference' | 'prefer-software';
+}
+
+/** In the order in which they are tried. */
+const ENCODERS: Record<ExportFormat, VideoEncoderChoice[]> = {
+  mp4: [
+    { codec: 'avc', hardwareAcceleration: 'no-preference' },
+    { codec: 'avc', hardwareAcceleration: 'prefer-software' },
+  ],
+  webm: [
+    { codec: 'vp9', hardwareAcceleration: 'no-preference' },
+    { codec: 'vp9', hardwareAcceleration: 'prefer-software' },
+    { codec: 'vp8', hardwareAcceleration: 'prefer-software' },
+  ],
+};
+
+/** Bits per pixel and frame. */
+const BITS: Record<ExportFormat, Record<ExportQuality, number>> = {
+  mp4:  { high: 0.2,  standard: 0.12, small: 0.06 },
+  webm: { high: 0.14, standard: 0.07, small: 0.035 },
+};
+
+const AUDIO: Record<ExportFormat, { codec: 'aac' | 'opus'; bitrate: number }> = {
+  mp4:  { codec: 'aac',  bitrate: 192_000 },
+  webm: { codec: 'opus', bitrate: 160_000 },
+};
+
+const KEYFRAME_SECONDS = 2;
+
+/** Give up on an encoder if nothing happens for this long (some hardware encoders hang). */
+const STALL_SECONDS = 30;
+
+const even = (n: number) => Math.max(2, Math.round(n) + Math.round(n) % 2);
+
+export function videoBitrate(
+  format: ExportFormat, quality: ExportQuality, width: number, height: number, frameRate: number,
+): number {
+  return Math.max(100_000, Math.round(width * height * frameRate * BITS[format][quality]));
+}
+
+/** Approximate size of the exported file in bytes. */
+export function estimateSize(project: Project, format: ExportFormat, quality: ExportQuality, width: number, height: number): number {
+  return (videoBitrate(format, quality, width, height, project.frameRate) + AUDIO[format].bitrate) / 8 * project.duration;
+}
+
+const encoderChecks = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether an encoder works at this size. Browsers claim support for encoders
+ * that then fail to start, so this really encodes a frame.
+ */
+function encoderWorks(choice: VideoEncoderChoice, width: number, height: number, bitrate: number, frameRate: number): Promise<boolean> {
+  const key = [choice.codec, choice.hardwareAcceleration, width, height, bitrate].join();
+  let check = encoderChecks.get(key);
+  if (!check) {
+    const run = async () => {
+      const canvas = new OffscreenCanvas(width, height);
+      canvas.getContext('2d')!.fillRect(0, 0, width, height);
+      const output = new Output({
+        format: choice.codec === 'avc' ? new Mp4OutputFormat({ fastStart: false }) : new WebMOutputFormat(),
+        target: new NullTarget(),
+      });
+      let packets = 0;
+      const source = new CanvasSource(canvas, {
+        ...choice, quality: new Quality({ bitrate }), onEncodedPacket: () => packets++,
+      });
+      output.addVideoTrack(source, { frameRate });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          (async () => {
+            await output.start();
+            await source.add(0, 1 / frameRate);
+            await output.finalize();
+          })(),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 8000); }),
+        ]);
+        return packets > 0;
+      } catch (e) {
+        console.info(`[Exporter] ${key} does not work:`, e);
+        void output.cancel().catch(() => {});
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    encoderChecks.set(key, check = run());
+    // It may only have been busy, so look again next time
+    void check.then(works => { if (!works) encoderChecks.delete(key); });
+  }
+  return check;
+}
+
+async function workingEncoder(
+  format: ExportFormat, quality: ExportQuality, width: number, height: number, frameRate: number, from = 0,
+): Promise<number> {
+  const bitrate = videoBitrate(format, quality, width, height, frameRate);
+  for (let i = from; i < ENCODERS[format].length; i++) {
+    if (await encoderWorks(ENCODERS[format][i], width, height, bitrate, frameRate)) return i;
+  }
+  return -1;
+}
+
+function audioConfig(format: ExportFormat, sampleRate: number) {
+  const { codec, bitrate } = AUDIO[format];
+  return { codec, quality: new Quality({ bitrate }), sampleRate, numberOfChannels: 2 };
+}
+
+/** The formats this browser can encode at this size, best first. */
+export async function getExportFormats(
+  project: Project, width = project.width, height = project.height, quality: ExportQuality = 'standard',
+): Promise<ExportFormat[]> {
+  if (typeof VideoEncoder === 'undefined') return [];
+  const formats: ExportFormat[] = [];
+  for (const format of ['mp4', 'webm'] as const) {
+    const { codec, ...audio } = audioConfig(format, project.sampleRate);
+    if (await canEncodeAudio(codec, audio) &&
+        await workingEncoder(format, quality, even(width), even(height), project.frameRate) >= 0) formats.push(format);
+  }
+  return formats;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
+
+const aborted = () => new DOMException('Export aborted', 'AbortError');
 
 export class Exporter {
   /**
-   * Render the project to a WebM video (+ audio when available).
-   * Creates and tears down its own EffectChain + ClipDecoderPool so the
-   * live preview is unaffected.
+   * Render the project to a video file. Uses its own EffectChain and decoders,
+   * so the live preview is unaffected.
    */
   static async export(project: Project, opts: ExportOptions = {}): Promise<ExportResult> {
-    const { onProgress, signal, onWarning } = opts;
+    if (typeof VideoEncoder === 'undefined') throw new Error('This browser can\'t encode video (it has no WebCodecs).');
+    if (!(project.duration > 0)) throw new Error('Project has no content to export.');
+    const { signal, onWarning, quality = 'standard' } = opts;
+    if (signal?.aborted) throw aborted();
 
-    if (typeof VideoEncoder === 'undefined') {
-      throw new Error('WebCodecs VideoEncoder is not available in this browser.');
+    project = cloneProject(project); // The user may go on editing
+    const width = even(opts.width ?? project.width), height = even(opts.height ?? project.height);
+    const format = opts.format ?? (await getExportFormats(project, width, height, quality))[0];
+    if (!format) throw new Error(`This browser can't encode video at ${width}×${height}.`);
+
+    // Each warning only once, also when the export has to start over
+    const warned = new Set<string>();
+    const warn = (msg: string) => { if (!warned.has(msg)) { warned.add(msg); onWarning?.(msg); } };
+
+    let lastError: unknown;
+    for (let i = 0; (i = await workingEncoder(format, quality, width, height, project.frameRate, i)) >= 0; i++) {
+      if (signal?.aborted) throw aborted();
+      if (lastError) warn('The video encoder failed. Trying again with a more reliable one…');
+      try {
+        const blob = await runAttempt(project, { ...opts, format, quality, width, height, onWarning: warn }, ENCODERS[format][i]);
+        const filename = `${sanitizeFilename(project.name)}.${format}`;
+        return { blob, mimeType: blob.type, filename };
+      } catch (e) {
+        if (signal?.aborted) throw aborted();
+        if (e instanceof SourceError) throw e;
+        console.warn(`[Exporter] Failed with ${ENCODERS[format][i].codec}, ${ENCODERS[format][i].hardwareAcceleration}:`, e);
+        lastError = e;
+      }
     }
+    if (signal?.aborted) throw aborted();
+    if (!lastError) throw new Error(`This browser can't encode ${format.toUpperCase()} video at ${width}×${height}. Try another format or a smaller size.`);
+    throw new Error(
+      `The video encoder failed (${lastError instanceof Error ? lastError.message : lastError}). ` +
+      'Try another format or a smaller size.', { cause: lastError });
+  }
+}
 
-    const { width, height, frameRate, duration, sampleRate } = project;
-    if (duration <= 0) throw new Error('Project has no content to export.');
+// ── One attempt ───────────────────────────────────────────────────────────────
 
-    const bitrate = opts.bitrate ?? Math.round(width * height * frameRate * 0.07);
-    const { codec, codecId } = await pickVideoCodec(width, height, bitrate);
+type AttemptOptions = ExportOptions & { format: ExportFormat; quality: ExportQuality; width: number; height: number };
 
-    const totalFrames   = Math.ceil(duration * frameRate);
-    const frameDuration = 1_000_000 / frameRate; // microseconds per frame
+/** Runs a render, but stops waiting for it when it's cancelled or hangs. */
+async function runAttempt(project: Project, opts: AttemptOptions, encoder: VideoEncoderChoice): Promise<Blob> {
+  const { signal } = opts;
+  const render = new Render(project, opts, encoder);
+  let watchdog: ReturnType<typeof setInterval> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      render.run(),
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(aborted());
+        signal?.addEventListener('abort', onAbort);
+        if (signal?.aborted) onAbort();
+        // Counts ticks instead of reading the clock, so that a sleeping computer isn't a stall
+        let last = -1, idle = 0;
+        watchdog = setInterval(() => {
+          idle = render.activity === last ? idle + 1 : 0;
+          last = render.activity;
+          if (idle >= STALL_SECONDS) reject(new Error('it stopped responding'));
+        }, 1000);
+      }),
+    ]);
+  } finally {
+    clearInterval(watchdog);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+    render.dispose();
+  }
+}
 
-    const effectChain  = new EffectChain(width, height, onWarning);
-    const decoders     = new ExportDecoderPool();
-    const textRenderer = new TextRenderer(width, height);
+class Render {
+  /** Changes whenever something was done. */
+  activity = 0;
 
-    const encoderConfig = { codec, width, height, bitrate, framerate: frameRate };
+  private disposed = false;
+  private media = new ExportMedia();
+  private frames = new Map<string, ClipFrames>();
+  private writer = new BlobWriter();
+  private output: Output;
+  private effectChain: EffectChain;
+  private textRenderer: TextRenderer;
+  /** Where the layers are composited, in project size. */
+  private canvas: OffscreenCanvas;
+  private ctx: OffscreenCanvasRenderingContext2D;
 
-    const videoChunks: EncodedVideoChunk[] = [];
-    // Capture encoder errors so we can re-throw after flush rather than throwing
-    // into the encoder's dead async stack (which produces an unhandled rejection).
-    let encodeError: unknown = null;
-
-    let encoder = await createConfiguredEncoder(
-      (chunk) => videoChunks.push(chunk),
-      (e) => { encodeError = e; },
-      encoderConfig,
-    );
-
-    // Start audio mix early — it runs on a separate OfflineAudioContext and
-    // can execute in parallel with the video encoding loop.
-    const audioMixPromise = renderAudioMix(project, signal).catch(e => {
-      if (e instanceof DOMException && e.name === 'AbortError') throw e;
-      console.warn('[Exporter] Audio mix failed, falling back to video-only:', e);
-      return null;
+  constructor(private project: Project, private opts: AttemptOptions, private encoder: VideoEncoderChoice) {
+    const { width, height } = project;
+    this.effectChain  = new EffectChain(width, height, opts.onWarning);
+    this.textRenderer = new TextRenderer(width, height);
+    this.canvas = new OffscreenCanvas(width, height);
+    this.ctx    = this.canvas.getContext('2d')!;
+    this.output = new Output({
+      // Space for the index is reserved at the start, so that the file also plays while downloading
+      format: opts.format === 'mp4' ? new Mp4OutputFormat({ fastStart: 'reserve' }) : new WebMOutputFormat(),
+      target: this.writer.target(),
     });
-
-    const offscreen = new OffscreenCanvas(width, height);
-    const ctx2d     = offscreen.getContext('2d')!;
-
-    // Track consecutive decode failures for early abort
-    let consecutiveDecodeFailures = 0;
-    const MAX_DECODE_FAILURES = 5;
-
-    // Backpressure threshold — kept low to avoid overflowing hardware encoder
-    // internal queues (some VP9 HW encoders cap at 4–8 pending frames).
-    const BACKPRESSURE_THRESHOLD = 4;
-
-    // Periodic flush interval — prevents unbounded internal reference-frame
-    // accumulation in long exports that can exhaust GPU memory around 80%.
-    const FLUSH_INTERVAL_FRAMES = Math.round(frameRate * 30); // every ~30 s
-    let framesSinceFlush = 0;
-
-    // Time-based yield instead of fixed frame interval
-    let lastYieldTime = performance.now();
-
-    try {
-      for (let i = 0; i < totalFrames; i++) {
-        if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError');
-
-        const t           = i / frameRate;
-        const timestampUs = Math.round(i * frameDuration);
-
-        // Yield to main thread based on elapsed time (not fixed frame count)
-        // to avoid blocking the UI while minimizing unnecessary context switches.
-        if (performance.now() - lastYieldTime > 50) {
-          await yieldToMain();
-          lastYieldTime = performance.now();
-          // Check encoder health after yielding — errors may have fired
-          if (encodeError) throw encodeError;
-        }
-
-        ctx2d.clearRect(0, 0, width, height);
-
-        // Collect active clips across all video tracks (preserving draw order).
-        // Decoders are created lazily and capped at 3 concurrent to stay
-        // within browser GPU codec session limits.
-        const activeClips: { clip: Clip; srcTime: number }[] = [];
-        for (const track of project.tracks.filter(tr => tr.kind === 'video')) {
-          if (track.muted) continue;
-          for (const clip of track.clips) {
-            if (!clipActiveAt(clip, t)) continue;
-            activeClips.push({ clip, srcTime: clipSourceTime(clip, t) });
-          }
-        }
-
-        // Decode active clips with limited concurrency (batches of 2).
-        // Each batch awaits before starting the next to prevent GPU saturation.
-        const decoded: ({ clip: Clip; frame: VideoFrame; srcTime: number } | null)[] = [];
-        const DECODE_BATCH = 2;
-        for (let di = 0; di < activeClips.length; di += DECODE_BATCH) {
-          const batch = activeClips.slice(di, di + DECODE_BATCH);
-          const results = await Promise.all(
-            batch.map(async ({ clip, srcTime }) => {
-              try {
-                const decoder = await decoders.getOrCreateReady(clip.id, clip.sourceFile);
-                const frame = await decoder.getFrameAt(srcTime);
-                consecutiveDecodeFailures = 0;
-                return { clip, frame, srcTime };
-              } catch (e) {
-                consecutiveDecodeFailures++;
-                console.warn('[Exporter] Decode failed for clip', clip.id, e);
-                if (consecutiveDecodeFailures >= MAX_DECODE_FAILURES) {
-                  throw new Error(
-                    `Export failed: ${MAX_DECODE_FAILURES} consecutive decode failures. ` +
-                    `Last error: ${e instanceof Error ? e.message : e}`,
-                  );
-                }
-                return null;
-              }
-            }),
-          );
-          decoded.push(...results);
-        }
-
-        // Process effects and composite in track order (must be serial for
-        // correct layer ordering, but decoding already happened in parallel).
-        for (const entry of decoded) {
-          if (!entry) continue;
-          const { clip, frame, srcTime } = entry;
-          try {
-            const clipRelT = srcTime - clip.sourceStart;
-            const interpolatedEffects = clip.effects.map(e =>
-              clip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
-                ? { ...e, params: evaluateEffectParam(e, clip, clipRelT) }
-                : e
-            );
-            const bitmap = await effectChain.process(frame, interpolatedEffects);
-            ctx2d.drawImage(bitmap, 0, 0, width, height);
-            bitmap.close();
-          } finally {
-            frame.close();
-          }
-        }
-
-        // Phase 2 — apply adjustment layer effects to the composited video result
-        const adjTracks = project.tracks.filter(tr => tr.kind === 'adjustment' && !tr.muted);
-        if (adjTracks.length > 0) {
-          // Snapshot the OffscreenCanvas composite as an ImageBitmap
-          let compositeBitmap = offscreen.transferToImageBitmap();
-
-          for (const adjTrack of adjTracks) {
-            for (const adjClip of adjTrack.adjustmentClips ?? []) {
-              if (!adjustmentClipActiveAt(adjClip, t)) continue;
-              const adjClipRelT = t - adjClip.timelineStart;
-              const interpolatedEffects = adjClip.effects.map(e =>
-                adjClip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
-                  ? { ...e, params: evaluateEffectParam(e, { keyframeTracks: adjClip.keyframeTracks } as Clip, adjClipRelT) }
-                  : e
-              );
-              try {
-                const result = await effectChain.process(compositeBitmap, interpolatedEffects);
-                compositeBitmap.close();
-                compositeBitmap = result;
-              } catch { /* skip adjustment clip on error */ }
-            }
-          }
-
-          // Draw the adjusted result back to the OffscreenCanvas for encoding
-          ctx2d.clearRect(0, 0, width, height);
-          ctx2d.drawImage(compositeBitmap, 0, 0, width, height);
-          compositeBitmap.close();
-        }
-
-        // Phase 3: Text overlays — final compositing pass (on top of everything)
-        const textTracks = project.tracks.filter(tr => tr.kind === 'text' && !tr.muted);
-        for (const track of textTracks) {
-          for (const textClip of track.textClips ?? []) {
-            if (!textClipActiveAt(textClip, t)) continue;
-            const clipRelT = t - textClip.timelineStart;
-            const bitmap = textRenderer.render(textClip, clipRelT);
-            ctx2d.drawImage(bitmap, 0, 0);
-            bitmap.close();
-          }
-        }
-
-        // ── Backpressure: wait BEFORE creating the next frame ──────────────
-        // Check queue depth before encoding so we never push the encoder past
-        // its internal limit.  Hardware VP9 encoders may have as few as 4–8
-        // pending-frame slots; exceeding them triggers "Encoder creation error".
-        // The previous code checked AFTER encode — by then the queue was already
-        // overfull and the damage was done.
-        if (encoder.state === 'configured' && encoder.encodeQueueSize >= BACKPRESSURE_THRESHOLD) {
-          await new Promise<void>((resolve) => {
-            // Timeout prevents hanging forever if the encoder dies silently
-            // between adding the listener and the event firing.  Without this,
-            // a dead encoder leaves the export promise permanently pending.
-            const timer = setTimeout(() => {
-              encoder.removeEventListener('dequeue', onDequeue);
-              resolve(); // will be caught by state check below
-            }, 5000);
-            const onDequeue = () => { clearTimeout(timer); resolve(); };
-            encoder.addEventListener('dequeue', onDequeue, { once: true });
-          });
-          // Re-check after waiting — encoder may have errored during backpressure wait
-          if (encoder.state !== 'configured') {
-            if (encodeError) throw encodeError;
-            throw new Error('VideoEncoder closed during backpressure wait');
-          }
-        }
-
-        const frameForEncoder = new VideoFrame(offscreen, {
-          timestamp:    timestampUs,
-          duration:     Math.round(frameDuration),
-          displayWidth:  width,
-          displayHeight: height,
-        });
-
-        // Guard: if encoder errored/closed asynchronously, attempt recovery
-        if (encoder.state !== 'configured') {
-          frameForEncoder.close();
-
-          // Close the dead encoder BEFORE recovery to free its GPU codec slot.
-          // Without this, recovery attempts compete with the dead encoder for
-          // limited GPU codec sessions, causing all retries to fail.
-          if (encoder.state !== 'closed') encoder.close();
-
-          // Temporarily shrink the decoder pool to free GPU codec slots for
-          // encoder recovery. The decoders will be lazily re-created on demand.
-          decoders.releaseAll();
-
-          const recovered = await recoverEncoder(
-            encoderConfig,
-            (chunk) => videoChunks.push(chunk),
-            (e) => { encodeError = e; },
-          );
-          if (!recovered) {
-            if (encodeError) throw encodeError;
-            throw new Error('VideoEncoder failed and could not be recovered');
-          }
-          encoder = recovered;
-          encodeError = null;
-          framesSinceFlush = 0;
-
-          // Re-create the frame and encode with a forced keyframe after recovery
-          const retryFrame = new VideoFrame(offscreen, {
-            timestamp:    timestampUs,
-            duration:     Math.round(frameDuration),
-            displayWidth:  width,
-            displayHeight: height,
-          });
-          encoder.encode(retryFrame, { keyFrame: true });
-          retryFrame.close();
-        } else {
-          // Keyframe every 1 second (reduced from 2s) to limit the number of
-          // reference frames the hardware encoder must maintain simultaneously.
-          // VP9 HW encoders typically have ~8 reference frame slots; at 30fps
-          // with a 2s interval that's 60 delta frames — dangerously close to
-          // exhausting internal buffers on long exports.
-          const keyframe = i % frameRate === 0;
-          encoder.encode(frameForEncoder, { keyFrame: keyframe });
-          frameForEncoder.close();
-          framesSinceFlush++;
-
-          // Periodic flush at a longer interval to drain the hardware encoder's
-          // internal pipeline and release accumulated reference frame buffers.
-          // Without this, VP9 hardware encoders accumulate internal state over
-          // thousands of frames and eventually crash with "Encoder creation
-          // error" around 80% of long exports.
-          //
-          // Flushing every ~30s of content (FLUSH_INTERVAL_FRAMES) costs <1ms
-          // on modern GPUs and ensures internal state never grows unbounded.
-          // The flush is placed at keyframe boundaries so the encoder's
-          // reference frame set is at its smallest.
-          if (keyframe && framesSinceFlush >= FLUSH_INTERVAL_FRAMES) {
-            await encoder.flush();
-            framesSinceFlush = 0;
-            if (encodeError) throw encodeError;
-          }
-        }
-
-        // Check for async encoder errors immediately after encode
-        if (encodeError) throw encodeError;
-
-        // Video encoding is ~80 % of the total work budget
-        onProgress?.((i + 1) / totalFrames * 0.8);
-      }
-
-      await encoder.flush();
-      if (encodeError) throw encodeError;
-    } finally {
-      if (encoder.state !== 'closed') encoder.close();
-      effectChain.dispose();
-      decoders.disposeAll();
-    }
-
-    if (videoChunks.length === 0) throw new Error('Encoder produced no output chunks.');
-
-    // ── Audio mix + encode (mix already started in parallel) ─────────────────
-    let audioChunks: EncodedAudioChunk[] | null = null;
-    try {
-      onProgress?.(0.82);
-      const audioBuffer = await audioMixPromise;
-      if (audioBuffer) {
-        onProgress?.(0.88);
-        audioChunks = await encodeOpus(audioBuffer, sampleRate, signal);
-      }
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') throw e;
-      console.warn('[Exporter] Audio skipped:', e);
-      audioChunks = null;
-    }
-
-    onProgress?.(1.0);
-
-    const webmBlob = muxWebM(
-      videoChunks, audioChunks, codecId,
-      width, height, frameRate, duration, sampleRate,
-    );
-    const filename = sanitizeFilename(project.name) + '.webm';
-
-    return { blob: webmBlob, mimeType: 'video/webm', filename };
   }
-}
 
-// ── Codec selection ───────────────────────────────────────────────────────────
-
-async function pickVideoCodec(
-  width: number, height: number, bitrate: number,
-): Promise<{ codec: string; codecId: string }> {
-  const candidates: Array<{ codec: string; codecId: string }> = [
-    { codec: 'vp09.00.10.08', codecId: 'V_VP9' },
-    { codec: 'vp8',           codecId: 'V_VP8' },
-  ];
-  for (const c of candidates) {
-    try {
-      const r = await VideoEncoder.isConfigSupported({ codec: c.codec, width, height, bitrate });
-      if (r.supported) return c;
-    } catch { /* try next */ }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const frames of this.frames.values()) frames.dispose();
+    this.frames.clear();
+    this.media.dispose();
+    this.effectChain.dispose();
+    if (this.output.state !== 'finalized') void this.output.cancel().catch(() => {});
   }
-  throw new Error('No supported video encoder found (VP9 or VP8 required).');
-}
 
-// ── Encoder creation with test-frame verification ─────────────────────────────
+  private check(): void {
+    if (this.disposed) throw aborted();
+    this.activity++;
+  }
 
-async function createConfiguredEncoder(
-  output: (chunk: EncodedVideoChunk) => void,
-  error: (e: DOMException) => void,
-  config: { codec: string; width: number; height: number; bitrate: number; framerate: number },
-): Promise<VideoEncoder> {
-  // Try hardware acceleration first, then fall back to software.
-  // Some systems report codec support via isConfigSupported but fail to
-  // instantiate the platform encoder, producing "Encoder creation error".
-  // A single setTimeout(0) is insufficient to detect this — GPU driver
-  // initialization is non-deterministic. Instead, we encode a test frame
-  // and flush to force full platform encoder initialization.
-  const accelerationModes: HardwareAcceleration[] = ['prefer-hardware', 'prefer-software'];
+  async run(): Promise<Blob> {
+    const { project, output, opts: { format, quality, width, height, onProgress, onWarning } } = this;
+    const { frameRate, duration, sampleRate } = project;
+    // The tolerance keeps rounding errors from adding a frame
+    const totalFrames = Math.max(1, Math.ceil(duration * frameRate - 1e-6));
 
-  for (const hw of accelerationModes) {
-    let configError: DOMException | null = null;
-    const fullConfig: VideoEncoderConfig = {
-      ...config,
-      hardwareAcceleration: hw,
-      latencyMode: 'quality',
+    // ── Tracks ────────────────────────────────────────────────────────────────
+    let target = this.canvas;
+    let scale: OffscreenCanvasRenderingContext2D | null = null;
+    if (width !== project.width || height !== project.height) {
+      target = new OffscreenCanvas(width, height);
+      scale  = target.getContext('2d')!;
+      scale.imageSmoothingQuality = 'high';
+    }
+    let packets = 0;
+    const video = new CanvasSource(target, {
+      ...this.encoder,
+      quality: new Quality({ bitrate: videoBitrate(format, quality, width, height, frameRate) }),
+      keyFrameInterval: KEYFRAME_SECONDS,
+      onEncodedPacket: () => { packets++; this.activity++; },
+    });
+    output.addVideoTrack(video, { frameRate, maximumPacketCount: totalFrames + 1 });
+
+    const sound = await ProjectAudio.open(project, this.media, onWarning);
+    this.check();
+    let audio: AudioBufferSource | null = null;
+    if (sound) {
+      const { codec, quality } = audioConfig(format, sampleRate);
+      audio = new AudioBufferSource({ codec, quality, onEncodedPacket: () => { this.activity++; } });
+      output.addAudioTrack(audio, { maximumPacketCount: Math.ceil(duration * sampleRate / 512 * 1.1) + 16 });
+    }
+    await this.warnAboutCutOffFiles();
+    await output.start();
+
+    // ── Main loop ─────────────────────────────────────────────────────────────
+    // The next chunk of sound is mixed while the frames before it are rendered
+    const chunks = sound?.chunks();
+    const mixNext = () => {
+      const next = chunks!.next();
+      next.catch(() => {}); // Reported when it's awaited
+      return next;
+    };
+    let nextChunk = chunks && mixNext();
+    let audioTime = 0;
+    const addAudio = async (until: number) => {
+      while (nextChunk && audioTime <= until) {
+        const { value, done } = await nextChunk;
+        this.check();
+        if (done || !value) { nextChunk = undefined; break; }
+        nextChunk = mixNext();
+        await audio!.add(value);
+        this.check();
+        audioTime += value.duration;
+      }
     };
 
-    // Phase 1: Verify with a throw-away encoder + test frame
-    const testEncoder = new VideoEncoder({
-      output: () => {},
-      error: (e) => { configError = e; },
-    });
-    try {
-      testEncoder.configure(fullConfig);
-      const testCanvas = new OffscreenCanvas(config.width, config.height);
-      const testFrame = new VideoFrame(testCanvas, { timestamp: 0 });
-      testEncoder.encode(testFrame, { keyFrame: true });
-      testFrame.close();
-      await testEncoder.flush();
+    let lastYield = performance.now();
+    for (let i = 0; i < totalFrames; i++) {
+      const t = i / frameRate;
+      await addAudio(t);
+      await this.renderFrame(i, totalFrames);
+      this.check();
+      if (scale) scale.drawImage(this.canvas, 0, 0, width, height);
+      await video.add(t, 1 / frameRate);
+      this.check();
+      onProgress?.((i + 1) / totalFrames * 0.99);
 
-      if (configError || testEncoder.state !== 'configured') {
-        if (testEncoder.state !== 'closed') testEncoder.close();
-        continue;
+      if (performance.now() - lastYield > 40) {
+        await yieldToMain();
+        lastYield = performance.now();
+        this.check();
       }
-      testEncoder.close();
-    } catch {
-      if (testEncoder.state !== 'closed') testEncoder.close();
-      continue;
     }
+    await addAudio(Infinity);
+    audio?.close();
+    video.close();
+    await output.finalize();
+    this.check();
 
-    // Phase 2: Test passed — create the real encoder with same config.
-    // The test encoder is fully closed, freeing the GPU codec slot.
-    const encoder = new VideoEncoder({ output, error });
-    try {
-      encoder.configure(fullConfig);
-      await new Promise(r => setTimeout(r, 0));
-      if (encoder.state === 'configured') return encoder;
-      if (encoder.state !== 'closed') encoder.close();
-    } catch {
-      if (encoder.state !== 'closed') encoder.close();
-    }
+    // ── Never hand out a broken file ──────────────────────────────────────────
+    if (packets < totalFrames) throw new Error(`only ${packets} of ${totalFrames} frames were encoded`);
+    const blob = this.writer.toBlob(`video/${format}`);
+    await verify(blob, duration, !!audio);
+    this.check();
+    onProgress?.(1);
+    return blob;
   }
 
-  throw new Error(
-    'Failed to create video encoder. Your browser may not support encoding at this resolution.',
+  /** The browser believes the length in the header, even if a download stopped halfway. */
+  private async warnAboutCutOffFiles(): Promise<void> {
+    const ends = new Map<File, number>();
+    for (const { sourceFile, sourceEnd } of this.project.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)) {
+      ends.set(sourceFile, Math.max(sourceEnd, ends.get(sourceFile) ?? 0));
+    }
+    for (const [file, end] of ends) {
+      const { input, video } = await this.media.open(file);
+      const actual = video ? await input.computeDuration().catch(() => end) : end;
+      if (actual < end - 0.5) this.opts.onWarning?.(`"${file.name}" is incomplete and ends at ${actual.toFixed(1)} s. Its last picture is shown after that.`);
+    }
+    this.check();
+  }
+
+  // ── Compositing (same steps as PlaybackEngine.renderFrame) ──────────────────
+
+  private async renderFrame(i: number, totalFrames: number): Promise<void> {
+    const { project, ctx, canvas, effectChain } = this;
+    const { width, height, frameRate } = project;
+    const t = i / frameRate;
+
+    // Opaque black, since video has no transparency
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, width, height);
+
+    // Phase 1 — video clips, bottom track first. All clips decode at the same time.
+    const layers: { clip: Clip; srcTime: number; frame: Promise<VideoFrame> }[] = [];
+    const inUse = new Set<string>();
+    for (const track of project.tracks) {
+      if (track.kind !== 'video' || track.muted) continue;
+      for (const clip of track.clips) {
+        if (!clipActiveAt(clip, t)) continue;
+        inUse.add(clip.id);
+        let frames = this.frames.get(clip.id);
+        if (!frames) {
+          const times: number[] = [];
+          for (let j = i; j < totalFrames && clipActiveAt(clip, j / frameRate); j++) times.push(clipSourceTime(clip, j / frameRate));
+          this.frames.set(clip.id, frames = new ClipFrames(this.media, clip.sourceFile, times));
+        }
+        layers.push({ clip, srcTime: clipSourceTime(clip, t), frame: frames.next() });
+      }
+    }
+    for (const [id, frames] of this.frames) {
+      if (!inUse.has(id)) { frames.dispose(); this.frames.delete(id); }
+    }
+
+    const results = await Promise.allSettled(layers.map(l => l.frame));
+    try {
+      this.check();
+      for (let l = 0; l < layers.length; l++) {
+        const result = results[l];
+        if (result.status === 'rejected') throw result.reason;
+        const { clip, srcTime } = layers[l];
+        const bitmap = await effectChain.process(result.value, animate(clip.effects, clip, srcTime - clip.sourceStart));
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        bitmap.close();
+        this.check();
+      }
+    } finally {
+      for (const result of results) if (result.status === 'fulfilled') result.value.close();
+    }
+
+    // Phase 2 — adjustment layers on the composited result
+    const adjustments = project.tracks
+      .filter(tr => tr.kind === 'adjustment' && !tr.muted)
+      .flatMap(tr => tr.adjustmentClips ?? [])
+      .filter(clip => adjustmentClipActiveAt(clip, t));
+    for (const clip of adjustments) {
+      const composite = await createImageBitmap(canvas);
+      const bitmap = await effectChain.process(composite, animate(clip.effects, clip, t - clip.timelineStart));
+      composite.close();
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      bitmap.close();
+      this.check();
+    }
+
+    // Phase 3 — text on top of everything
+    for (const track of project.tracks) {
+      if (track.kind !== 'text' || track.muted) continue;
+      for (const clip of track.textClips ?? []) {
+        if (!textClipActiveAt(clip, t)) continue;
+        const bitmap = this.textRenderer.render(clip, t - clip.timelineStart);
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+      }
+    }
+
+    // After a GPU reset the canvases silently stay black
+    if (effectChain.contextLost || ctx.isContextLost?.()) throw new Error('the graphics driver was reset');
+  }
+}
+
+/** Applies keyframes to the effects' parameters. */
+function animate(effects: Clip['effects'], clip: Pick<Clip, 'keyframeTracks'>, time: number): Clip['effects'] {
+  return effects.map(e =>
+    clip.keyframeTracks.some(kt => kt.property.startsWith(e.id + '.'))
+      ? { ...e, params: evaluateEffectParam(e, clip as Clip, time) }
+      : e
   );
 }
 
-// ── Encoder recovery ──────────────────────────────────────────────────────────
-// Recovery uses a lightweight path that differs from createConfiguredEncoder:
-//
-// 1. NO test encoder — the test encoder doubles GPU allocation during the exact
-//    moment when GPU resources are exhausted (the reason we're recovering).
-// 2. Software-first — hardware acceleration clearly just failed, so try software
-//    mode first; only fall back to hardware if the failure was transient.
-// 3. 'realtime' latency mode — avoids quality-mode's internal frame buffering
-//    which adds GPU/memory pressure during recovery.
-// 4. Polling-based configure check — a single setTimeout(0) tick is not enough
-//    to detect async encoder creation failures. We poll at short intervals
-//    for up to 500ms per attempt.
-
-async function recoverEncoder(
-  config: { codec: string; width: number; height: number; bitrate: number; framerate: number },
-  output: (chunk: EncodedVideoChunk) => void,
-  error: (e: DOMException) => void,
-  maxRetries = 3,
-): Promise<VideoEncoder | null> {
-  // Software first since hardware just failed; hardware as fallback
-  // in case the failure was transient (e.g. momentary GPU memory spike).
-  const recoveryModes: HardwareAcceleration[] = ['prefer-software', 'prefer-hardware'];
-
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    // Exponential backoff: 100ms, 200ms, 400ms — GPU driver needs time to
-    // fully release codec sessions after close().
-    await new Promise(r => setTimeout(r, 100 * Math.pow(2, attempt)));
-
-    for (const hw of recoveryModes) {
-      let configError: DOMException | null = null;
-      const encoder = new VideoEncoder({
-        output,
-        error: (e) => { configError = e; error(e); },
-      });
-
-      try {
-        encoder.configure({
-          ...config,
-          hardwareAcceleration: hw,
-          // 'realtime' reduces internal buffering pressure compared to
-          // 'quality' which can hold multiple frames in GPU memory.
-          latencyMode: 'realtime',
-        });
-
-        // Poll for configure to settle — GPU driver initialization is
-        // non-deterministic and a single microtask tick is insufficient.
-        // Check every 50ms for up to 500ms.
-        let settled = false;
-        for (let tick = 0; tick < 10; tick++) {
-          await new Promise(r => setTimeout(r, 50));
-          if (configError || encoder.state === 'closed') break;
-          if (encoder.state === 'configured') { settled = true; break; }
-        }
-
-        if (settled && !configError && encoder.state === 'configured') {
-          console.info(
-            `[Exporter] Encoder recovered on attempt ${attempt + 1} (${hw})`,
-          );
-          return encoder;
-        }
-        if (encoder.state !== 'closed') encoder.close();
-      } catch {
-        if (encoder.state !== 'closed') encoder.close();
-      }
-    }
-    console.warn(`[Exporter] Encoder recovery attempt ${attempt + 1} failed`);
+/** Reads the finished file back, and throws if something is missing. */
+async function verify(blob: Blob, duration: number, hasAudio: boolean): Promise<void> {
+  const input = new Input({ formats: [MP4, WEBM], source: new BlobSource(blob) });
+  try {
+    const video = await input.getPrimaryVideoTrack();
+    const audio = await input.getPrimaryAudioTrack();
+    if (!video || (hasAudio && !audio)) throw new Error('a track is missing in the finished file');
+    const actual = await input.computeDuration();
+    if (Math.abs(actual - duration) > 0.25) throw new Error(`the finished file is ${actual.toFixed(1)} s long instead of ${duration.toFixed(1)} s`);
+  } finally {
+    input.dispose();
   }
-  return null;
-}
-
-// ── Audio mix (OfflineAudioContext) ───────────────────────────────────────────
-
-async function renderAudioMix(
-  project: Project,
-  signal?: AbortSignal,
-): Promise<AudioBuffer | null> {
-  const audioTracks = project.tracks.filter(t => t.kind === 'audio' && !t.muted);
-  if (!audioTracks.some(t => t.clips.length > 0)) return null;
-
-  const { sampleRate, duration } = project;
-  const numFrames = Math.ceil(duration * sampleRate);
-  const offCtx    = new OfflineAudioContext(2, numFrames, sampleRate);
-  const master    = offCtx.createGain();
-  master.connect(offCtx.destination);
-
-  // Apply solo logic: if any track is soloed, only soloed tracks are audible
-  const hasSolo = audioTracks.some(t => t.solo);
-
-  for (const track of audioTracks) {
-    if (hasSolo && !track.solo) continue;
-
-    const trackGain = offCtx.createGain();
-    trackGain.gain.value = track.volume;
-
-    const panner = offCtx.createStereoPanner();
-    panner.pan.value = track.pan;
-
-    trackGain.connect(panner);
-    panner.connect(master);
-
-    for (const clip of track.clips) {
-      if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError');
-
-      let arrayBuf: ArrayBuffer;
-      try { arrayBuf = await clip.sourceFile.arrayBuffer(); }
-      catch { continue; }
-
-      let audioBuf: AudioBuffer;
-      try { audioBuf = await offCtx.decodeAudioData(arrayBuf); }
-      catch { continue; }
-
-      const source = offCtx.createBufferSource();
-      source.buffer = audioBuf;
-      source.connect(trackGain);
-
-      const srcDuration = clip.sourceEnd - clip.sourceStart;
-      source.start(clip.timelineStart, clip.sourceStart, srcDuration);
-    }
-  }
-
-  return offCtx.startRendering();
-}
-
-// ── Opus encoding (AudioEncoder) ──────────────────────────────────────────────
-
-async function encodeOpus(
-  audioBuffer: AudioBuffer,
-  sampleRate: number,
-  signal?: AbortSignal,
-): Promise<EncodedAudioChunk[]> {
-  if (typeof AudioEncoder === 'undefined') {
-    throw new Error('AudioEncoder is not available in this browser.');
-  }
-
-  const config = { codec: 'opus' as const, sampleRate, numberOfChannels: 2, bitrate: 128_000 };
-  const support = await AudioEncoder.isConfigSupported(config).catch(() => ({ supported: false }));
-  if (!support.supported) throw new Error('Opus AudioEncoder not supported.');
-
-  const chunks: EncodedAudioChunk[] = [];
-  let audioEncodeError: unknown = null;
-  const enc = new AudioEncoder({
-    output: (chunk) => chunks.push(chunk),
-    error:  (e) => { audioEncodeError = e; },
-  });
-  enc.configure(config);
-
-  const FRAME_SIZE   = 960; // 20 ms at 48 kHz
-  const totalSamples = audioBuffer.length;
-  const ch0 = audioBuffer.getChannelData(0);
-  const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0;
-
-  for (let offset = 0; offset < totalSamples; offset += FRAME_SIZE) {
-    if (signal?.aborted) throw new DOMException('Export aborted', 'AbortError');
-
-    const frameCount  = Math.min(FRAME_SIZE, totalSamples - offset);
-    const timestampUs = Math.round(offset / sampleRate * 1_000_000);
-
-    // f32-planar layout: all ch0 samples then all ch1 samples
-    const planar = new Float32Array(frameCount * 2);
-    planar.set(ch0.subarray(offset, offset + frameCount), 0);
-    planar.set(ch1.subarray(offset, offset + frameCount), frameCount);
-
-    const audioData = new AudioData({
-      format:           'f32-planar',
-      sampleRate,
-      numberOfFrames:   frameCount,
-      numberOfChannels: 2,
-      timestamp:        timestampUs,
-      data:             planar,
-    });
-    enc.encode(audioData);
-    audioData.close();
-  }
-
-  await enc.flush();
-  enc.close();
-  if (audioEncodeError) throw audioEncodeError;
-  return chunks;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** Lets the page update. Unlike timers, messages aren't slowed down in background tabs. */
 function yieldToMain(): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, 0));
+  return new Promise(resolve => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); resolve(); };
+    port2.postMessage(null);
+  });
 }
 
 function sanitizeFilename(name: string): string {
   return name.replace(/[^\w\s.-]/g, '').replace(/\s+/g, '_').slice(0, 80) || 'export';
-}
-
-// ── Minimal WebM muxer ────────────────────────────────────────────────────────
-// Implements the minimum EBML/Matroska structure for a valid video/webm file
-// with optional interleaved Opus audio.
-
-function muxWebM(
-  videoChunks: EncodedVideoChunk[],
-  audioChunks: EncodedAudioChunk[] | null,
-  videoCodecId: string,
-  width:     number,
-  height:    number,
-  frameRate: number,
-  duration:  number,
-  sampleRate: number,
-): Blob {
-  // ── EBML primitives ──────────────────────────────────────────────────────────
-
-  function u8(arr: number[]): Uint8Array { return new Uint8Array(arr); }
-
-  function concat(parts: (Uint8Array | number[])[]): Uint8Array {
-    const arrays = parts.map(p => p instanceof Uint8Array ? p : new Uint8Array(p));
-    const total  = arrays.reduce((s, a) => s + a.length, 0);
-    const out    = new Uint8Array(total);
-    let off = 0;
-    for (const a of arrays) { out.set(a, off); off += a.length; }
-    return out;
-  }
-
-  function vint(n: number): Uint8Array {
-    if (n < 0x7e) return u8([0x80 | n]);
-    if (n < 0x3ffe) return u8([0x40 | (n >> 8), n & 0xff]);
-    if (n < 0x1ffffe) return u8([0x20 | (n >> 16), (n >> 8) & 0xff, n & 0xff]);
-    if (n < 0x0ffffffe) return u8([0x10 | (n >> 24), (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
-    return u8([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-  }
-
-  const UNKNOWN_SIZE = u8([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-
-  function el(id: number[], data: Uint8Array): Uint8Array {
-    return concat([id, vint(data.length), data]);
-  }
-
-  function elUnknown(id: number[], data: Uint8Array): Uint8Array {
-    return concat([id, UNKNOWN_SIZE, data]);
-  }
-
-  function uint(n: number, bytes: number): Uint8Array {
-    const a = new Uint8Array(bytes);
-    for (let i = bytes - 1; i >= 0; i--) { a[i] = n & 0xff; n >>>= 8; }
-    return a;
-  }
-
-  function uintLE(n: number, bytes: number): Uint8Array {
-    const a = new Uint8Array(bytes);
-    for (let i = 0; i < bytes; i++) { a[i] = n & 0xff; n >>>= 8; }
-    return a;
-  }
-
-  function float64(n: number): Uint8Array {
-    const buf = new ArrayBuffer(8);
-    new DataView(buf).setFloat64(0, n, false);
-    return new Uint8Array(buf);
-  }
-
-  function str(s: string): Uint8Array { return new TextEncoder().encode(s); }
-
-  // ── EBML Header ──────────────────────────────────────────────────────────────
-  const ebmlHeader = el([0x1A, 0x45, 0xDF, 0xA3], concat([
-    el([0x42, 0x86], uint(1, 1)),
-    el([0x42, 0xF7], uint(1, 1)),
-    el([0x42, 0xF2], uint(4, 1)),
-    el([0x42, 0xF3], uint(8, 1)),
-    el([0x42, 0x82], str('webm')),
-    el([0x42, 0x87], uint(4, 1)),
-    el([0x42, 0x85], uint(2, 1)),
-  ]));
-
-  // ── Segment Info ─────────────────────────────────────────────────────────────
-  const info = el([0x15, 0x49, 0xA9, 0x66], concat([
-    el([0x2A, 0xD7, 0xB1], uint(1_000_000, 4)),
-    el([0x44, 0x89], float64(duration * 1000)),
-    el([0x4D, 0x80], str('morphit-exporter')),
-    el([0x57, 0x41], str('morphit-exporter')),
-  ]));
-
-  // ── Video TrackEntry ─────────────────────────────────────────────────────────
-  const videoTrackEntry = el([0xAE], concat([
-    el([0xD7], uint(1, 1)),
-    el([0x73, 0xC5], uint(1, 8)),
-    el([0x83], uint(1, 1)),
-    el([0x9C], uint(0, 1)),
-    el([0x86], str(videoCodecId)),
-    el([0xE0], concat([
-      el([0xB0], uint(width,  2)),
-      el([0xBA], uint(height, 2)),
-      el([0x23, 0x83, 0xE3], uint(Math.round(frameRate * 1000), 3)),
-    ])),
-  ]));
-
-  // ── Audio TrackEntry (Opus) ──────────────────────────────────────────────────
-  const hasAudio = audioChunks !== null && audioChunks.length > 0;
-
-  // OpusHead: magic(8) + ver(1) + channels(1) + pre-skip(2 LE) +
-  //           sampleRate(4 LE) + outputGain(2 LE) + mappingFamily(1) = 19 bytes
-  const opusHead = new Uint8Array(19);
-  opusHead.set(str('OpusHead'), 0);
-  opusHead[8]  = 1;
-  opusHead[9]  = 2;
-  opusHead.set(uintLE(312,        2), 10);
-  opusHead.set(uintLE(sampleRate, 4), 12);
-  opusHead.set(uintLE(0,          2), 16);
-  opusHead[18] = 0;
-
-  const audioTrackEntry = el([0xAE], concat([
-    el([0xD7], uint(2, 1)),
-    el([0x73, 0xC5], uint(2, 8)),
-    el([0x83], uint(2, 1)),
-    el([0x9C], uint(0, 1)),
-    el([0x86], str('A_OPUS')),
-    el([0x63, 0xA2], opusHead),
-    el([0x56, 0xAA], uint(6_500_000, 4)),   // CodecDelay in nanoseconds
-    el([0x56, 0xBB], uint(80_000_000, 4)),  // SeekPreRoll in nanoseconds
-    el([0xE1], concat([
-      el([0xB5], float64(sampleRate)),
-      el([0x9F], uint(2, 1)),
-    ])),
-  ]));
-
-  const tracks = el([0x16, 0x54, 0xAE, 0x6B],
-    hasAudio ? concat([videoTrackEntry, audioTrackEntry]) : videoTrackEntry,
-  );
-
-  // ── Interleave video + audio blocks by timestamp ──────────────────────────
-  type MediaBlock = { ms: number; isKey: boolean; trackVint: number; data: Uint8Array };
-
-  function toBlocks(
-    chunks: EncodedVideoChunk[] | EncodedAudioChunk[],
-    trackVint: number,
-  ): MediaBlock[] {
-    return (chunks as EncodedVideoChunk[]).map(chunk => {
-      const data = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(data);
-      return { ms: Math.round(chunk.timestamp / 1000), isKey: chunk.type === 'key', trackVint, data };
-    });
-  }
-
-  let allBlocks: MediaBlock[] = toBlocks(videoChunks, 0x81);
-  if (hasAudio) {
-    const audioBs = toBlocks(audioChunks!, 0x82);
-    // Merge two already-sorted arrays
-    const merged: MediaBlock[] = [];
-    let vi = 0, ai = 0;
-    while (vi < allBlocks.length || ai < audioBs.length) {
-      const vt = vi < allBlocks.length ? allBlocks[vi].ms : Infinity;
-      const at = ai < audioBs.length   ? audioBs[ai].ms  : Infinity;
-      merged.push(vt <= at ? allBlocks[vi++] : audioBs[ai++]);
-    }
-    allBlocks = merged;
-  }
-
-  // ── Build clusters ────────────────────────────────────────────────────────
-  const CLUSTER_DURATION_MS = 5000;
-  const clusterParts: Uint8Array[] = [];
-  let clusterStartMs = -1;
-  let clusterBlocks:  Uint8Array[] = [];
-
-  function flushCluster(): void {
-    if (clusterBlocks.length === 0) return;
-    const body = concat([
-      el([0xE7], uint(Math.max(0, clusterStartMs), 4)),
-      ...clusterBlocks,
-    ]);
-    clusterParts.push(elUnknown([0x1F, 0x43, 0xB6, 0x75], body));
-    clusterBlocks = [];
-    clusterStartMs = -1;
-  }
-
-  for (const { ms, isKey, trackVint, data } of allBlocks) {
-    // New cluster at start, or at a video keyframe after CLUSTER_DURATION_MS
-    if (clusterStartMs < 0 ||
-        (trackVint === 0x81 && isKey && ms - clusterStartMs >= CLUSTER_DURATION_MS)) {
-      flushCluster();
-      clusterStartMs = ms;
-    }
-
-    let relMs = ms - clusterStartMs;
-    if (relMs > 32767 || relMs < 0) {
-      flushCluster();
-      clusterStartMs = ms;
-      relMs = 0;
-    }
-
-    const flags  = (trackVint === 0x81 && isKey) ? 0x80 : 0x00;
-    const header = u8([trackVint, (relMs >> 8) & 0xff, relMs & 0xff, flags]);
-    clusterBlocks.push(el([0xA3], concat([header, data])));
-  }
-  flushCluster();
-
-  // ── Assemble ─────────────────────────────────────────────────────────────────
-  const segmentBody = concat([info, tracks, ...clusterParts]);
-  const segment     = elUnknown([0x18, 0x53, 0x80, 0x67], segmentBody);
-  return new Blob([concat([ebmlHeader, segment]) as unknown as BlobPart], { type: 'video/webm' });
 }

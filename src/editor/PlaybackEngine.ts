@@ -53,9 +53,6 @@ export class PlaybackEngine {
   // M7: store the wall-clock timestamp of the previous RAF tick
   private _lastTickTime: number | null = null;
 
-  // Track which video elements are already connected to the mixer
-  private _connectedDecoders = new Set<string>();
-
   // C1: guard against concurrent seekTo+play per clip ID
   private _decoderStarting = new Set<string>();
 
@@ -117,13 +114,7 @@ export class PlaybackEngine {
   pause(): void {
     if (this.state !== 'playing') return;
     this.cancelRAF();
-    for (const track of this.videoTracks()) {
-      for (const clip of track.clips) {
-        if (clipActiveAt(clip, this.currentTime)) {
-          this.decoders.get(clip.id)?.pause();
-        }
-      }
-    }
+    this.decoders.pauseAll();
     this.setState('paused');
   }
 
@@ -149,6 +140,7 @@ export class PlaybackEngine {
             decoder.ready
               .then(() => decoder.seekTo(srcTime))
               .then(() => { /* frame delivered via onFrame */ })
+              .catch(e => console.warn('[PlaybackEngine] seek failed:', e))
           );
         }
       }
@@ -178,7 +170,6 @@ export class PlaybackEngine {
     this.decoders.disposeAll();
     this.effectChain.dispose();
     this.mixer.dispose();
-    this._connectedDecoders.clear();
     this._decoderStarting.clear();
     this._registeredMixerTrackIds.clear();
   }
@@ -234,9 +225,16 @@ export class PlaybackEngine {
   // ── Decoder management ────────────────────────────────────────────────────
 
   private tickDecoders(): void {
+    // The sound comes from the clips on the audio tracks, like in the export. While a video
+    // clip and its audio clip are aligned, the video's element plays both. Other audio clips
+    // get an element of their own.
+    const audioClips = new Set(this.project.tracks.filter(t => t.kind === 'audio').flatMap(t => t.clips));
+
     for (const track of this.videoTracks()) {
       for (const clip of track.clips) {
         const active = clipActiveAt(clip, this.currentTime);
+        const partner = [...audioClips].find(a => playsTogether(a, clip));
+        if (partner) audioClips.delete(partner);
 
         if (active) {
           // M4 fix: only call getOrCreate for active clips
@@ -246,10 +244,9 @@ export class PlaybackEngine {
           // ClipDecoder construction; no need to await decoder.ready. Doing this
           // synchronously guarantees the Web Audio route is established before
           // the async seekTo+play chain below can start the video playing.
-          if (!this._connectedDecoders.has(clip.id)) {
-            this.mixer.connectVideoElement(decoder.videoElement, clip.trackId);
-            this._connectedDecoders.add(clip.id);
-          }
+          decoder.videoElement.muted = !partner;
+          if (partner) this.mixer.connectVideoElement(decoder.videoElement, partner.trackId);
+          if (clip.speed > 0) decoder.setPlaybackRate(clip.speed);
 
           // C1 fix: guard against concurrent seekTo+play per decoder
           if (!decoder.playing && !this._decoderStarting.has(clip.id)) {
@@ -269,6 +266,25 @@ export class PlaybackEngine {
           const decoder = this.decoders.get(clip.id);
           if (decoder?.playing) decoder.pause();
         }
+      }
+    }
+
+    for (const clip of audioClips) {
+      if (!clipActiveAt(clip, this.currentTime)) {
+        const decoder = this.decoders.get(clip.id);
+        if (decoder?.playing) decoder.pause();
+        continue;
+      }
+      const decoder = this.decoders.getOrCreate(clip.id, clip.sourceFile);
+      this.mixer.connectVideoElement(decoder.videoElement, clip.trackId);
+      if (clip.speed > 0) decoder.setPlaybackRate(clip.speed);
+      if (!decoder.playing && !this._decoderStarting.has(clip.id)) {
+        this._decoderStarting.add(clip.id);
+        decoder.ready.then(async () => {
+          if (this.state === 'playing') await decoder.playFrom(clipSourceTime(clip, this.currentTime));
+        }).catch(() => { /* ignore */ }).finally(() => {
+          this._decoderStarting.delete(clip.id);
+        });
       }
     }
   }
@@ -405,6 +421,7 @@ export class PlaybackEngine {
       this.mixer.setVolume(track.id, track.volume);
       this.mixer.setPan(track.id, track.pan);
       this.mixer.setMuted(track.id, track.muted);
+      this.mixer.setEQ(track.id, track.eq);
       this._registeredMixerTrackIds.add(track.id);
     }
 
@@ -419,6 +436,13 @@ export class PlaybackEngine {
     // L5 fix: apply solo state across all tracks
     this.mixer.applySolo(soloConfigs);
   }
+}
+
+/** Whether both clips show and play the same part of a file at the same time. */
+function playsTogether(a: Clip, b: Clip): boolean {
+  const same = (x: number, y: number) => Math.abs(x - y) < 0.01;
+  return a.sourceFile === b.sourceFile && a.speed === b.speed && same(a.timelineStart, b.timelineStart) &&
+    same(a.sourceStart, b.sourceStart) && same(a.sourceEnd, b.sourceEnd);
 }
 
 // ── Utility ────────────────────────────────────────────────────────────────────

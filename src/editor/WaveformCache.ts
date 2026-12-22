@@ -14,11 +14,13 @@ const PEAK_RESOLUTION = 2000;
 
 type DecodeState =
   | { status: 'pending' }
-  | { status: 'ready'; peaks: Float32Array }
+  | { status: 'ready'; peaks: Float32Array; duration: number }
   | { status: 'error' };
 
 export class WaveformCache {
   private _cache    = new Map<string, DecodeState>();
+  /** Shared by all clips of a file, e.g. after splitting. */
+  private _files    = new WeakMap<File, Promise<{ peaks: Float32Array; duration: number }>>();
   private _ctx: AudioContext | null = null;
 
   private getAudioContext(): AudioContext {
@@ -28,8 +30,15 @@ export class WaveformCache {
     return this._ctx;
   }
 
+  /** Length in seconds of the audio that the peaks cover. */
+  getDuration(clipId: string): number {
+    const entry = this._cache.get(clipId);
+    return entry?.status === 'ready' ? entry.duration : 0;
+  }
+
   /**
    * Return cached peak data for the given clip ID, or null if not yet decoded.
+   * The peaks cover the whole source file, not just the clip's part.
    */
   getPeaks(clipId: string): Float32Array | null {
     const entry = this._cache.get(clipId);
@@ -46,8 +55,10 @@ export class WaveformCache {
 
     this._cache.set(clipId, { status: 'pending' });
 
-    this._decode(clipId, file).then((peaks) => {
-      this._cache.set(clipId, { status: 'ready', peaks });
+    let decoding = this._files.get(file);
+    if (!decoding) this._files.set(file, decoding = this._decode(file));
+    decoding.then((result) => {
+      this._cache.set(clipId, { status: 'ready', ...result });
       onReady();
     }).catch(() => {
       this._cache.set(clipId, { status: 'error' });
@@ -72,8 +83,15 @@ export class WaveformCache {
 
   // ── Private: decode + compute peaks ─────────────────────────────────────────
 
-  private async _decode(clipId: string, file: File): Promise<Float32Array> {
-    void clipId;
+  private async _decode(file: File): Promise<{ peaks: Float32Array; duration: number }> {
+    // Streams the file. What mediabunny can't decode is left to the browser below.
+    try {
+      const { computeFilePeaks } = await import('./MediaFile.ts');
+      const result = await computeFilePeaks(file, PEAK_RESOLUTION);
+      if (result) return result;
+    } catch (e) {
+      console.warn('[WaveformCache] Streaming decode failed:', e);
+    }
 
     const audioCtx = this.getAudioContext();
 
@@ -88,7 +106,7 @@ export class WaveformCache {
       throw new Error('WaveformCache: audio decode failed');
     }
 
-    return this._computePeaks(audioBuffer);
+    return { peaks: this._computePeaks(audioBuffer), duration: audioBuffer.duration };
   }
 
   /**

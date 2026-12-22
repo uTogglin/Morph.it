@@ -6,12 +6,11 @@ import {
   createTrack,
   createClip,
   recomputeDuration,
-  cloneProject,
   clipTimelineDuration,
   PlaybackEngine,
   ColorGradingPanel,
   GraphEditorPanel,
-  Exporter,
+  openExportDialog,
   createTextTrack,
   createTextClip,
   textClipActiveAt,
@@ -43,7 +42,10 @@ export function showToast(message: string, durationMs = 5000): void {
 import { AudioTrackPanel } from './editor/AudioTrackPanel.ts';
 import { WaveformCache }   from './editor/WaveformCache.ts';
 import { ThumbnailCache }  from './editor/ThumbnailCache.ts';
+import { setPreviewFile } from './editor/ClipDecoder.ts';
+import { History }         from './editor/History.ts';
 
+import type { ExportSettings } from './editor/ExportDialog.ts';
 import type { TimelineRenderer }   from './editor/TimelineRenderer.ts';
 import type { TimelineController } from './editor/TimelineController.ts';
 
@@ -68,9 +70,7 @@ let textEditOverlay     : TextEditOverlay    | null = null;
 
 // ── History (undo/redo) ───────────────────────────────────────────────────────
 
-const HISTORY_MAX = 50;
-const historyStack: Project[] = [];
-let   historyIndex = -1;
+let history: History | null = null;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -87,22 +87,39 @@ function el<T extends HTMLElement>(id: string): T {
   return n as T;
 }
 
+interface MediaInfo { duration: number; hasVideo: boolean }
+
 /**
- * Probe the real duration of a media file without keeping a decoder alive.
- * Falls back to 60 s on error or non-finite duration.
+ * Probe a media file without keeping a decoder alive. Returns null if the
+ * browser can't decode it.
  */
-function probeMediaDuration(file: File): Promise<number> {
-  return new Promise((resolve) => {
+async function probeMedia(file: File): Promise<MediaInfo | null> {
+  const info = await new Promise<MediaInfo | null>((resolve) => {
     const url = URL.createObjectURL(file);
     const v   = document.createElement('video');
     v.preload = 'metadata';
     v.onloadedmetadata = () => {
+      resolve({ duration: v.duration, hasVideo: v.videoWidth > 0 });
+      v.removeAttribute('src');
+      v.load();
       URL.revokeObjectURL(url);
-      resolve(isFinite(v.duration) && v.duration > 0 ? v.duration : 60);
     };
-    v.onerror = () => { URL.revokeObjectURL(url); resolve(60); };
+    v.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
     v.src = url;
   });
+  if (info && isFinite(info.duration) && info.duration > 0) return info;
+
+  // Another container (e.g. MPEG-TS), or a recording without a duration
+  try {
+    const { probeWithMediabunny } = await import('./editor/MediaFile.ts');
+    const probed = await probeWithMediabunny(file, info !== null);
+    if (!probed) return null;
+    if (probed.preview !== file) setPreviewFile(file, probed.preview);
+    return probed;
+  } catch (e) {
+    console.warn('[editor] could not read', file.name, e);
+    return null;
+  }
 }
 
 /** Returns true when an input/select/textarea is focused (suppress shortcuts). */
@@ -118,6 +135,7 @@ export function initEditorPage(): void {
   initialized = true;
 
   project = createProject('Untitled Project');
+  history = new History(project);
 
   // ── DOM ─────────────────────────────────────────────────────────────────────
   const previewCanvas  = el<HTMLCanvasElement>('editor-preview-canvas');
@@ -185,12 +203,13 @@ export function initEditorPage(): void {
   // ── History helpers ───────────────────────────────────────────────────────
 
   function snapshot(): void {
-    if (!project) return;
-    historyStack.splice(historyIndex + 1);
-    historyStack.push(cloneProject(project));
-    if (historyStack.length > HISTORY_MAX) historyStack.shift();
-    historyIndex = historyStack.length - 1;
+    if (project) history?.commit(project);
   }
+
+  // Whatever was changed until the next click or focus change is one step, so that
+  // dragging a slider or typing doesn't add many. The panels rely on this.
+  document.addEventListener('pointerdown', snapshot, true);
+  document.addEventListener('focusin',     snapshot, true);
 
   function applyProject(p: Project): void {
     project = p;
@@ -203,23 +222,25 @@ export function initEditorPage(): void {
     refreshDuration();
     refreshTrackLabels();
     checkEmptyState();
+    // The panels still show objects of the previous state
+    const textClipId = selectedTextClipId;
+    graphEditor?.hide();
     updateInspector(selectedClipId);
+    selectedTextClipId = textClipId;
+    const textClip = getSelectedTextClip();
+    if (textClip) showTextInspector(textClip); else selectedTextClipId = null;
+    if (engine && !engine.playing) void engine.seekTo(engine.time);
   }
 
   function undo(): void {
-    if (historyIndex <= 0) return;
-    historyIndex--;
-    applyProject(cloneProject(historyStack[historyIndex]));
+    const previous = project && history?.undo(project);
+    if (previous) applyProject(previous);
   }
 
   function redo(): void {
-    if (historyIndex >= historyStack.length - 1) return;
-    historyIndex++;
-    applyProject(cloneProject(historyStack[historyIndex]));
+    const next = project && history?.redo(project);
+    if (next) applyProject(next);
   }
-
-  // ── Panel "dirty" guard ───────────────────────────────────────────────────
-  let panelDirty = false;
 
   // ── Inspector panels ─────────────────────────────────────────────────────
 
@@ -227,7 +248,9 @@ export function initEditorPage(): void {
   inspectorBody.appendChild(gradingContainer);
   gradingPanel = new ColorGradingPanel(gradingContainer, (clip: Clip) => {
     if (!project || !engine) return;
-    if (!panelDirty) { snapshot(); panelDirty = true; }
+    // The linked audio clip has no speed slider, so it follows its video clip
+    const linked = getClipAndTrack(clip.linkedClipId ?? null);
+    if (linked) linked.clip.speed = clip.speed;
     // Speed changes alter timeline layout — always recompute duration
     project.duration   = recomputeDuration(project);
     project.modifiedAt = Date.now();
@@ -236,6 +259,7 @@ export function initEditorPage(): void {
     if (tlRenderer) tlRenderer.setProject(project);
     tlRenderer?.render(engine.time);
     refreshDuration();
+    if (!engine.playing) void engine.seekTo(engine.time); // Show the change
   }, showToast, (clip: Clip, property: string) => {
     // onKeyframeSelect: open the graph editor for this property
     graphEditor?.show(clip, property);
@@ -245,7 +269,6 @@ export function initEditorPage(): void {
   inspectorBody.appendChild(audioContainer);
   audioPanel = new AudioTrackPanel(audioContainer, engine.audioMixer, (trackId: string) => {
     if (!project || !engine) return;
-    if (!panelDirty) { snapshot(); panelDirty = true; }
     project.modifiedAt = Date.now();
     engine.updateProject(project);
     void trackId;
@@ -295,7 +318,6 @@ export function initEditorPage(): void {
     textInspectorContainer,
     (clip: TextClip) => {
       if (!project || !engine) return;
-      if (!panelDirty) { snapshot(); panelDirty = true; }
       project.modifiedAt = Date.now();
       engine.updateProject(project);
       void engine.seekTo(engine.time);
@@ -369,7 +391,6 @@ export function initEditorPage(): void {
               if (clip) {
                 selectedTextClipId = clip.id;
                 selectedClipId = null;
-                panelDirty = false;
                 showTextInspector(clip);
                 return;
               }
@@ -447,7 +468,6 @@ export function initEditorPage(): void {
 
   function updateInspector(clipId: string | null): void {
     selectedClipId = clipId;
-    panelDirty = false;
 
     // Clear text selection when a non-text clip is selected
     selectedTextClipId = null;
@@ -510,8 +530,8 @@ export function initEditorPage(): void {
         const leftId  = crypto.randomUUID();
         const rightId = crypto.randomUUID();
 
-        const left: Clip  = { ...clip, id: leftId,  sourceEnd:   splitSourceTime, timelineStart: clip.timelineStart, linkedClipId: undefined };
-        const right: Clip = { ...clip, id: rightId, sourceStart: splitSourceTime, timelineStart: playhead,           linkedClipId: undefined };
+        const left: Clip  = { ...clip, id: leftId,  sourceEnd:   splitSourceTime, timelineStart: clip.timelineStart };
+        const right: Clip = { ...clip, id: rightId, sourceStart: splitSourceTime, timelineStart: playhead };
 
         newClips.push(left, right);
         splitMap.set(clip.id, [leftId, rightId]);
@@ -598,14 +618,23 @@ export function initEditorPage(): void {
   async function openFiles(files: FileList | null): Promise<void> {
     if (!files || files.length === 0 || !project || !engine) return;
 
+    // Browsers don't know the type of every media file (e.g. .mts), so try the unknown ones too
+    const candidates = Array.from(files).filter(f => !/^(image|text|font)\//.test(f.type));
+    const infos      = new Map<File, MediaInfo>();
+    const unreadable = Array.from(files).filter(f => !candidates.includes(f));
+    await Promise.all(candidates.map(async f => {
+      const info = await probeMedia(f);
+      if (info) infos.set(f, info); else unreadable.push(f);
+    }));
+    if (unreadable.length > 0) {
+      showToast(`This browser can't open ${unreadable.map(f => `"${f.name}"`).join(', ')}.`);
+    }
+    if (infos.size === 0) return;
+    const videoFiles  = candidates.filter(f => infos.get(f)?.hasVideo);
+    const audioFiles  = candidates.filter(f => infos.get(f)?.hasVideo === false);
+    const durationMap = new Map([...infos].map(([f, info]) => [f, info.duration]));
+
     snapshot();
-
-    const videoFiles = Array.from(files).filter(f => f.type.startsWith('video/'));
-    const audioFiles = Array.from(files).filter(f => f.type.startsWith('audio/'));
-    const allFiles   = [...videoFiles, ...audioFiles];
-
-    const durations   = await Promise.all(allFiles.map(probeMediaDuration));
-    const durationMap = new Map(allFiles.map((f, i) => [f, durations[i]]));
 
     let insertAt = project.duration;
 
@@ -683,9 +712,13 @@ export function initEditorPage(): void {
     refreshDuration();
     refreshTrackLabels();
     checkEmptyState();
+    // Show the first frame right away
+    if (!engine.playing) void engine.seekTo(engine.time);
   }
 
   // ── Export ────────────────────────────────────────────────────────────────
+
+  let exporting = false;
 
   function showExportProgress(show: boolean): void {
     exportProgress.classList.toggle('hidden', !show);
@@ -707,12 +740,31 @@ export function initEditorPage(): void {
       alert('Nothing to export — add some video clips first.');
       return;
     }
+    if (exporting) return;
+    exporting = true;
     engine.pause();
+    try {
+      let error: string | undefined;
+      do {
+        const settings = await openExportDialog(exportProgress.parentElement!, project, error);
+        if (!settings) return;
+        error = await exportWith(settings);
+      } while (error);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  /** Returns a message if the export failed. */
+  async function exportWith(settings: ExportSettings): Promise<string | undefined> {
+    if (!project) return;
     exportAbort = new AbortController();
     showExportProgress(true);
     updateExportProgress(0);
     try {
+      const { Exporter } = await import('./editor/Exporter.ts');
       const result = await Exporter.export(project, {
+        ...settings,
         signal: exportAbort.signal,
         onProgress: updateExportProgress,
         onWarning: showToast,
@@ -720,14 +772,16 @@ export function initEditorPage(): void {
       const url = URL.createObjectURL(result.blob);
       const a   = document.createElement('a');
       a.href = url; a.download = result.filename; a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 60_000); // Large downloads may start late
     } catch (err: unknown) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        alert(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+        console.error('[editor] export failed:', err);
+        return `Export failed: ${err instanceof Error ? err.message : String(err)}`;
       }
     } finally {
       exportAbort = null;
       showExportProgress(false);
+      syncPlayPauseButtons('paused');
     }
   }
 
@@ -815,8 +869,7 @@ export function initEditorPage(): void {
     thumbnailCache?.clear();
     project        = createProject('Untitled Project');
     selectedClipId = null;
-    historyStack.length = 0;
-    historyIndex   = -1;
+    history?.reset(project);
     engine = new PlaybackEngine(project, previewCanvas, {
       onTimeUpdate(time: number) {
         currentTimeEl.textContent = formatTime(time);
@@ -828,7 +881,6 @@ export function initEditorPage(): void {
     if (audioPanel) {
       audioPanel = new AudioTrackPanel(audioContainer, engine.audioMixer, (tid: string) => {
         if (!project || !engine) return;
-        if (!panelDirty) { snapshot(); panelDirty = true; }
         project.modifiedAt = Date.now();
         engine.updateProject(project);
         void tid;
@@ -1109,7 +1161,6 @@ export function initEditorPage(): void {
         if (clip) {
           selectedTextClipId = clip.id;
           selectedClipId = null; // deselect video/audio clips
-          panelDirty = false;
           showTextInspector(clip);
           return;
         }
@@ -1127,6 +1178,4 @@ export function initEditorPage(): void {
   syncPlayPauseButtons('idle');
   refreshDuration();
   checkEmptyState();
-  // Seed history with the clean initial state so the first user action can be undone.
-  snapshot();
 }

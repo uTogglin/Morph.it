@@ -9,6 +9,8 @@
 //   if (thumb) { /* draw */ }
 //   else cache.request(clip.id, clip.sourceFile, redrawCallback);
 
+import { previewFile } from './ClipDecoder.ts';
+
 /** Thumbnail dimensions (16:9 strip, fits nicely into a 60 px tall track). */
 const THUMB_W = 160;
 const THUMB_H = 90;
@@ -64,7 +66,7 @@ export class ThumbnailCache {
 
   private _extract(file: File): Promise<ImageBitmap> {
     return new Promise<ImageBitmap>((resolve, reject) => {
-      const url = URL.createObjectURL(file);
+      const url = URL.createObjectURL(previewFile(file));
       const v   = document.createElement('video');
       v.muted    = true;
       v.preload  = 'auto';
