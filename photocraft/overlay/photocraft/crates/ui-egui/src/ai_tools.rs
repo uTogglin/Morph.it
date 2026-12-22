@@ -7,7 +7,7 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::BlockingOverlay;
 use craft::ui::display::{Progress, Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamDialog, ParamKind, ParamLayout, ParamResult};

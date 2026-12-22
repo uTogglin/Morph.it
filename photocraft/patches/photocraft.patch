@@ -457,9 +457,18 @@ index 6cb562b..a127224 100644
          // The Keyboard Shortcuts dialog draws while its session is open.
          prefs_ui::show_shortcuts(self, ui);
 diff --git a/crates/ui-egui/src/canvas/document_windows.rs b/crates/ui-egui/src/canvas/document_windows.rs
-index 5dd5e12..0c99606 100644
+index 5dd5e12..555e2cf 100644
 --- a/crates/ui-egui/src/canvas/document_windows.rs
 +++ b/crates/ui-egui/src/canvas/document_windows.rs
+@@ -6,7 +6,7 @@ use craft::behavior::canvas::zoom::wrapped_canvas;
+ use craft::behavior::kurbo::Size;
+ use craft::host::target::WindowState;
+ use craft::ui::canvas::ToolHost;
+-use craft::ui::contract::{Show as _, ShowContainer as _, SizeLimits};
++use craft::ui::contract::{ShowContainer as _, SizeLimits};
+ use craft::ui::runtime::windows::{WindowAction, WindowHost};
+ use craft::ui::shell::{DocumentWindow, ScreenMode, Title, TitleBar, Wrapped};
+ use craft::ui::tabs::{DocumentTab, DocumentTabs};
 @@ -967,18 +967,12 @@ fn window_title_bar(ui: &mut egui::Ui, title: Title) -> Option<ShownBar> {
      let out = TitleBar::new().show_titled(
          ui,
