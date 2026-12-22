@@ -535,8 +535,9 @@
         <h3 class="sm-panel-title">Text & Speech</h3>
         <div class="sm-group">
           <span class="sm-label">Default Voice</span>
-          <select id="sm-tts-voice" class="sm-select">
-            <optgroup label="American English (Female)">
+          <select id="sm-tts-lang" class="sm-select" aria-label="Voice language"></select>
+          <select id="sm-tts-voice" class="sm-select" data-lang="sm-tts-lang" data-note="sm-tts-note" aria-label="Voice">
+            <optgroup label="Kokoro: American (Female)">
               <option value="af_heart">Heart</option>
               <option value="af_alloy">Alloy</option>
               <option value="af_aoede">Aoede</option>
@@ -549,7 +550,7 @@
               <option value="af_sarah">Sarah</option>
               <option value="af_sky">Sky</option>
             </optgroup>
-            <optgroup label="American English (Male)">
+            <optgroup label="Kokoro: American (Male)">
               <option value="am_adam">Adam</option>
               <option value="am_echo">Echo</option>
               <option value="am_eric">Eric</option>
@@ -560,19 +561,20 @@
               <option value="am_puck">Puck</option>
               <option value="am_santa">Santa</option>
             </optgroup>
-            <optgroup label="British English (Female)">
+            <optgroup label="Kokoro: British (Female)">
               <option value="bf_alice">Alice</option>
               <option value="bf_emma">Emma</option>
               <option value="bf_isabella">Isabella</option>
               <option value="bf_lily">Lily</option>
             </optgroup>
-            <optgroup label="British English (Male)">
+            <optgroup label="Kokoro: British (Male)">
               <option value="bm_daniel">Daniel</option>
               <option value="bm_fable">Fable</option>
               <option value="bm_george">George</option>
               <option value="bm_lewis">Lewis</option>
             </optgroup>
           </select>
+          <p id="sm-tts-note" class="sm-hint" hidden>May be slow on this device.</p>
         </div>
         <div class="sm-group">
           <span class="sm-label">Default Speed</span>
@@ -613,7 +615,7 @@
         </div>
         <div class="sm-group">
           <span class="sm-label">Processing</span>
-          <p class="sm-hint">TTS uses Kokoro 82M neural model (~92–330 MB). STT uses Whisper AI locally — model size depends on selection. Everything runs in-browser; no files leave your device.</p>
+          <p class="sm-hint">TTS uses Kokoro 82M (~92–330 MB) or Kitten TTS 2 (~10–100 MB). STT uses Whisper AI locally — model size depends on selection. Everything runs in-browser; no files leave your device.</p>
         </div>
       </div>
 
@@ -954,9 +956,13 @@
           <!-- Options row (voice + speed) -->
           <div class="speech-tts-options">
             <div class="speech-option-group">
-              <label class="speech-option-label">Voice</label>
-              <select id="speech-tts-voice" class="sm-select">
-                <optgroup label="American English (Female)">
+              <label class="speech-option-label" for="speech-tts-lang">Language</label>
+              <select id="speech-tts-lang" class="sm-select"></select>
+            </div>
+            <div class="speech-option-group">
+              <label class="speech-option-label" for="speech-tts-voice">Voice</label>
+              <select id="speech-tts-voice" class="sm-select" data-lang="speech-tts-lang" data-note="speech-tts-note">
+                <optgroup label="Kokoro: American (Female)">
                   <option value="af_heart">Heart</option>
                   <option value="af_alloy">Alloy</option>
                   <option value="af_aoede">Aoede</option>
@@ -969,7 +975,7 @@
                   <option value="af_sarah">Sarah</option>
                   <option value="af_sky">Sky</option>
                 </optgroup>
-                <optgroup label="American English (Male)">
+                <optgroup label="Kokoro: American (Male)">
                   <option value="am_adam">Adam</option>
                   <option value="am_echo">Echo</option>
                   <option value="am_eric">Eric</option>
@@ -980,19 +986,20 @@
                   <option value="am_puck">Puck</option>
                   <option value="am_santa">Santa</option>
                 </optgroup>
-                <optgroup label="British English (Female)">
+                <optgroup label="Kokoro: British (Female)">
                   <option value="bf_alice">Alice</option>
                   <option value="bf_emma">Emma</option>
                   <option value="bf_isabella">Isabella</option>
                   <option value="bf_lily">Lily</option>
                 </optgroup>
-                <optgroup label="British English (Male)">
+                <optgroup label="Kokoro: British (Male)">
                   <option value="bm_daniel">Daniel</option>
                   <option value="bm_fable">Fable</option>
                   <option value="bm_george">George</option>
                   <option value="bm_lewis">Lewis</option>
                 </optgroup>
               </select>
+              <span id="speech-tts-note" class="sm-hint" hidden>May be slow on this device.</span>
             </div>
             <div class="speech-option-group">
               <label class="speech-option-label">Speed</label>

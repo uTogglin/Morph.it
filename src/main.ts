@@ -15,6 +15,7 @@ import { generateSubtitles } from "./subtitle-generator.js";
 import { cachedFetch, requestPersistentStorage, showCachePrompt, clearModelCache, applyHfCachePolicy, getCacheStats, clearAllSiteData } from "./cached-fetch.js";
 import { cdnFetch } from "./cdn.js";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
+import { refreshVoices, savedVoice, showVoice } from "./tts-voices.ts";
 
 // ── In-app console log capture ─────────────────────────────────────────────
 interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
@@ -195,9 +196,7 @@ let compressQuality: CompressQuality = (() => {
 /** What to tell the user about the last compression run */
 let compressionNotes: CompressionNote[] = [];
 /** Default TTS voice */
-let ttsVoiceDefault: string = (() => {
-  try { return localStorage.getItem("convert-tts-voice") ?? "af_heart"; } catch { return "af_heart"; }
-})();
+let ttsVoiceDefault: string = savedVoice();
 
 /** Default TTS speed */
 let ttsSpeedDefault: string = (() => {
@@ -671,7 +670,7 @@ showCachePrompt();
 
 // ── Speech settings panel ───────────────────────────────────────────────────
 // Restore saved values into settings selects
-if (ui.smTtsVoice) ui.smTtsVoice.value = ttsVoiceDefault;
+if (ui.smTtsVoice) showVoice(ui.smTtsVoice, ttsVoiceDefault);
 if (ui.smTtsSpeed) { ui.smTtsSpeed.value = ttsSpeedDefault; if (ui.smTtsSpeedLabel) ui.smTtsSpeedLabel.textContent = `${parseFloat(ttsSpeedDefault).toFixed(1)}x`; }
 if (ui.smSttModel) ui.smSttModel.value = sttModelDefault;
 if (ui.smSttLanguage) ui.smSttLanguage.value = sttLanguageDefault;
@@ -680,7 +679,7 @@ ui.smTtsVoice?.addEventListener("change", () => {
   ttsVoiceDefault = ui.smTtsVoice.value;
   try { localStorage.setItem("convert-tts-voice", ttsVoiceDefault); } catch {}
   const el = document.getElementById("speech-tts-voice") as HTMLSelectElement | null;
-  if (el) el.value = ttsVoiceDefault;
+  if (el) showVoice(el, ttsVoiceDefault);
 });
 ui.smTtsSpeed?.addEventListener("input", () => {
   ttsSpeedDefault = ui.smTtsSpeed.value;
@@ -2016,6 +2015,7 @@ if (ui.aiDeviceSelect) {
   try { const saved = localStorage.getItem("convert-ai-device"); if (saved) ui.aiDeviceSelect.value = saved; } catch {}
   ui.aiDeviceSelect.addEventListener("change", () => {
     try { localStorage.setItem("convert-ai-device", ui.aiDeviceSelect.value); } catch {}
+    refreshVoices();
   });
 }
 

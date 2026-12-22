@@ -1,6 +1,10 @@
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload } from "./cdn.ts";
 import { getCachePref } from "./cached-fetch.ts";
+import { speakKitten, stopKitten } from "./kitten-tts.ts";
+import { parseKittenVoice, savedVoice, showVoice } from "./tts-voices.ts";
+
+export { savedVoice };
 import {
   PLAY_SVG, PAUSE_SVG,
   formatTime, buildWordSpans, buildTimings, chunkTextForTTS,
@@ -168,6 +172,36 @@ export async function getKokoro(onProgress?: (pct: number, msg: string) => void)
   if (!kokoroInitPromise) kokoroProgressCb = onProgress ?? null;
   await ensureKokoro();
   return kokoroProxy;
+}
+
+// Together the two engines take over 3 GB, so only one is ever loaded: calls
+// take turns, and each unloads the other engine first.
+const TTS_IDLE_MS = 3 * 60_000;
+let ttsTurn: Promise<unknown> = Promise.resolve();
+let ttsIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+const stopKokoro = () => dropKokoroWorker(new Error("The speech model was unloaded"));
+
+/** The engine that speaks `voice`: Kokoro for English, Kitten for the rest. */
+export async function getTts(voice: string, onProgress?: (pct: number, msg: string) => void): Promise<any> {
+  const kitten = parseKittenVoice(voice);
+  const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
+    const result = ttsTurn.then(async () => {
+      clearTimeout(ttsIdleTimer);
+      if (kitten) stopKokoro(); else stopKitten();
+      try { return await run(); } finally {
+        ttsIdleTimer = setTimeout(() => { stopKokoro(); stopKitten(); }, TTS_IDLE_MS);
+      }
+    });
+    ttsTurn = result.catch(() => {});
+    return result;
+  };
+  if (kitten) await inTurn(() => speakKitten("", kitten, 1, onProgress));
+  else await inTurn(() => getKokoro(onProgress));
+  return {
+    generate: (text: string, opts: { voice: string; speed: number }) =>
+      inTurn(() => kitten ? speakKitten(text, kitten, opts.speed, onProgress) : kokoroProxy.generate(text, opts)),
+  };
 }
 
 // ── Spoken-weight: estimate how long TTS takes to say a word ────────────────
@@ -357,8 +391,7 @@ export function initSpeechTool() {
 
   // ── Apply saved defaults from settings panel ───────────────────────────
   try {
-    const savedVoice = localStorage.getItem("convert-tts-voice");
-    if (savedVoice) ttsVoice.value = savedVoice;
+    showVoice(ttsVoice, savedVoice());
 
     const savedSpeed = localStorage.getItem("convert-tts-speed");
     if (savedSpeed) {
@@ -385,7 +418,7 @@ export function initSpeechTool() {
   ttsVoice.addEventListener("change", () => {
     try { localStorage.setItem("convert-tts-voice", ttsVoice.value); } catch {}
     const smVoice = document.getElementById("sm-tts-voice") as HTMLSelectElement | null;
-    if (smVoice) smVoice.value = ttsVoice.value;
+    if (smVoice) showVoice(smVoice, ttsVoice.value);
   });
   ttsSpeed.addEventListener("input", () => {
     try { localStorage.setItem("convert-tts-speed", ttsSpeed.value); } catch {}
@@ -529,12 +562,13 @@ export function initSpeechTool() {
     generateBtn.classList.add("disabled");
     ttsProgress.classList.remove("hidden");
     ttsProgressFill.style.width = "0%";
-    ttsProgressText.textContent = "Loading Kokoro TTS model...";
+    ttsProgressText.textContent = "Loading voice...";
     freezeWarning.classList.add("hidden");
     ttsOverlay.classList.add("hidden");
 
     try {
-      const tts = await getKokoro((pct, msg) => {
+      const voice = ttsVoice.value;
+      const tts = await getTts(voice, (pct, msg) => {
         ttsProgressFill.style.width = `${Math.round(pct * 0.5)}%`;
         ttsProgressText.textContent = msg;
       });
@@ -542,7 +576,6 @@ export function initSpeechTool() {
       ttsProgressText.textContent = "Generating speech...";
       ttsProgressFill.style.width = "55%";
 
-      const voice = ttsVoice.value;
       const speed = parseFloat(ttsSpeed.value);
 
       // Use streaming to handle long text — collect all chunks
@@ -550,7 +583,7 @@ export function initSpeechTool() {
       const chunkMeta: Array<{ text: string; samples: number }> = [];
       let sampleRate = 24000;
 
-      console.log("[Kokoro TTS] Starting generation...", { voice, speed, textLength: text.length });
+      console.log("[TTS] Starting generation...", { voice, speed, textLength: text.length });
 
       // Split text into model-sized chunks for generate() (stream() hangs on
       // WebGPU, so we chunk manually). chunkTextForTTS also hard-splits any
@@ -560,11 +593,11 @@ export function initSpeechTool() {
       // Build word display from chunks (same source as buildTimings)
       const wordSpans = buildWordSpans(wordDisplay, chunks);
 
-      console.log(`[Kokoro TTS] Split into ${chunks.length} chunk(s)`);
+      console.log(`[TTS] Split into ${chunks.length} chunk(s)`);
 
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
-        console.log(`[Kokoro TTS] Generating chunk ${i + 1}/${chunks.length}: "${chunk.substring(0, 50)}..."`);
+        console.log(`[TTS] Generating chunk ${i + 1}/${chunks.length}: "${chunk.substring(0, 50)}..."`);
         ttsProgressText.textContent = chunks.length > 1
           ? `Generating speech (${i + 1}/${chunks.length})...`
           : "Generating speech (this may take a moment)...";
@@ -575,7 +608,7 @@ export function initSpeechTool() {
         try {
           result = await tts.generate(chunk, { voice, speed });
         } catch (genErr: any) {
-          console.error(`[Kokoro TTS] generate() failed:`, genErr);
+          console.error(`[TTS] generate() failed:`, genErr);
           throw new Error(`Generation failed: ${genErr?.message || genErr}`);
         }
         const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
@@ -585,7 +618,7 @@ export function initSpeechTool() {
         // so result.data should work. Fall back to .audio if needed.
         const data: Float32Array = result?.data ?? result?.audio;
         if (!data || !(data instanceof Float32Array) || data.length === 0) {
-          console.error("[Kokoro TTS] No audio data from result:", result, {
+          console.error("[TTS] No audio data from result:", result, {
             keys: result ? Object.getOwnPropertyNames(result) : [],
             proto: result ? Object.getOwnPropertyNames(Object.getPrototypeOf(result)) : [],
           });
@@ -594,9 +627,9 @@ export function initSpeechTool() {
         sampleRate = result.sampling_rate || 24000;
         audioChunks.push(data);
         chunkMeta.push({ text: chunk, samples: data.length });
-        console.log(`[Kokoro TTS] Chunk ${i + 1} done in ${elapsed}s: ${data.length} samples`);
+        console.log(`[TTS] Chunk ${i + 1} done in ${elapsed}s: ${data.length} samples`);
       }
-      console.log("[Kokoro TTS] All chunks generated");
+      console.log("[TTS] All chunks generated");
 
       ttsProgressFill.style.width = "94%";
       ttsProgressText.textContent = "Encoding audio...";

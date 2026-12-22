@@ -130,7 +130,7 @@ Trim, crop, merge, and manage audio with a 5-band parametric EQ. Extract, burn, 
 ### Text & Speech
 > **Neural TTS** and **Whisper STT**
 
-28 neural voices (Kokoro 82M) across American and British accents with speed control and fullscreen read-aloud mode. Speech-to-text with 4 Whisper model sizes and word-level timestamps.
+English voices (Kokoro 82M and Kitten TTS 2) and voices for 14 more languages (Kitten TTS 2), with speed control and fullscreen read-aloud mode. Speech-to-text with 4 Whisper model sizes and word-level timestamps.
 
 </td>
 <td width="50%" valign="top">
@@ -260,7 +260,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 | **Images** | ImageMagick WASM |
 | **Documents** | Pandoc |
 | **OCR** | [PP-OCRv6 Small](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (Apache-2.0), Tesseract.js for Russian, Korean, Arabic and Hindi |
-| **Text-to-Speech** | Kokoro TTS (82M params) |
+| **Text-to-Speech** | Kokoro TTS (English), Kitten TTS 2 Mini and Pico (English and 14 other languages, Apache-2.0), phonemes from eSpeak NG (GPL-3.0-or-later) and misaki-js (Apache-2.0) |
 | **Speech-to-Text** | Whisper via Transformers.js |
 | **Summarization** | DistilBART / BART via Transformers.js |
 | **Background Removal** | BiRefNet and BiRefNet-lite (MIT), with RMBG-1.4 as the fallback for phones, CPUs and weaker GPUs (weights licensed for non-commercial use only), via ONNX Runtime Web |

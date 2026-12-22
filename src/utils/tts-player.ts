@@ -42,7 +42,7 @@ export function formatTime(sec: number): string {
  * back incompletely.
  */
 export function chunkTextForTTS(text: string, maxLen = 300): string[] {
-  const sentences = text.match(/.*?[.!?]+\s*|.+$/gs) || [text];
+  const sentences = text.match(/.*?[.!?।॥]+\s*|.+$/gs) || [text];
   const chunks: string[] = [];
   let cur = "";
   const flush = () => { const t = cur.trim(); if (t) chunks.push(t); cur = ""; };

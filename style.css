@@ -2962,6 +2962,7 @@ body[data-tool="quick-image"] #convert-button { display: none !important; }
   text-transform: uppercase;
   letter-spacing: 0.6px;
 }
+#sm-tts-lang { margin-bottom: 8px; }
 .speech-speed-row {
   display: flex;
   align-items: center;

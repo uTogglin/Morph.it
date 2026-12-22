@@ -1,4 +1,4 @@
-import { getKokoro, encodeWavFromChunks } from "./speech-tool.js";
+import { getTts, savedVoice, encodeWavFromChunks } from "./speech-tool.js";
 import { chooseEngine, recognizeText } from "./ocr/index.ts";
 import { openPdf } from "./utils/pdfjs.ts";
 import {
@@ -295,11 +295,12 @@ export function initOcrTool() {
     readAloudBtn.classList.add("disabled");
     ttsProgress.classList.remove("hidden");
     ttsProgressFill.style.width = "0%";
-    ttsProgressText.textContent = "Loading Kokoro TTS model...";
+    ttsProgressText.textContent = "Loading voice...";
     ttsFreezeWarn.classList.add("hidden");
 
     try {
-      const tts = await getKokoro((pct, msg) => {
+      const voice = savedVoice();
+      const tts = await getTts(voice, (pct, msg) => {
         ttsProgressFill.style.width = `${Math.round(pct * 0.6)}%`;
         ttsProgressText.textContent = msg;
       });
@@ -307,7 +308,6 @@ export function initOcrTool() {
       ttsProgressText.textContent = "Generating speech...";
       ttsProgressFill.style.width = "65%";
 
-      const voice = (() => { try { return localStorage.getItem("convert-tts-voice") ?? "af_heart"; } catch { return "af_heart"; } })();
       const speed = (() => { try { return parseFloat(localStorage.getItem("convert-tts-speed") ?? "1"); } catch { return 1; } })();
 
       const audioChunks: Float32Array[] = [];
