@@ -1,43 +1,38 @@
-// ── Editor Page bootstrap ──────────────────────────────────────────────────────
-// Call initEditorPage() from main.ts when navigating to the editor page.
-// Connects the project, the engine, the timeline and the panels; what they do is in
-// src/editor.
+// ── Editor page ────────────────────────────────────────────────────────────────
+// Connects the project, the engine, the timeline, the preview and the panels. What they do is
+// in src/editor, their looks in src/pages/video.
 
-import './editor/video-editor.css';
+import type { Page } from './app/shell.ts';
+import { triggerDownload } from './app/files.ts';
+import { initStart } from './ui/kit.ts';
+import { icon } from './pages/video/icons.ts';
 import { createProject, recomputeDuration, type Clip, type Project } from './editor/types.ts';
-import type { TextClip } from './editor/TextClip.ts';
 import { PlaybackEngine, type EngineState } from './editor/PlaybackEngine.ts';
-import { ColorGradingPanel } from './editor/ColorGradingPanel.ts';
-import { AudioTrackPanel } from './editor/AudioTrackPanel.ts';
-import { TextInspectorPanel } from './editor/TextInspectorPanel.ts';
 import { TextEditOverlay } from './editor/TextEditOverlay.ts';
 import { WaveformCache } from './editor/WaveformCache.ts';
 import { Filmstrip } from './editor/Filmstrip.ts';
 import { History } from './editor/History.ts';
-import { openExportDialog, type ExportSettings } from './editor/ExportDialog.ts';
-import { clipsOf, keyframeTime, layersAt } from './editor/Compositor.ts';
+import { exportVideo } from './editor/ExportDialog.ts';
+import { matchMedia as fileFor, projectFileName, readProject, writeProject, type OpenedProject } from './editor/ProjectFile.ts';
+import { clipsOf, layersAt } from './editor/Compositor.ts';
 import {
   addDefaultTracks, addTrack, closeGaps, duplicateItem, findClip, findItem, isEmpty, isText, itemEnd, mainTrack, partnerOf,
-  removeItems, removeTrack, setSpeed, settle, splitItems, toggleMarker, markerAt, type Item, type RowKind,
+  removeItems, removeTrack, splitItems, toggleMarker, markerAt, type Item, type RowKind,
 } from './editor/TimelineEdits.ts';
 import { appendMedia, probeMedia } from './editor/ImportMedia.ts';
 import { Timeline } from './editor/timeline/Timeline.ts';
 import { trackToggles } from './editor/timeline/TrackHeaders.ts';
 import { MAX_ZOOM, MIN_ZOOM } from './editor/timeline/TimelineLayout.ts';
-import type { Editor, MediaItem, ToolId } from './editor/ui/Editor.ts';
-import { icon, type IconName } from './editor/ui/Icons.ts';
-import { fill } from './editor/ui/Dom.ts';
-import { closeMenu, openMenu, type MenuItem } from './editor/ui/Menu.ts';
-import { initNotices, showToast } from './editor/ui/Notices.ts';
+import type { Editor, MediaItem } from './editor/ui/Editor.ts';
+import { closeMenu, confirmPopup, isPhone, menuOpen, openMenu, popup, type MenuEntry, type MenuItem } from './editor/ui/Menu.ts';
+import { showNotices, showToast } from './editor/ui/Notices.ts';
+import { CROP_TAB, Panel } from './editor/ui/Panel.ts';
 import { PreviewBar } from './editor/ui/PreviewBar.ts';
 import { initPreviewText } from './editor/ui/PreviewText.ts';
-import { SidePanel } from './editor/ui/SidePanel.ts';
 import { Stage } from './editor/ui/Stage.ts';
-import { TilePictures } from './editor/ui/Tiles.ts';
-import { goHome } from './app/shell.ts';
-import { addToAllCuts } from './editor/ui/tools/Library.ts';
-import { turn } from './editor/ui/tools/Picture.ts';
+import { TilePictures, redrawTiles } from './editor/ui/Tiles.ts';
 import { detach } from './editor/ui/tools/Sound.ts';
+import { loadFont } from './editor/ui/tools/Words.ts';
 
 export { showToast };
 
@@ -47,23 +42,25 @@ function el<T extends HTMLElement>(id: string): T {
   return n as T;
 }
 
-const two = (n: number) => String(n).padStart(2, '0');
+/** What the list of shortcuts says. `[Key]` is drawn as a key. */
+const KEYS: [string, string][] = [
+  ['Play or pause', '[Space]'], ['Split at the playhead', '[S]'], ['Delete the chosen clips', '[Delete] or [Backspace]'],
+  ['One frame back or on', '[←] [→]'], ['Ten frames back or on', '[Shift] [←] [→]'], ['Start or end', '[Home] [End]'],
+  ['Clip before or after', '[↑] [↓]'], ['Undo', '[Ctrl] [Z]'], ['Redo', '[Ctrl] [Y]'], ['Duplicate the clip', '[Ctrl] [D]'],
+  ['Add or remove a marker', '[M]'], ['Show this list', '[?]'],
+];
+const MOUSE: [string, string][] = [
+  ['Go to a moment', 'Click the timeline'], ['Choose several clips', '[Shift] and click'], ['Clip options', 'Double-click'],
+  ['Clip menu', 'Right-click'], ['Shorten a clip', 'Drag its edge'], ['Move a clip', 'Drag it, also to another track'],
+  ['New track', 'Drag past the last track'], ['Zoom', '[Ctrl] and wheel'], ['Move left and right', 'Wheel'], ['Move up and down', '[Shift] and wheel'],
+];
 
-let initialized = false;
 let current: Editor | null = null;
 /** The open editor, for tests. */
 export const getEditor = (): Editor | null => current;
 
-export function initEditorPage(): void {
-  if (initialized) return;
-  initialized = true;
-
+export function initEditorPage(): Page {
   const page = el('editor-page');
-  for (const b of page.querySelectorAll<HTMLElement>('[data-icon]')) {
-    b.insertAdjacentHTML('afterbegin', icon(b.dataset.icon as IconName));
-    (b as HTMLButtonElement).type = 'button';
-    if (b.title && !b.hasAttribute('aria-label') && !b.textContent?.trim()) b.setAttribute('aria-label', b.title.replace(/ \(.*\)$/, ''));
-  }
 
   // ── State ───────────────────────────────────────────────────────────────────
   let project: Project = createProject('Untitled Project');
@@ -71,7 +68,6 @@ export function initEditorPage(): void {
   const history = new History(project);
   let engine!: PlaybackEngine;
   let exporting = false;
-  let exportAbort: AbortController | null = null;
   const media: MediaItem[] = [];
 
   // ── DOM ─────────────────────────────────────────────────────────────────────
@@ -79,19 +75,17 @@ export function initEditorPage(): void {
   const previewArea    = previewCanvas.closest('.editor-preview-canvas-area') as HTMLElement;
   const timelineCanvas = el<HTMLCanvasElement>('editor-timeline-canvas');
   const fileInput      = el<HTMLInputElement>('editor-file-input');
-  const inspectorBody  = el('editor-inspector-body');
-  const exportProgress = el('editor-export-progress');
+  const projectInput   = el<HTMLInputElement>('ve-project-input');
   const exportBtn      = el<HTMLButtonElement>('editor-export-btn');
-  const keybindsModal  = el('editor-keybinds-modal');
   const scale          = el<HTMLInputElement>('ve-scale');
 
   // ── Pictures and waveforms ──────────────────────────────────────────────────
   const waves = new WaveformCache();
   const strips = new Filmstrip(() => {
     timeline.draw();
-    if (pictures.arrived()) panel.refresh();
+    if (pictures.arrived()) redrawTiles();
   });
-  const pictures = new TilePictures(strips, () => panel.refresh());
+  const pictures = new TilePictures(strips);
 
   // ── Engine ──────────────────────────────────────────────────────────────────
 
@@ -100,16 +94,15 @@ export function initEditorPage(): void {
       onTimeUpdate(time) {
         bar.setTime(time);
         timeline.setPlayhead(time, engine.playing);
-        const clip = editor.clip;
-        if (clip) inspectors.grading.panel.updatePlayheadTime(keyframeTime(clip, time));
         panel.update();
+        text.update();
         updateMarkerButton();
+        rest();
       },
       onEnded: () => stateChanged('paused'),
       onStateChange: stateChanged,
       onWarning: showToast,
     });
-    inspectors.audio.panel = new AudioTrackPanel(inspectors.audio.element, engine.audioMixer, () => { editor.live(); });
   }
 
   function stateChanged(state: EngineState): void {
@@ -117,35 +110,19 @@ export function initEditorPage(): void {
     strips.paused = state === 'playing';
     bar.setState(state, exporting);
     panel.update();
+    text.update();
+    rest();
     if (engine?.view) engine.refresh();
   }
 
-  // ── The original panels ─────────────────────────────────────────────────────
-
-  const place = () => {
-    const element = document.createElement('div');
-    element.className = 've-inspector';
-    element.hidden = true;
-    inspectorBody.append(element);
-    return element;
-  };
-  const gradingPlace = place(), audioPlace = place(), textPlace = place();
-  const inspectors = {
-    grading: { element: gradingPlace, panel: new ColorGradingPanel(gradingPlace, () => editor.live(), showToast, () => {}) },
-    audio: { element: audioPlace, panel: null as unknown as AudioTrackPanel },
-    text: { element: textPlace, panel: new TextInspectorPanel(textPlace, () => editor.live(), project.width) },
-  };
-  inspectors.grading.panel.onSpeed = (clip, speed) => { setSpeed(project, clip, speed); settle(project); };
-
-  function showInspected(): void {
-    const { clip, text, soundClip } = editor;
-    inspectors.grading.panel.render(clip, 'video');
-    if (clip) inspectors.grading.panel.updatePlayheadTime(keyframeTime(clip, engine.time));
-    if (text) inspectors.text.panel.show(text); else inspectors.text.panel.hide();
-    inspectors.audio.panel.render(findItem(project, soundClip?.id ?? (clip && partnerOf(project, clip)?.id))?.track ?? null);
+  /** Once the playhead rests, the previews show what is there. */
+  let resting: ReturnType<typeof setTimeout> | undefined;
+  function rest(): void {
+    clearTimeout(resting);
+    if (engine && !engine.playing) resting = setTimeout(() => { if (pictures.setMoment(engine.time)) redrawTiles(); }, 350);
   }
 
-  // ── What the tools can do ───────────────────────────────────────────────────
+  // ── What the panels can do ──────────────────────────────────────────────────
 
   function selected(): Item[] {
     return [...timeline.state.selection].flatMap(id => findItem(project, id)?.item ?? []);
@@ -161,19 +138,26 @@ export function initEditorPage(): void {
     get engine() { return engine; },
     get timeline() { return timeline; },
     get stage() { return stage; },
-    strips, pictures, media, inspectors,
+    strips, waves, pictures, media,
+    get item() {
+      const items = selected();
+      return items.length === 1 ? items[0] : null;
+    },
     get clip() { return single('video'); },
     get soundClip() { return single('audio'); },
     get text() {
-      const items = selected();
-      return items.length === 1 && isText(items[0]) ? items[0] : null;
+      const { item } = this;
+      return item && isText(item) ? item : null;
+    },
+    get shown() {
+      const { clip } = this;
+      if (clip || timeline.state.selection.size > 0) return clip;
+      return clipsOf(layersAt(project, Math.max(0, Math.min(engine.time, project.duration - 0.001)))).at(-1) ?? null;
     },
     target() {
-      const clip = this.clip;
-      if (clip || timeline.state.selection.size > 0) return clip;
-      const visible = clipsOf(layersAt(project, engine.time)).at(-1);
-      if (visible) timeline.select([visible.id]);
-      return visible ?? null;
+      const { shown } = this;
+      if (shown && shown !== this.clip) timeline.select([shown.id]);
+      return shown;
     },
     commit() { history.commit(project); },
     edit(change) {
@@ -185,9 +169,10 @@ export function initEditorPage(): void {
     live() { changed(true); },
     select(id) { timeline.select(id ? [id] : []); },
     seek(time) { void engine.seekTo(Math.max(0, Math.min(project.duration, time))); },
-    notify: showToast,
-    openTool(id, tab) { panel.open(id, tab); },
-    refreshTool() { panel.refresh(); },
+    notify: message => showToast(message),
+    open(rail, tab) { panel.open(rail, tab); },
+    options(tab) { panel.options(tab); },
+    refresh() { panel.refresh(); },
     sizeOf(clip) {
       const known = media.find(m => m.file === clip.sourceFile);
       if (known?.width && known.height) return { width: known.width, height: known.height };
@@ -213,15 +198,23 @@ export function initEditorPage(): void {
     project.modifiedAt = Date.now();
     engine.updateProject(project);
     timeline.update();
-    refreshProject();
+    showProject();
     if (engine.time > project.duration) void engine.seekTo(project.duration);
     else engine.refresh();
+    text.update();
     clearTimeout(buttonsTimer);
     if (live) { buttonsTimer = setTimeout(updateButtons, 150); return; }
     timeline.setProject(project);
-    showInspected();
     panel.refresh();
     updateButtons();
+  }
+
+  /** The parts that depend on whether there is anything yet. */
+  function showProject(): void {
+    const empty = isEmpty(project);
+    page.classList.toggle('empty', empty && media.length === 0);
+    stage.element.classList.toggle('no', empty);
+    bar.update();
   }
 
   /** Shows another version of the project, after undo and redo. */
@@ -231,21 +224,17 @@ export function initEditorPage(): void {
     timeline.setProject(project);
     changed(false);
   }
-  function undo(): void {
+  function step(to: 'undo' | 'redo'): void {
     if (exporting) return;
     timeline.cancel();
-    const previous = history.undo(project);
-    if (previous) applyProject(previous);
+    const other = history[to](project);
+    if (other) applyProject(other);
   }
-  function redo(): void {
-    if (exporting) return;
-    timeline.cancel();
-    const next = history.redo(project);
-    if (next) applyProject(next);
-  }
+  const undo = () => step('undo'), redo = () => step('redo');
 
   // Whatever was changed until the next click or focus change is one step, so that
   // dragging a slider or typing doesn't add many. The panels rely on this.
+  const hidden = () => page.classList.contains('hidden');
   const snapshot = () => { if (!hidden()) history.commit(project); };
   document.addEventListener('pointerdown', snapshot, true);
   document.addEventListener('focusin',     snapshot, true);
@@ -257,144 +246,120 @@ export function initEditorPage(): void {
     commit: () => history.commit(project),
     changed,
     selectionChanged() {
-      const { text } = editor;
-      if (text && panel.tool === 'titles' && !text.shape) panel.open('titles', 1);
-      if (text?.shape && panel.tool === 'titles') panel.open('stickers', 1);
-      showInspected();
-      panel.refresh();
+      panel.selectionChanged();
+      text.update();
       updateButtons();
       const items = selected();
       el('ve-status').textContent = items.length === 1 ? `${nameOf(items[0])} selected` : items.length ? `${items.length} clips selected` : '';
     },
     openMenu: (x, y, item, time) => openMenu({ x, y }, item ? itemMenu(item) : timelineMenu(time)),
     openTrackMenu(anchor, track) {
-      const main = track === mainTrack(project);
+      const main = track === mainTrack(project), sound = track.kind !== 'text';
       openMenu(anchor, [
-        ...trackToggles(project, track, main).map((t): MenuItem => ({ label: t.labels[t.on ? 0 : 1], run: () => editor.edit(t.run) })),
+        ...trackToggles(project, track).map((t): MenuItem => ({ label: t.labels[t.on ? 0 : 1], run: () => editor.edit(t.run) })),
+        ...(main ? [] : [{
+          label: track.unlinked ? 'Move along with the main track' : 'Let it stay when the main track moves',
+          run: () => editor.edit(() => { track.unlinked = !track.unlinked; }),
+        }]),
         '-',
-        ...(track.kind === 'text' ? [] : [
-          { label: 'Volume and equalizer', run: () => { const c = track.clips[0]; if (c) timeline.select([c.id]); panel.open('mixer'); } },
+        ...(sound ? [
+          { label: 'Volume and equaliser', run: () => { const c = track.clips[0]; if (c) timeline.select([c.id]); panel.open('sound'); } },
           { label: 'Close gaps', disabled: track.clips.length === 0, run: () => editor.edit(() => closeGaps(project, track)) },
-        ]),
+        ] : []),
         { label: 'Delete track', disabled: main, run: () => editor.edit(() => { removeTrack(project, track); }) },
       ]);
     },
-    openItem(item) {
-      if (isText(item)) panel.open(item.shape ? 'stickers' : 'titles', 1);
-      else openTool(editor.soundClip ? 'volume' : 'properties');
-    },
-    openTransition: () => openTool('transitions'),
+    openAddMenu: anchor => openMenu(anchor, trackItems()),
+    openItem: () => panel.options(0),
+    openTransition: () => panel.open('moves', 0),
     zoomChanged: showScale,
   });
 
   const nameOf = (item: Item) => isText(item) ? item.content : item.sourceFile.name;
 
-  function itemMenu(item: Item): (MenuItem | '-')[] {
+  function itemMenu(item: Item): MenuEntry[] {
     const clip = isText(item) ? null : item;
-    const track = findItem(project, item.id)?.track;
+    const track = findItem(project, item.id)?.track, video = track?.kind === 'video';
     return [
       { label: 'Split at the playhead', key: 'S', disabled: !canSplit(), run: split },
       { label: 'Duplicate', key: 'Ctrl+D', run: duplicate },
       { label: 'Delete', key: 'Del', run: remove },
       '-',
-      ...(clip && track?.kind === 'video' ? [
-        { label: 'Detach sound', disabled: !partnerOf(project, clip), run: () => detach(editor) },
-      ] : []),
+      ...(clip && video ? [{ label: 'Detach sound', disabled: !partnerOf(project, clip), run: () => detach(editor) }] : []),
       ...(clip && track ? [{ label: 'Close gaps', run: () => editor.edit(() => closeGaps(project, track)) }] : []),
-      { label: isText(item) ? (item.shape ? 'Edit sticker' : 'Edit title') : 'Clip properties', run: () => {
-        if (isText(item)) panel.open(item.shape ? 'stickers' : 'titles', 1); else panel.open('properties');
-      } },
+      {
+        label: isText(item) ? (item.shape ? 'Edit sticker' : 'Edit title') : video ? 'Clip options' : 'Sound options', key: 'Double-click',
+        disabled: timeline.state.selection.size !== 1, run: () => panel.options(0),
+      },
     ];
   }
 
-  function timelineMenu(time: number): (MenuItem | '-')[] {
+  const addMarker = (time: number) => editor.edit(() => { if (!markerAt(project, time, 0.01)) toggleMarker(project, time, 0.01); });
+
+  function timelineMenu(time: number): MenuEntry[] {
     return [
       { label: 'Add files', run: () => fileInput.click() },
-      { label: 'Add marker here', run: () => editor.edit(() => { if (!markerAt(project, time, 0.01)) toggleMarker(project, time, 0.01); }) },
+      { label: 'Add marker here', disabled: isEmpty(project), run: () => addMarker(time) },
       { label: 'Show whole project', disabled: project.duration === 0, run: () => timeline.fit() },
       '-',
       ...trackItems(),
     ];
   }
 
-  const trackItems = (): MenuItem[] => ([['video', 'Add video track'], ['text', 'Add title track'], ['audio', 'Add audio track']] as [RowKind, string][])
+  const trackItems = (): MenuItem[] => ([['video', 'Add video track'], ['text', 'Add title track'], ['audio', 'Add sound track']] as [RowKind, string][])
     .map(([kind, label]) => ({ label, run: () => editor.edit(() => { addTrack(project, kind); }) }));
 
   // ── Panels and preview ──────────────────────────────────────────────────────
 
   const stage = new Stage(el('ve-stage'), previewCanvas);
-  const panel: SidePanel = new SidePanel({
-    rail: el('ve-rail'), list: el('ve-list'), panel: el('ve-panel'), title: el('ve-panel-title'), tabs: el('ve-panel-tabs'), body: inspectorBody,
-  }, editor, () => { page.classList.add('ve-sheet'); updateButtons(); });
-  el('ve-rail').append(el('ve-rail').querySelector('.ve-rail-end')!); // After the tools
-  el('ve-sheet-close').addEventListener('click', closeSheet);
-
-  /** On small screens, the tools cover the timeline until they are closed. */
-  function closeSheet(): void {
-    page.classList.remove('ve-sheet');
-    if (matchMedia('(max-width: 860px)').matches) { stage.hideRect(); stage.cancelPicking(); if (engine.view) { engine.view = undefined; engine.refresh(); } }
-  }
-  function openTool(id: ToolId, tab?: number): void { panel.open(id, tab); }
-
   const bar: PreviewBar = new PreviewBar({
     engine: () => engine, project: () => project, edit: change => editor.edit(change), seek: time => { void engine.seekTo(time); }, notify: showToast,
   }, previewCanvas, previewArea);
 
   const textOverlay = new TextEditOverlay(previewCanvas);
-  initPreviewText(previewCanvas, textOverlay, {
+  const text = initPreviewText(previewCanvas, textOverlay, {
     project: () => project,
     time: () => engine.time,
-    selected: () => editor.text as TextClip | null,
+    selected: () => editor.text,
+    resting: () => !engine.playing && !stage.showsRect && !stage.picking,
     select: id => timeline.select([id]),
     commit: () => history.commit(project),
-    live() { changed(true); if (editor.text) inspectors.text.panel.update(editor.text); panel.update(); },
+    live() { changed(true); panel.update(); },
+    typing(id) { engine.typing = id; engine.refresh(); },
     edited: () => changed(false),
   });
-  initNotices(el('ve-notices-btn'));
+  const panel: Panel = new Panel(el('ve-rail'), el('ve-panel'), page, editor, () => { updateButtons(); text.update(); });
 
   // ── Toolbar ─────────────────────────────────────────────────────────────────
 
-  const buttons = {
-    undo: el<HTMLButtonElement>('ve-undo-btn'), redo: el<HTMLButtonElement>('ve-redo-btn'), remove: el<HTMLButtonElement>('ve-delete-btn'),
-    split: el<HTMLButtonElement>('ve-split-btn'), rotate: el<HTMLButtonElement>('ve-rotate-btn'), crop: el<HTMLButtonElement>('ve-crop-btn'),
-    color: el<HTMLButtonElement>('ve-color-btn'), properties: el<HTMLButtonElement>('ve-properties-btn'),
-    wizard: el<HTMLButtonElement>('ve-wizard-btn'), marker: el<HTMLButtonElement>('ve-marker-btn'),
+  const press = (id: string, run: () => void) => {
+    const b = el<HTMLButtonElement>(id);
+    b.addEventListener('click', run);
+    return b;
   };
-  /** The tool to return to when a toolbar button is pressed again. */
-  let before: ToolId = 'import';
-  function toggleTool(id: ToolId): void {
-    if (panel.tool === id && (!matchMedia('(max-width: 860px)').matches || page.classList.contains('ve-sheet'))) {
-      panel.open(before);
-      closeSheet();
-      return;
-    }
-    before = panel.tool;
-    panel.open(id);
-  }
-  buttons.undo.addEventListener('click', undo);
-  buttons.redo.addEventListener('click', redo);
-  buttons.remove.addEventListener('click', remove);
-  buttons.split.addEventListener('click', split);
-  buttons.rotate.addEventListener('click', () => { const { clip } = editor; if (clip) editor.edit(() => turn(clip, 90)); });
-  buttons.crop.addEventListener('click', () => toggleTool('crop'));
-  buttons.color.addEventListener('click', () => toggleTool('color'));
-  buttons.properties.addEventListener('click', () => toggleTool('properties'));
-  buttons.wizard.addEventListener('click', () => addToAllCuts(editor));
-  buttons.marker.addEventListener('click', toggleMarkerHere);
+  const buttons = {
+    undo: press('ve-undo-btn', undo), redo: press('ve-redo-btn', redo), split: press('ve-split-btn', split), remove: press('ve-delete-btn', remove),
+    crop: press('ve-crop-btn', () => { if (panel.isAt(CROP_TAB)) panel.back(); else panel.options(CROP_TAB); }),
+    options: press('ve-options-btn', () => {
+      if (!optionsOpen()) panel.options(); else if (isPhone()) panel.closeSheet(); else panel.back();
+    }),
+    marker: press('ve-marker-btn', toggleMarkerHere),
+  };
+  const optionsOpen = () => panel.showsOptions && (!isPhone() || panel.sheet);
 
   function updateButtons(): void {
-    const video = !!editor.clip, any = timeline.state.selection.size > 0;
+    const { selection, transition } = timeline.state;
     const empty = isEmpty(project);
     buttons.undo.disabled = exporting || !history.canUndo(project);
     buttons.redo.disabled = exporting || !history.canRedo(project);
-    buttons.remove.disabled = !any && !timeline.state.transition;
+    buttons.remove.disabled = selection.size === 0 && !transition;
     buttons.split.disabled = empty;
-    buttons.rotate.disabled = buttons.crop.disabled = buttons.color.disabled = !video;
-    buttons.properties.disabled = !any;
-    buttons.wizard.disabled = !project.tracks.some(t => t.kind === 'video' && t.clips.length > 1);
+    buttons.crop.disabled = !editor.clip;
+    buttons.options.disabled = selection.size !== 1;
     buttons.marker.disabled = empty;
-    exportBtn.disabled = exporting;
-    for (const id of ['crop', 'color', 'properties'] as const) buttons[id].setAttribute('aria-pressed', String(panel.tool === id && !buttons[id].disabled));
+    exportBtn.disabled = exporting || project.duration <= 0;
+    buttons.crop.setAttribute('aria-pressed', String(panel.isAt(CROP_TAB) && !!editor.clip));
+    buttons.options.setAttribute('aria-pressed', String(optionsOpen()));
     updateMarkerButton();
   }
   const tolerance = () => Math.max(0.02, 3 / timeline.state.zoom);
@@ -439,49 +404,36 @@ export function initEditorPage(): void {
     timeline.select(copies);
   }
 
-  // ── Bottom bar ──────────────────────────────────────────────────────────────
-
   const span = Math.log(MAX_ZOOM / MIN_ZOOM);
-  function showScale(): void {
-    scale.value = String(Math.log(timeline.state.zoom / MIN_ZOOM) / span);
-    fill(scale);
-  }
+  function showScale(): void { scale.value = String(Math.log(timeline.state.zoom / MIN_ZOOM) / span); }
+  const zoomBy = (factor: number) => timeline.setZoom(timeline.state.zoom * factor);
   scale.addEventListener('input', () => timeline.setZoom(MIN_ZOOM * Math.exp(Number(scale.value) * span)));
-  el('editor-zoom-in-btn').addEventListener('click', () => timeline.setZoom(timeline.state.zoom * 1.5));
-  el('editor-zoom-out-btn').addEventListener('click', () => timeline.setZoom(timeline.state.zoom / 1.5));
-
-  function refreshProject(): void {
-    const { duration } = project;
-    const length = el('editor-duration'), s = Math.round(duration);
-    length.textContent = `${s >= 3600 ? `${two(Math.floor(s / 3600))}:` : ''}${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
-    length.dataset.seconds = String(duration);
-    const empty = isEmpty(project);
-    el('editor-drop-hint').classList.toggle('hidden', !empty);
-    el('editor-empty-timeline').classList.toggle('hidden', !empty);
-    bar.update();
-  }
+  press('editor-zoom-in-btn', () => zoomBy(1.5));
+  press('editor-zoom-out-btn', () => zoomBy(1 / 1.5));
 
   // ── Files ───────────────────────────────────────────────────────────────────
 
-  async function openFiles(files: FileList | null): Promise<void> {
-    if (!files || files.length === 0) return;
-    const all = Array.from(files);
+  const same = (a: File, b: File) => a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+
+  /** Reads what is known about files, and says which can't be opened. A file that was opened before is used again. */
+  async function readMedia(files: readonly File[]): Promise<MediaItem[]> {
     // Browsers don't know the type of every media file (e.g. .mts), so try the unknown ones too
-    const candidates = all.filter(f => !/^(image|text|font)\//.test(f.type));
-    const infos = new Map<File, MediaItem>();
-    await Promise.all(candidates.map(async f => {
-      const info = await probeMedia(f);
-      if (info) infos.set(f, info);
-    }));
-    const unreadable = all.filter(f => !infos.has(f));
-    if (unreadable.length > 0) showToast(`This browser can't open ${unreadable.map(f => `"${f.name}"`).join(', ')}.`);
-    // A file that was opened before is used again, so that it's listed once and read once
-    const same = (a: File, b: File) => a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
-    const added: MediaItem[] = [];
-    for (const f of all) {
-      const info = infos.get(f);
-      if (info) added.push([...media, ...added].find(m => same(m.file, f)) ?? info);
-    }
+    const infos = await Promise.all(files.map(f => /^(image|text|font)\//.test(f.type) ? null : probeMedia(f)));
+    const unreadable = files.filter((_, i) => !infos[i]);
+    if (unreadable.length > 0) showToast(`This browser can’t open ${unreadable.map(f => `“${f.name}”`).join(', ')}.`);
+    const items: MediaItem[] = [];
+    files.forEach((f, i) => {
+      const info = infos[i];
+      if (info) items.push([...media, ...items].find(m => same(m.file, f)) ?? info);
+    });
+    return items;
+  }
+
+  async function openFiles(files: readonly File[]): Promise<void> {
+    if (exporting) return;
+    const saved = files.find(f => /\.json$/i.test(f.name));
+    if (saved) { await openProject(saved, files.filter(f => f !== saved)); return; }
+    const added = await readMedia(files);
     if (added.length === 0) return;
     const first = isEmpty(project);
     editor.edit(() => { for (const item of added) { if (!media.includes(item)) media.push(item); appendMedia(project, item); } });
@@ -489,16 +441,17 @@ export function initEditorPage(): void {
     if (!engine.playing) void engine.seekTo(engine.time); // Shows the first frame right away
   }
 
-  function newProject(): void {
-    if (!isEmpty(project) && !confirm('Start a new project? The current one is not kept unless you saved it.')) return;
+  /** Puts another project into the editor, with an empty history. */
+  function load(next: Project, files: MediaItem[]): void {
     engine.pause();
-    panel.close();
+    textOverlay.stopEdit();
+    stage.cancelPicking();
     engine.dispose();
     waves.clear();
     strips.clear();
-    media.length = 0;
-    project = createProject('Untitled Project');
-    addDefaultTracks(project);
+    pictures.clear();
+    media.splice(0, media.length, ...files);
+    project = next;
     history.reset(project);
     createEngine();
     bar.applyVolume();
@@ -509,182 +462,209 @@ export function initEditorPage(): void {
     bar.setTime(0);
     timeline.setPlayhead(0, false);
     bar.setState('idle');
+    showProject();
+    panel.open('media');
+    panel.closeSheet();
     changed(false);
+    if (project.duration * timeline.state.zoom > timelineCanvas.clientWidth) timeline.fit();
+    if (project.duration > 0) void engine.seekTo(0);
+  }
+
+  const mayReplace = async (yes: string, title: string) =>
+    isEmpty(project) || await confirmPopup(title, 'The one you have open is not kept unless you save it first.', yes);
+
+  async function newProject(): Promise<void> {
+    if (!await mayReplace('Start new', 'Start a new project?')) return;
+    const next = createProject('Untitled Project');
+    addDefaultTracks(next);
+    load(next, []);
   }
 
   function saveProject(): void {
-    const json = JSON.stringify({ ...project, tracks: project.tracks.map(t => ({
-      ...t, clips: t.clips.map(c => ({ ...c, sourceFile: c.sourceFile.name })),
-    })) }, null, 2);
-    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
-    const a   = document.createElement('a');
-    a.href = url;
-    a.download = `${project.name.replace(/[^\w\s.-]/g, '').replace(/\s+/g, '_').slice(0, 80) || 'project'}.morphit.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const url = URL.createObjectURL(writeProject(project)), name = projectFileName(project);
+    triggerDownload(url, name);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    showToast(`${name} saved to your downloads. Keep your videos and sounds too, they are not inside it.`);
+  }
+
+  /** Opens a saved project. Its videos and sounds are looked for among these files and those on the table. */
+  async function openProject(file: File, files: readonly File[] = []): Promise<void> {
+    let saved: OpenedProject;
+    try { saved = readProject(await file.text()); }
+    catch (e) {
+      console.warn('[editor] could not read the project:', e);
+      showToast(`“${file.name}” is not a project of this editor.`);
+      return;
+    }
+    if (!await mayReplace('Open it', 'Open another project?')) return;
+    const known = new Map(media.map(m => [m.file, m]));
+    const found = await chooseMedia(saved, async more => {
+      for (const item of await readMedia(more)) known.set(item.file, item);
+      return [...known.keys()];
+    }, files);
+    if (!found) return;
+    const next = saved.build(found);
+    if (next.tracks.length === 0) addDefaultTracks(next);
+    load(next, [...new Set(found)].flatMap(f => f && known.get(f) || []));
+    const titles = next.tracks.flatMap(t => t.textClips ?? []);
+    void Promise.all(titles.map(loadFont)).then(() => { if (project.id === next.id) engine.refresh(); });
+  }
+
+  /** Lists the files that a project needs until they are there. Null if it was closed. */
+  async function chooseMedia(saved: OpenedProject, read: (files: readonly File[]) => Promise<File[]>, first: readonly File[]): Promise<(File | undefined)[] | null> {
+    let all = await read(first);
+    const matches = () => saved.needed.map(n => fileFor(n, all));
+    if (matches().every(m => m && !m.other)) return matches().map(m => m?.file);
+
+    const box = document.createElement('div');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = fileInput.accept;
+    let result: (File | undefined)[] | null = null;
+    const shown = popup(box, { label: 'Choose the files of this project' });
+    const draw = () => {
+      const now = matches(), missing = now.filter(m => !m).length;
+      box.innerHTML = `<h2>${missing ? 'Choose its videos and sounds' : 'All files are here'}</h2>
+        <p>A saved project only knows the names of its files. ${missing ? 'Choose them again to go on where you stopped.' : ''}</p>
+        <ul class="v-need"></ul><div class="acts"><button type="button" class="st-b" data-a="without">${missing ? 'Open without them' : 'Choose others'}</button><button type="button" class="go" data-a="go">${missing ? 'Choose files' : 'Open project'}</button></div>`;
+      box.querySelector('ul')!.append(...saved.needed.map((n, i) => {
+        const li = document.createElement('li'), m = now[i];
+        li.className = m ? 'here' : '';
+        if (m) li.innerHTML = icon('ok');
+        li.append(Object.assign(document.createElement('b'), { textContent: n.name }), Object.assign(document.createElement('span'), { textContent: !m ? 'missing' : m.other ? 'here, but another size' : 'here' }));
+        return li;
+      }));
+      const open = () => { result = matches().map(m => m?.file); shown.close(); };
+      box.querySelector<HTMLElement>('[data-a=go]')!.onclick = missing ? () => input.click() : open;
+      box.querySelector<HTMLElement>('[data-a=without]')!.onclick = missing ? open : () => input.click();
+      box.querySelector<HTMLElement>('[data-a=go]')!.focus({ preventScroll: true });
+    };
+    input.addEventListener('change', () => {
+      const chosen = [...input.files ?? []];
+      input.value = '';
+      void read(chosen).then(now => { all = [...chosen.filter(f => now.includes(f)), ...now]; if (box.isConnected) draw(); });
+    });
+    draw();
+    await shown.closed;
+    return result;
   }
 
   // ── Export ──────────────────────────────────────────────────────────────────
 
-  function showExportProgress(show: boolean): void {
-    exportProgress.classList.toggle('hidden', !show);
-    exporting = show;
-    bar.setState('paused', show);
-    updateButtons();
-  }
-
-  function updateExportProgress(p: number): void {
-    const pct = Math.round(p * 100) + '%';
-    el('editor-export-bar').style.width = pct;
-    el('editor-export-pct').textContent = pct;
-  }
-
   let exportOpen = false;
   async function runExport(): Promise<void> {
-    if (exportOpen) return;
-    if (project.duration <= 0) { showToast('Nothing to export yet. Add some clips first.'); return; }
+    if (exportOpen || project.duration <= 0) return;
     exportOpen = true;
     engine.pause();
     try {
-      let error: string | undefined;
-      do {
-        const settings = await openExportDialog(page, project, error);
-        if (!settings) return;
-        error = await exportWith(settings);
-      } while (error);
-    } finally {
-      exportOpen = false;
-    }
-  }
-
-  /** Returns a message if the export failed. */
-  async function exportWith(settings: ExportSettings): Promise<string | undefined> {
-    exportAbort = new AbortController();
-    showExportProgress(true);
-    updateExportProgress(0);
-    strips.paused = true;
-    try {
-      const { Exporter } = await import('./editor/Exporter.ts');
-      const result = await Exporter.export(project, {
-        ...settings,
-        signal: exportAbort.signal,
-        onProgress: updateExportProgress,
-        onWarning: showToast,
+      await exportVideo({
+        project: () => project, preview: previewCanvas, notify: showToast,
+        busy(on) {
+          exporting = strips.paused = on;
+          bar.setState('paused', on);
+          updateButtons();
+        },
       });
-      const url = URL.createObjectURL(result.blob);
-      const a   = document.createElement('a');
-      a.href = url; a.download = result.filename; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000); // Large downloads may start late
-      showToast(`Exported ${result.filename}.`);
-    } catch (err: unknown) {
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        console.error('[editor] export failed:', err);
-        return `Export failed: ${err instanceof Error ? err.message : String(err)}`;
-      }
-    } finally {
-      exportAbort = null;
-      strips.paused = false;
-      showExportProgress(false);
-    }
+    } finally { exportOpen = false; }
   }
-
-  // ── Menu, dialogs, leaving ──────────────────────────────────────────────────
-
-  // Hidden buttons keep their old ids, the menu presses them
-  const menuActions: [string, string, () => void, string?][] = [
-    ['editor-new-btn', 'New project', newProject],
-    ['editor-open-btn', 'Open files', () => fileInput.click()],
-    ['editor-save-btn', 'Save project', saveProject],
-    ['editor-keybinds-btn', 'Keyboard shortcuts', () => showKeybinds(true), '?'],
-    ['editor-app-fs-btn', 'Full screen', () => {
-      if (document.fullscreenElement) void document.exitFullscreen(); else void page.requestFullscreen();
-    }],
-  ];
-  const menuButton = el('ve-menu-btn');
-  menuButton.addEventListener('click', () => openMenu(menuButton, menuActions
-    .filter(([id]) => id !== 'editor-app-fs-btn' || document.fullscreenEnabled)
-    .map(([id, label, run, key]) => ({
-      id, key, run, label: id === 'editor-app-fs-btn' && document.fullscreenElement ? 'Leave full screen' : label,
-    }))));
-
-  let focusBefore: HTMLElement | null = null;
-  function showKeybinds(show: boolean): void {
-    if (show) focusBefore = document.activeElement as HTMLElement | null;
-    keybindsModal.classList.toggle('hidden', !show);
-    if (show) el('editor-keybinds-close').focus(); else focusBefore?.focus({ preventScroll: true });
-  }
-  el('editor-keybinds-close').addEventListener('click', () => showKeybinds(false));
-  keybindsModal.addEventListener('click', e => { if (e.target === keybindsModal) showKeybinds(false); });
-
-  el('ve-back-btn').addEventListener('click', () => goHome());
-  const hidden = () => page.classList.contains('hidden');
-  new MutationObserver(() => {
-    if (!hidden()) { timeline.update(); return; }
-    engine.pause();
-    closeMenu();
-    bar.closePopOut();
-    if (document.fullscreenElement) void document.exitFullscreen();
-  }).observe(page, { attributes: true, attributeFilter: ['class'] });
-
   exportBtn.addEventListener('click', () => { void runExport(); });
-  el('editor-export-cancel-btn').addEventListener('click', () => exportAbort?.abort());
-  el('editor-drop-hint-open').addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', () => { void openFiles(fileInput.files); fileInput.value = ''; });
 
-  const addTrackButton = el('ve-add-track-btn');
-  addTrackButton.addEventListener('click', () => openMenu(addTrackButton, trackItems()));
+  // ── Project menu ────────────────────────────────────────────────────────────
 
+  let keysOpen: (() => void) | null = null;
+  function showKeys(): void {
+    const list = (title: string, rows: [string, string][]) => `<div><h3>${title}</h3><dl>${rows.map(([what, how]) =>
+      `<div><dt>${what}</dt><dd>${how.replace(/\[(.+?)\]/g, '<kbd>$1</kbd>')}</dd></div>`).join('')}</dl></div>`;
+    const shown = popup(`<div class="v-kh"><h2>Keyboard shortcuts</h2><button type="button" data-close autofocus aria-label="Close">${icon('x')}</button></div>
+      <div class="v-kc">${list('Keys', KEYS)}${list('On the timeline', MOUSE)}</div>`, { label: 'Keyboard shortcuts', wide: true });
+    keysOpen = () => shown.close();
+    void shown.closed.then(() => { keysOpen = null; });
+  }
+
+  const menuButton: HTMLButtonElement = press('ve-menu-btn', () => openMenu(menuButton, [
+    // These have no buttons of their own on phones
+    ...(isPhone() ? [
+      { label: 'Add marker here', disabled: isEmpty(project), run: () => addMarker(engine.time) },
+      { label: 'Zoom in', run: () => zoomBy(1.5) },
+      { label: 'Zoom out', run: () => zoomBy(1 / 1.5) },
+      { label: 'Preview volume', run: () => bar.showVolume(menuButton) },
+      '-' as const,
+    ] : []),
+    { label: 'Add files', run: () => fileInput.click() },
+    { label: 'New project', id: 'editor-new-btn', run: () => { void newProject(); } },
+    { label: 'Open project', id: 'editor-open-btn', run: () => projectInput.click() },
+    { label: 'Save project', id: 'editor-save-btn', disabled: isEmpty(project), run: saveProject },
+    '-',
+    { label: 'Show whole project', disabled: project.duration === 0, run: () => timeline.fit() },
+    ...(document.fullscreenEnabled ? [{
+      label: document.fullscreenElement ? 'Leave full screen' : 'Full screen', id: 'editor-app-fs-btn',
+      run: () => { if (document.fullscreenElement) void document.exitFullscreen(); else void page.requestFullscreen(); },
+    }] : []),
+    { label: 'Keyboard shortcuts', id: 'editor-keybinds-btn', key: '?', run: showKeys },
+    { label: 'Recent messages', id: 've-notices-btn', run: () => showNotices(menuButton) },
+  ]));
+
+  // ── Choosing and dropping files ─────────────────────────────────────────────
+
+  initStart(el('ve-start'), { input: fileInput, onFiles: files => { void openFiles(files); } });
+  projectInput.addEventListener('change', () => {
+    const [file] = projectInput.files ?? [];
+    projectInput.value = '';
+    if (file) void openProject(file);
+  });
   page.addEventListener('dragover', e => {
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
-    page.classList.add('ve-dropping');
+    page.classList.add('over');
   });
-  page.addEventListener('dragleave', e => { if (!page.contains(e.relatedTarget as Node | null)) page.classList.remove('ve-dropping'); });
+  page.addEventListener('dragleave', e => { if (!page.contains(e.relatedTarget as Node | null)) page.classList.remove('over'); });
+  // Also for the area for the first files, which keeps the event for itself
+  page.addEventListener('drop', () => page.classList.remove('over'), true);
   page.addEventListener('drop', e => {
-    page.classList.remove('ve-dropping');
     if (!e.dataTransfer?.files.length) return;
     e.preventDefault();
-    e.stopPropagation(); // The converter takes files too
-    void openFiles(e.dataTransfer.files);
+    e.stopPropagation(); // Otherwise the shell gives them to the page once more
+    void openFiles([...e.dataTransfer.files]);
   });
 
   // ── Keyboard ────────────────────────────────────────────────────────────────
 
+  const typing = (target: HTMLElement | null) => !!target && (target.isContentEditable || target.tagName === 'TEXTAREA'
+    || target instanceof HTMLInputElement && !/^(range|color|checkbox|radio|button)$/.test(target.type));
   /** Whether the key belongs to the control that has the focus. */
-  function usedByControl(e: KeyboardEvent): boolean {
-    const target = document.activeElement as HTMLElement | null;
-    if (!target || target === document.body) return false;
+  function usedByControl(e: KeyboardEvent, target: HTMLElement | null): boolean {
+    if (!target || target === document.body || target === timelineCanvas) return false;
     if (target instanceof HTMLInputElement && target.type === 'range') return /^(Arrow|Home|End|Page)/.test(e.key);
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable) return true;
-    return target instanceof HTMLButtonElement && (e.key === ' ' || e.key === 'Enter') && target.matches(':focus-visible');
+    if (/^(INPUT|SELECT)$/.test(target.tagName)) return true;
+    if (target.getAttribute('role') === 'radio') return /^(Arrow| |Enter)/.test(e.key);
+    return target.matches('button, a, [role=button]') && (e.key === ' ' || e.key === 'Enter') && target.matches(':focus-visible');
   }
+  /** Something lies over the page: the settings, the menu of the site, a popup or a menu. */
+  const covered = () => exporting || menuOpen() || document.body.classList.contains('navopen')
+    || !!document.querySelector('#st.open, .pop') || document.getElementById('popup')?.checkVisibility() === true;
 
   document.addEventListener('keydown', (e: KeyboardEvent) => {
-    if (hidden()) return;
-    if (e.key === 'Escape') e.stopPropagation(); // On other pages it leads back to the start page
-    if (e.defaultPrevented) return;
-    if (!keybindsModal.classList.contains('hidden')) {
-      if (e.key === 'Escape' || e.key === '?') { e.preventDefault(); showKeybinds(false); }
-      return;
-    }
-    if (exporting) return;
-    const mod = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
+    if (hidden() || e.defaultPrevented) return;
+    if (keysOpen && e.key === '?') { e.preventDefault(); keysOpen(); return; }
+    if (covered()) return;
+    const target = document.activeElement as HTMLElement | null;
+    if (typing(target) || textOverlay.isEditing || e.altKey) return;
+    const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
     if (mod && (key === 'z' || key === 'y')) {
       e.preventDefault();
       if (key === 'y' || e.shiftKey) redo(); else undo();
       return;
     }
-    if (usedByControl(e) || textOverlay.isEditing || e.altKey) return;
-    if (mod && key !== 'd') return;
+    if (mod ? key !== 'd' : key === 'd' || usedByControl(e, target)) return;
 
     const jump = (frames: number) => bar.step(frames * (e.shiftKey ? 10 : 1));
     const actions: Record<string, () => void> = {
-      ' ': () => { if (engine.playing) engine.pause(); else void engine.play(); },
-      '?': () => showKeybinds(true),
+      ' ': () => bar.toggle(),
+      '?': showKeys,
       s: split,
-      d: () => { if (mod) duplicate(); },
+      d: duplicate,
       m: toggleMarkerHere,
       delete: remove,
       backspace: remove,
@@ -694,24 +674,44 @@ export function initEditorPage(): void {
       arrowdown: () => { timeline.selectNext(1); },
       home: () => editor.seek(0),
       end: () => editor.seek(project.duration),
-      escape: () => { if (!timeline.cancel() && !stage.picking) timeline.select([]); stage.cancelPicking(); },
     };
-    const action = actions[key];
-    if (!action || (key === 'd' && !mod)) return;
+    if (!Object.hasOwn(actions, key)) return;
     e.preventDefault();
-    action();
+    actions[key]();
   });
 
   // ── Start ───────────────────────────────────────────────────────────────────
   createEngine();
-  showInspected();
-  panel.open('import');
-  page.classList.remove('ve-sheet');
+  showProject();
+  panel.open('media');
+  panel.closeSheet();
   bar.setState('idle');
   bar.setTime(0);
-  refreshProject();
+  bar.applyVolume();
   showScale();
   updateButtons();
   timeline.draw();
   page.style.visibility = '';
+
+  return {
+    show: () => timeline.update(),
+    hide() {
+      engine.pause();
+      closeMenu();
+      bar.closePopOut();
+      stage.cancelPicking();
+      if (document.fullscreenElement) void document.exitFullscreen();
+    },
+    mayLeave: () => !exporting,
+    addFiles: files => { void openFiles(files); },
+    escape() {
+      if (timeline.cancel()) return true;
+      if (stage.picking) { stage.cancelPicking(); return true; }
+      if (textOverlay.isEditing) return true;
+      if (panel.closeSheet() && isPhone()) return true;
+      if (panel.showsOptions) { panel.back(); return true; }
+      if (timeline.state.selection.size > 0 || timeline.state.transition) { timeline.select([]); return true; }
+      return false;
+    },
+  };
 }

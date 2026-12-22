@@ -63,20 +63,12 @@ export { Timeline } from './timeline/Timeline.ts';
 export type { ParsedLut } from './LutParser.ts';
 export { parseCubeLut, loadCubeLutFile } from './LutParser.ts';
 
-export type { PanelChangeCallback } from './ColorGradingPanel.ts';
-export { ColorGradingPanel } from './ColorGradingPanel.ts';
-
 // Exporter.ts and MediaFile.ts pull in mediabunny, so they are only imported when needed
 export type { ExportOptions, ExportResult } from './Exporter.ts';
-export { openExportDialog } from './ExportDialog.ts';
+export { exportVideo } from './ExportDialog.ts';
 
 export { WaveformCache }   from './WaveformCache.ts';
 export { Filmstrip } from './Filmstrip.ts';
-
-export type { AudioPanelChangeCallback } from './AudioTrackPanel.ts';
-export { AudioTrackPanel } from './AudioTrackPanel.ts';
-
-export { GraphEditorPanel } from './GraphEditorPanel.ts';
 
 export type { TextClip, TextClipStyle } from './TextClip.ts';
 export {
@@ -94,5 +86,4 @@ export { fetchFontsourceList, loadFontsourceFont } from './FontPicker.ts';
 export type { TextPreset } from './TextPresets.ts';
 export { applyTextPreset, TEXT_PRESETS } from './TextPresets.ts';
 
-export { TextInspectorPanel } from './TextInspectorPanel.ts';
 export { TextEditOverlay } from './TextEditOverlay.ts';

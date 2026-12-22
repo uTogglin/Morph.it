@@ -1,14 +1,15 @@
 // ── Tiles ─────────────────────────────────────────────────────────────────────
-// The grids of presets. Their pictures show the selected clip, or a drawn landscape.
+// The grids of presets. Their pictures show the clip as it is at the playhead, or a plain
+// scene if there is none. They are drawn when they come into view, and again in place.
 
 import type { Clip, Effect } from '../types.ts';
 import { clipSourceTime } from '../types.ts';
 import { EffectChain } from '../EffectChain.ts';
 import type { Filmstrip } from '../Filmstrip.ts';
-import { icon, type IconName } from './Icons.ts';
+import { clipEnd } from '../Transitions.ts';
 import { make } from './Dom.ts';
 
-export const TILE = { width: 270, height: 150 };
+export const TILE = { width: 256, height: 144 };
 
 export interface TileOptions {
   id: string;
@@ -17,50 +18,73 @@ export interface TileOptions {
   run: () => void;
   /** SVG content on a 135 × 75 canvas. */
   svg?: string;
-  icon?: IconName;
-  picture?: (canvas: HTMLCanvasElement) => void;
+  picture: (canvas: HTMLCanvasElement) => void;
   /** Called with 0–1 while the pointer is over it. */
   animate?: (canvas: HTMLCanvasElement, p: number) => void;
-  title?: string;
 }
 
+// ── Pictures on the screen ────────────────────────────────────────────────────
+
+interface Drawn { draw: (canvas: HTMLCanvasElement) => void; seen: boolean; busy: boolean }
+const onScreen = new Map<HTMLCanvasElement, Drawn>();
+const watcher = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    const drawn = onScreen.get(target as HTMLCanvasElement);
+    if (!drawn) continue;
+    const first = isIntersecting && !drawn.seen;
+    drawn.seen = isIntersecting;
+    if (first) drawn.draw(target as HTMLCanvasElement);
+  }
+}, { rootMargin: '60px' });
+
+/** Draws a canvas whenever it's in view and its picture may have changed. */
+export function drawWhenSeen(canvas: HTMLCanvasElement, draw: (canvas: HTMLCanvasElement) => void): void {
+  onScreen.set(canvas, { draw, seen: false, busy: false });
+  watcher.observe(canvas);
+}
+
+/** Draws all pictures in view again. */
+export function redrawTiles(): void {
+  for (const [canvas, drawn] of onScreen) {
+    if (!canvas.isConnected) { onScreen.delete(canvas); watcher.unobserve(canvas); continue; }
+    if (drawn.seen && !drawn.busy) drawn.draw(canvas);
+  }
+}
+
+// ── Grid ──────────────────────────────────────────────────────────────────────
+
 export function tileGrid(label: string, tiles: TileOptions[]): HTMLElement {
-  const grid = make('div', 've-tiles');
+  const grid = make('div', 'v-tiles', ...tiles.map(tile));
   grid.setAttribute('role', 'group');
   grid.setAttribute('aria-label', label);
-  grid.append(...tiles.map(tile));
   return grid;
 }
 
 function tile(options: TileOptions): HTMLElement {
-  const element = make('button', 've-tile');
+  const canvas = make('canvas');
+  canvas.width = TILE.width;
+  canvas.height = TILE.height;
+  const picture = make('span', 'pt', canvas);
+  if (options.svg) picture.insertAdjacentHTML('beforeend', `<svg class="an" viewBox="0 0 135 75" aria-hidden="true">${options.svg}</svg>`);
+  const element = make('button', 'v-t', picture, make('b', '', options.label));
   element.type = 'button';
   element.dataset.key = `tile-${options.id}`;
   element.dataset.preset = options.id;
   if (options.on !== undefined) element.setAttribute('aria-pressed', String(options.on));
-  if (options.title) element.title = options.title;
-  const picture = make('span', 've-tile-picture');
-  if (options.picture) {
-    const canvas = make('canvas');
-    canvas.width = TILE.width;
-    canvas.height = TILE.height;
-    options.picture(canvas);
-    picture.append(canvas);
-    if (options.animate) hoverAnimation(element, canvas, options.animate, options.picture);
-  }
-  if (options.svg) picture.insertAdjacentHTML('beforeend', `<svg class="ve-tile-motion" viewBox="0 0 135 75" aria-hidden="true">${options.svg}</svg>`);
-  if (options.icon) picture.insertAdjacentHTML('beforeend', icon(options.icon));
-  element.append(picture, make('span', 've-tile-label', options.label));
+  drawWhenSeen(canvas, options.picture);
+  if (options.animate) hoverAnimation(element, canvas, options.animate, options.picture);
   element.addEventListener('click', options.run);
   return element;
 }
 
 function hoverAnimation(element: HTMLElement, canvas: HTMLCanvasElement, draw: (c: HTMLCanvasElement, p: number) => void, still: (c: HTMLCanvasElement) => void): void {
   let frame = 0;
-  const stop = () => { if (frame) { cancelAnimationFrame(frame); frame = 0; still(canvas); } };
+  const busy = (on: boolean) => { const drawn = onScreen.get(canvas); if (drawn) drawn.busy = on; };
+  const stop = () => { if (frame) { cancelAnimationFrame(frame); frame = 0; busy(false); still(canvas); } };
   const start = () => {
     if (frame || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const from = performance.now();
+    busy(true);
     const step = (now: number) => {
       if (!canvas.isConnected) { frame = 0; return; }
       // A second of movement, then half a second of rest
@@ -69,7 +93,7 @@ function hoverAnimation(element: HTMLElement, canvas: HTMLCanvasElement, draw: (
     };
     frame = requestAnimationFrame(step);
   };
-  element.addEventListener('pointerenter', start);
+  element.addEventListener('pointerenter', e => { if (e.pointerType !== 'touch') start(); });
   element.addEventListener('pointerleave', stop);
   element.addEventListener('focus', () => { if (element.matches(':focus-visible')) start(); });
   element.addEventListener('blur', stop);
@@ -83,17 +107,40 @@ export function drawCover(canvas: HTMLCanvasElement | OffscreenCanvas, picture: 
   ctx.drawImage(picture, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
 }
 
+/** Darkens a tile, so that what is drawn on it stands out. */
+export function shade(canvas: HTMLCanvasElement, amount: number): CanvasRenderingContext2D {
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = `rgb(12 12 16 / ${amount})`;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  return ctx;
+}
+
+// ── Pictures of clips ─────────────────────────────────────────────────────────
+
+/** Seconds between two moments that get pictures of their own. */
+const STEP = 0.5;
+
 export class TilePictures {
-  private scenes = new Map<string, OffscreenCanvas>();
-  private filtered = new Map<string, ImageBitmap>();
-  private filteredOf = '';
+  private scenes = new Map<boolean, OffscreenCanvas>();
+  private filtered = new Map<string, { of: string; picture: ImageBitmap }>();
+  private filteredClip = '';
   private awaited: { file: File; time: number }[] = [];
-  private queue: { key: string; effects: Effect[] }[] = [];
+  private queue = new Map<string, () => Effect[]>();
   private working = false;
   private clip: Clip | null = null;
   private chain: EffectChain | null = null;
+  /** The playhead, once it rests. */
+  private moment = 0;
 
-  constructor(private strips: Filmstrip, private onReady: () => void) {}
+  constructor(private strips: Filmstrip) {}
+
+  /** The playhead rests here now. Returns whether other pictures belong to it. */
+  setMoment(time: number): boolean {
+    const moment = Math.round(time / STEP) * STEP;
+    if (moment === this.moment) return false;
+    this.moment = moment;
+    return true;
+  }
 
   /** A picture of a file, or null until it's there. */
   frame(file: File, time: number): ImageBitmap | null {
@@ -109,106 +156,105 @@ export class TilePictures {
     return true;
   }
 
-  private ofClip(clip: Clip): ImageBitmap | null {
-    return this.frame(clip.sourceFile, clipSourceTime(clip, clip.timelineStart) + (clip.sourceEnd - clip.sourceStart) * 0.4);
+  /** The time in its file that stands for a clip. */
+  private timeOf(clip: Clip): number {
+    const inside = this.moment >= clip.timelineStart && this.moment < clipEnd(clip);
+    const time = inside ? clipSourceTime(clip, this.moment) : clip.sourceStart + (clip.sourceEnd - clip.sourceStart) * 0.4;
+    return Math.max(0, Math.round(time / STEP) * STEP);
   }
 
-  /** The picture of a clip in the middle, or a drawn scene until it's there. */
-  of(clip: Clip | null, scene: 'day' | 'dusk' = 'day'): OffscreenCanvas {
-    const picture = clip && this.ofClip(clip);
-    if (!picture) return this.scene(scene);
+  /** The picture of a clip, or a plain scene until it's there. */
+  of(clip: Clip | null, dark = false): OffscreenCanvas {
+    const picture = clip && this.frame(clip.sourceFile, this.timeOf(clip));
+    if (!picture) return this.scene(dark);
     const canvas = new OffscreenCanvas(TILE.width, TILE.height);
     drawCover(canvas, picture);
     return canvas;
   }
 
-  /** Whether `of` gives the clip's own picture already. */
-  key(clip: Clip | null): string {
-    return clip && this.ofClip(clip) ? `${clip.id}@${clip.sourceStart}-${clip.sourceEnd}` : 'scene';
+  private key(clip: Clip | null): string {
+    if (!clip) return 'scene';
+    const time = this.timeOf(clip);
+    return `${clip.id}@${this.strips.has(clip.sourceFile, time) ? time : ''}`;
   }
 
-  /** The picture with an effect, or null until it's ready. */
+  /** The picture with an effect. Until it's ready the one from before, or null. */
   withEffects(clip: Clip | null, id: string, create: () => Effect[]): ImageBitmap | null {
     this.clip = clip;
-    const base = this.key(clip);
-    if (base !== this.filteredOf) {
-      for (const picture of this.filtered.values()) picture.close();
-      this.filtered.clear();
-      this.queue = [];
-      this.filteredOf = base;
+    if ((clip?.id ?? '') !== this.filteredClip) { this.clear(); this.filteredClip = clip?.id ?? ''; }
+    const old = this.filtered.get(id);
+    if (old?.of !== this.key(clip)) {
+      this.queue.set(id, create);
+      if (!this.working) void this.work();
     }
-    const ready = this.filtered.get(id);
-    if (ready) return ready;
-    if (!this.queue.some(q => q.key === id)) this.queue.push({ key: id, effects: create() });
-    if (!this.working) void this.work();
-    return null;
+    return old?.picture ?? null;
+  }
+
+  clear(): void {
+    for (const { picture } of this.filtered.values()) picture.close();
+    this.filtered.clear();
+    this.queue.clear();
+    this.filteredClip = '';
   }
 
   private async work(): Promise<void> {
     this.working = true;
     try {
       this.chain ??= new EffectChain(TILE.width, TILE.height);
-      while (this.queue.length > 0) {
-        const base = this.filteredOf;
-        const { key, effects } = this.queue.shift()!;
+      while (this.queue.size > 0) {
+        const { clip } = this, of = this.key(clip);
+        const [id, create] = this.queue.entries().next().value!;
+        this.queue.delete(id);
+        const effects = create();
         // A radius counts in pixels of the full picture
         for (const { params } of effects) if ('radius' in params) params.radius = Math.max(1, params.radius * TILE.width / 1920 * 1.5);
-        const picture = await createImageBitmap(this.of(this.clip));
+        // WebGL doesn't turn an ImageBitmap over, as it does with a frame of a video
+        const picture = await createImageBitmap(this.of(clip), { imageOrientation: 'flipY' });
         const result = await this.chain.process(picture, effects, { ...TILE, framing: undefined });
         picture.close();
-        if (base === this.filteredOf) this.filtered.set(key, result); else result.close();
+        if (this.clip?.id !== clip?.id) { result.close(); continue; }
+        this.filtered.get(id)?.picture.close();
+        this.filtered.set(id, { of, picture: result });
       }
     } catch (e) {
       console.warn('[editor] could not draw a preset:', e);
-      this.queue = [];
+      this.queue.clear();
     } finally {
       this.working = false;
     }
-    this.onReady();
+    redrawTiles();
   }
 
-  private scene(name: 'day' | 'dusk'): OffscreenCanvas {
-    let canvas = this.scenes.get(name);
+  private scene(dark: boolean): OffscreenCanvas {
+    let canvas = this.scenes.get(dark);
     if (!canvas) {
-      this.scenes.set(name, canvas = new OffscreenCanvas(TILE.width, TILE.height));
-      drawScene(canvas.getContext('2d')!, name === 'dusk');
+      this.scenes.set(dark, canvas = new OffscreenCanvas(TILE.width, TILE.height));
+      drawScene(canvas.getContext('2d')!, dark);
     }
     return canvas;
   }
 }
 
-/** Hills by the sea with a small house. */
-function drawScene(ctx: OffscreenCanvasRenderingContext2D, dusk: boolean): void {
+/** Hills in quiet greys, with a little colour so that filters show. */
+function drawScene(ctx: OffscreenCanvasRenderingContext2D, dark: boolean): void {
   const { width: w, height: h } = TILE;
-  const gradient = (from: number, to: number, ...colors: string[]) => {
-    const g = ctx.createLinearGradient(0, from, 0, to);
-    colors.forEach((c, i) => g.addColorStop(i / (colors.length - 1), c));
-    return g;
-  };
-  ctx.fillStyle = dusk ? gradient(0, h, '#2b2357', '#c0567a', '#ffb56b') : gradient(0, h, '#5d7f9e', '#9db4c4', '#dcd3c6');
+  const sky = ctx.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, dark ? '#4a4652' : '#7d8894');
+  sky.addColorStop(1, dark ? '#a08d8a' : '#cfc9bf');
+  ctx.fillStyle = sky;
   ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = dusk ? '#ffd38a' : '#f7f0dc';
+  ctx.fillStyle = dark ? '#d9c3a5' : '#f3eee2';
   ctx.beginPath();
-  ctx.arc(w * 0.72, h * (dusk ? 0.52 : 0.27), 13, 0, Math.PI * 2);
+  ctx.arc(w * 0.7, h * 0.34, 15, 0, Math.PI * 2);
   ctx.fill();
-  const hill = (base: number, height: number, wave: number, shift: number, fillStyle: string | CanvasGradient) => {
-    ctx.fillStyle = fillStyle;
+  const hill = (base: number, height: number, wave: number, shift: number, colour: string) => {
+    ctx.fillStyle = colour;
     ctx.beginPath();
     ctx.moveTo(0, h);
-    for (let x = 0; x <= w; x += 3) ctx.lineTo(x, base - height * (0.5 + 0.5 * Math.sin(x / wave + shift)) - height * 0.12 * Math.sin(x / 7 + shift * 3));
+    for (let x = 0; x <= w; x += 4) ctx.lineTo(x, base - height * (0.5 + 0.5 * Math.sin(x / wave + shift)));
     ctx.lineTo(w, h);
     ctx.fill();
   };
-  hill(h * 0.7, 38, 46, 0.6, dusk ? '#5b3b6e' : '#5a7389');
-  ctx.fillStyle = dusk ? gradient(h * 0.68, h, '#d9788a', '#3f2f66') : gradient(h * 0.68, h, '#7f9db0', '#2c5270');
-  ctx.fillRect(0, h * 0.7, w, h * 0.3);
-  hill(h * 0.98, 46, 88, 1.7, dusk ? '#2a1d3f' : '#4a4334');
-  ctx.fillStyle = dusk ? '#f7e3c4' : '#efe6d6';
-  ctx.fillRect(33, h * 0.4, 11, 34);
-  ctx.fillRect(44, h * 0.53, 22, 15);
-  ctx.fillStyle = dusk ? '#a33d52' : '#a6503c';
-  ctx.beginPath();
-  ctx.moveTo(30, h * 0.4); ctx.lineTo(38.5, h * 0.31); ctx.lineTo(47, h * 0.4);
-  ctx.moveTo(42, h * 0.53); ctx.lineTo(55, h * 0.46); ctx.lineTo(69, h * 0.53);
-  ctx.fill();
+  hill(h * 0.8, 36, 44, 0.6, dark ? '#5d5662' : '#77807f');
+  hill(h, 42, 80, 1.7, dark ? '#36323c' : '#545a50');
 }

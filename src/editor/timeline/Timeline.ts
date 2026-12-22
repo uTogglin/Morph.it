@@ -11,11 +11,13 @@ import { transitionInto } from '../Transitions.ts';
 import type { Filmstrip } from '../Filmstrip.ts';
 import type { WaveformCache } from '../WaveformCache.ts';
 import {
-  HEADER_WIDTH, MAX_ZOOM, MIN_ZOOM, RULER_HEIGHT, SCROLLBAR, clipTop, layoutRows, rowAt, rowTop, rowsHeight,
+  headerWidth, setSizes, MAX_ZOOM, MIN_ZOOM, RULER_HEIGHT, SCROLLBAR, clipTop, layoutRows, rowAt, rowTop, rowsHeight,
   scrollbarX, scrollbarY, timeOf, visibleSeconds, xOf, type Row, type TimelineState,
 } from './TimelineLayout.ts';
 import { BADGE, TimelinePainter, type DragView } from './TimelinePainter.ts';
 import { TrackHeaders } from './TrackHeaders.ts';
+import { look } from '../../ui/look.ts';
+import { findSticker } from '../Stickers.ts';
 
 export interface TimelineHost {
   seek(time: number): void;
@@ -27,6 +29,7 @@ export interface TimelineHost {
   /** Asks for the menu of an item, or of the empty timeline. */
   openMenu(x: number, y: number, item: Item | null, time: number): void;
   openTrackMenu(anchor: HTMLElement, track: Track): void;
+  openAddMenu(anchor: HTMLElement): void;
   /** Double click. */
   openItem(item: Item): void;
   openTransition(clip: Clip): void;
@@ -63,6 +66,8 @@ export class Timeline {
   private drag: DragView | null = null;
   private gesture: Gesture | null = null;
   private pointer = { x: 0, y: 0 };
+  /** The clip under the mouse, which shows its handles. */
+  private hovered: string | null = null;
   private frame = 0;
   private scrollTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -75,9 +80,15 @@ export class Timeline {
       commit: () => host.commit(),
       changed: () => { this.update(); host.changed(false); },
       menu: (anchor, track) => host.openTrackMenu(anchor, track),
+      add: anchor => host.openAddMenu(anchor),
     });
+    setSizes(innerWidth);
     this.rows = layoutRows(project);
-    new ResizeObserver(() => { this.clampScroll(); this.draw(); }).observe(canvas);
+    new ResizeObserver(() => { setSizes(innerWidth); this.update(); }).observe(canvas);
+    const restyle = () => { this.painter.restyle(); this.draw(); };
+    look.onChange(restyle);
+    void document.fonts.ready.then(restyle);
+    canvas.addEventListener('pointerleave', () => { if (this.hovered) { this.hovered = null; this.draw(); } });
     canvas.addEventListener('pointerdown', e => this.down(e));
     canvas.addEventListener('pointermove', e => this.moved(e));
     canvas.addEventListener('pointerup', e => this.up(e, false));
@@ -113,7 +124,7 @@ export class Timeline {
 
   /** After an edit. */
   update(): void {
-    this.rows = layoutRows(this.project);
+    this.rows = layoutRows(this.project, this.canvas.clientHeight);
     this.clampScroll();
     this.draw();
   }
@@ -124,7 +135,7 @@ export class Timeline {
     this.frame = requestAnimationFrame(() => {
       this.frame = 0;
       this.headers.sync(this.project, this.rows, this.state.scrollY);
-      this.painter.paint({ project: this.project, state: this.state, rows: this.rows, drag: this.drag });
+      this.painter.paint({ project: this.project, state: this.state, rows: this.rows, drag: this.drag, hovered: this.hovered });
     });
   }
 
@@ -132,7 +143,7 @@ export class Timeline {
     this.state.playheadTime = time;
     if (follow && !this.gesture) {
       const x = xOf(this.state, time), width = this.canvas.clientWidth;
-      if (x < HEADER_WIDTH || x > width * 0.9) this.state.scrollX = Math.max(0, time - visibleSeconds(this.state, width) * 0.1);
+      if (x < headerWidth || x > width * 0.9) this.state.scrollX = Math.max(0, time - visibleSeconds(this.state, width) * 0.1);
     }
     this.draw();
   }
@@ -142,7 +153,7 @@ export class Timeline {
     const { state } = this;
     const width = this.canvas.clientWidth;
     const playhead = xOf(state, state.playheadTime);
-    x ??= playhead >= HEADER_WIDTH && playhead <= width ? playhead : (HEADER_WIDTH + width) / 2;
+    x ??= playhead >= headerWidth && playhead <= width ? playhead : (headerWidth + width) / 2;
     const time = timeOf(state, x);
     state.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
     state.scrollX = Math.max(0, state.scrollX + time - timeOf(state, x));
@@ -154,8 +165,8 @@ export class Timeline {
   /** Shows the whole project. */
   fit(): void {
     this.state.scrollX = 0;
-    const room = this.canvas.clientWidth - HEADER_WIDTH;
-    if (this.project.duration > 0 && room > 0) this.setZoom(room * 0.92 / this.project.duration, HEADER_WIDTH);
+    const room = this.canvas.clientWidth - headerWidth;
+    if (this.project.duration > 0 && room > 0) this.setZoom(room * 0.92 / this.project.duration, headerWidth);
   }
 
   private clampScroll(): void {
@@ -218,8 +229,8 @@ export class Timeline {
     if (!row) return { kind: 'empty' };
     if (row.track.kind === 'video') {
       for (const clip of row.track.clips) {
-        if (Math.abs(xOf(state, clip.timelineStart) - x) > BADGE.width / 2 || !transitionInto(row.track, clip)) continue;
-        if (y >= clipTop(state, row, clip) + row.clipHeight - BADGE.height - 2) return { kind: 'badge', clip };
+        if (Math.abs(xOf(state, clip.timelineStart) - x) > BADGE / 2 || !transitionInto(row.track, clip)) continue;
+        if (Math.abs(clipTop(state, row, clip) + row.clipHeight / 2 - y) <= BADGE / 2) return { kind: 'badge', clip };
       }
     }
     const grip = touch ? 14 : EDGE_PX;
@@ -262,6 +273,10 @@ export class Timeline {
     if (!this.gesture) {
       const hit = this.hit(x, y);
       this.canvas.style.cursor = hit.kind === 'edge' ? 'ew-resize' : hit.kind === 'marker' || hit.kind === 'badge' || hit.kind === 'item' ? 'pointer' : 'default';
+      const item = hit.kind === 'edge' || hit.kind === 'item' ? hit.item : null;
+      this.canvas.title = !item ? '' : !isText(item) ? item.sourceFile.name : item.shape ? findSticker(item.shape).label : item.content;
+      const id = e.pointerType === 'mouse' ? item?.id ?? null : null;
+      if (id !== this.hovered) { this.hovered = id; this.draw(); }
       return;
     }
     this.pointer = { x, y };
@@ -503,7 +518,7 @@ export class Timeline {
     }
 
     const row = y < top ? first : y >= bottom ? last : rowAt(state, same, y) ?? from;
-    const at = (time: number) => ({ item, row, start: time, top: rowTop(state, row) + (kind === 'text' ? row.height - 8 - row.clipHeight : kind === 'audio' ? 8 : 9) });
+    const at = (time: number) => ({ item, row, start: time, top: rowTop(state, row) + (kind === 'text' ? row.height - row.clipHeight : row.clipY) });
     if (isText(item)) {
       const floating = at(start);
       if (row === from) floating.top = clipTop(state, row, item);
@@ -555,7 +570,7 @@ export class Timeline {
   /** Scrolls while the pointer is held at the left or right end. */
   private scrollAtEdge(then: () => void): void {
     const width = this.canvas.clientWidth;
-    const speed = () => this.pointer.x > width - 24 ? 1 : this.pointer.x < HEADER_WIDTH + 12 ? -1 : 0;
+    const speed = () => this.pointer.x > width - 24 ? 1 : this.pointer.x < headerWidth + 12 ? -1 : 0;
     if (speed() === 0) { this.stopScrolling(); return; }
     this.scrollTimer ??= setInterval(() => {
       this.state.scrollX = Math.max(0, this.state.scrollX + speed() * 12 / this.state.zoom);
@@ -576,7 +591,7 @@ export class Timeline {
     e.preventDefault();
     const { state } = this;
     if (e.ctrlKey || e.metaKey) {
-      this.setZoom(state.zoom * Math.exp(-e.deltaY * 0.0015), Math.max(HEADER_WIDTH, this.point(e)[0]));
+      this.setZoom(state.zoom * Math.exp(-e.deltaY * 0.0015), Math.max(headerWidth, this.point(e)[0]));
       return;
     }
     if (e.shiftKey) state.scrollY += e.deltaY || e.deltaX;

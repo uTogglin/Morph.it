@@ -1,5 +1,5 @@
 // ── Library ───────────────────────────────────────────────────────────────────
-// The panels behind the first five buttons: files, filters, transitions, titles, stickers.
+// Files, titles, stickers, filters and transitions: what is added with one click.
 
 import type { Clip, Track } from '../../types.ts';
 import { FILTERS, hasPreset, removeEffects, togglePreset } from '../../Filters.ts';
@@ -8,59 +8,99 @@ import { STICKERS, drawSticker, findSticker } from '../../Stickers.ts';
 import { addTrack, cutsOf, findClip, settle } from '../../TimelineEdits.ts';
 import { createTextClip, type TextClip } from '../../TextClip.ts';
 import { applyTextPreset, type TextPreset } from '../../TextPresets.ts';
-import { button, hint, make, row, slider } from '../Dom.ts';
-import { drawCover, tileGrid } from '../Tiles.ts';
-import type { Editor, Tool } from '../Editor.ts';
-import { showInspector } from './Picture.ts';
+import { NO_CLIP, button, clock, groups, hint, make, need, show, slider, topRow } from '../Dom.ts';
+import { drawCover, drawWhenSeen, shade, tileGrid } from '../Tiles.ts';
+import { isPhone } from '../Menu.ts';
+import type { Editor, MediaItem, View } from '../Editor.ts';
 
 // ── Files ─────────────────────────────────────────────────────────────────────
 
-const length = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+/** The light area for the first files. It stays the same element, its events are set by the page. */
+let start: HTMLElement | null = null;
 
-export const files: Tool = {
-  title: 'Import',
-  groups: ['All files', 'Videos', 'Sounds'],
-  render(body, editor, _, group) {
-    body.append(row(button('Add files', () => editor.addFiles(), { name: 'plus', primary: true, id: 've-add-files' })));
-    const shown = editor.media.filter(m => group === 'All files' || m.hasVideo === (group === 'Videos'));
-    if (shown.length === 0) {
-      body.append(hint(editor.media.length ? 'Nothing here yet.' : 'Add videos and sounds, or drop them here. They stay on your device.'));
+export const media: View = {
+  label: 'Media',
+  render({ body }, editor) {
+    if (editor.media.length === 0) {
+      start ??= document.getElementById('ve-start')!;
+      start.hidden = false;
+      body.replaceWith(start);
       return;
     }
-    body.append(hint('Click a file to add it to the timeline again.'));
-    const grid = tileGrid('Files', shown.map((m, i) => ({
-      id: String(i), label: m.file.name, title: `${m.file.name}, ${length(m.duration)}`,
-      picture: m.hasVideo ? canvas => {
-        const picture = editor.pictures.frame(m.file, Math.min(1, m.duration / 2));
-        if (picture) drawCover(canvas, picture);
-      } : undefined,
-      icon: m.hasVideo ? undefined : 'trackAudio',
-      run: () => editor.addToTimeline(m),
-    })));
-    grid.querySelectorAll('.ve-tile-picture').forEach((picture, i) => picture.append(make('span', 've-tile-time', length(shown[i].duration))));
-    body.append(grid);
+    const header = body.parentElement!.querySelector('header')!;
+    const { el, now } = groups('media', ['Videos', 'Sounds'], () => editor.refresh());
+    header.append(el, button('Add files', () => editor.addFiles(), { name: 'plus', className: 'v-adds', key: 'add' }));
+    const files = editor.media.filter(m => now === 'All' || m.hasVideo === (now === 'Videos'));
+    if (files.length === 0) { body.append(hint(now === 'Videos' ? 'No videos here yet.' : 'No sounds here yet.')); return; }
+    body.append(make('div', 'mg', ...files.map(m => slide(m, editor))));
   },
 };
 
+function slide(item: MediaItem, editor: Editor): HTMLElement {
+  const { file, duration, hasVideo } = item;
+  const canvas = make('canvas');
+  canvas.width = 300;
+  canvas.height = 170;
+  const element = make('button', 'slide', make('span', hasVideo ? 'win' : 'win snd', canvas), make('figcaption', '', make('b', '', file.name), make('span', '', clock(duration))));
+  element.type = 'button';
+  element.title = `${file.name}: add it to the timeline again`;
+  element.dataset.key = `file-${editor.media.indexOf(item)}`;
+  drawWhenSeen(canvas, () => {
+    const ctx = canvas.getContext('2d')!;
+    if (hasVideo) {
+      const picture = editor.pictures.frame(file, Math.min(1, duration / 2));
+      if (!picture) return;
+      drawCover(canvas, picture);
+      element.style.setProperty('--p', average(picture));
+      return;
+    }
+    element.style.setProperty('--p', 'var(--snd2)');
+    const id = `file-${editor.media.indexOf(item)}`;
+    const peaks = editor.waves.getPeaks(id);
+    if (!peaks) { editor.waves.requestDecode(id, file, () => { if (canvas.isConnected) bars(ctx, editor.waves.getPeaks(id)!); }, duration); return; }
+    bars(ctx, peaks);
+  });
+  element.addEventListener('click', () => editor.addToTimeline(item));
+  return element;
+}
+
+/** The loudness of a sound as a few thick bars. */
+function bars(ctx: CanvasRenderingContext2D, peaks: Float32Array): void {
+  const { width, height } = ctx.canvas, count = 30, step = width / count;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#0b3d2b';
+  const loud = Array.from({ length: count }, (_, i) => {
+    let peak = 0;
+    for (let j = Math.floor(i / count * peaks.length); j < (i + 1) / count * peaks.length; j++) peak = Math.max(peak, peaks[j]);
+    return Math.sqrt(peak);
+  });
+  const top = Math.max(0.01, ...loud);
+  ctx.beginPath();
+  loud.forEach((v, i) => { const h = Math.max(5, v / top * height * 0.72); ctx.roundRect(i * step + step * 0.25, (height - h) / 2, step * 0.5, h, step / 4); });
+  ctx.fill();
+}
+
+const one = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true })!;
+function average(picture: ImageBitmap): string {
+  one.drawImage(picture, 0, 0, 1, 1);
+  const [r, g, b] = one.getImageData(0, 0, 1, 1).data;
+  return `rgb(${r} ${g} ${b})`;
+}
+
 // ── Filters ───────────────────────────────────────────────────────────────────
 
-export const filters: Tool = {
-  title: 'Filters',
-  groups: ['All filters', 'Color', 'Light and blur', 'Stylized'],
-  render(body, editor, _, group) {
-    const { clip } = editor;
-    if (clip?.effects.some(e => e.tag?.startsWith('filter:'))) {
-      body.append(row(button('Remove all', () => editor.edit(() => removeEffects(clip, e => !!e.tag?.startsWith('filter:'))), { name: 'trash' })));
-    }
-    const base = editor.pictures.of(clip);
-    body.append(tileGrid('Filters', FILTERS.filter(f => group === 'All filters' || f.group === group).map(f => ({
-      id: f.id, label: f.label, on: !!clip && hasPreset(clip, `filter:${f.id}`),
-      picture: canvas => drawCover(canvas, editor.pictures.withEffects(clip, `filter:${f.id}`, () => [f.create()]) ?? base),
-      run: () => {
-        const target = editor.target();
-        if (target) editor.edit(() => togglePreset(target, f, 'filter', false));
-        else editor.notify('Add a video clip first.');
-      },
+export const filters: View = {
+  label: 'Filters',
+  render({ top, body }, editor) {
+    const clip = editor.shown;
+    if (!clip) { top.append(need(NO_CLIP)); return; }
+    const { el, now } = groups('filters', ['Colour', 'Light and blur', 'Stylised'], () => editor.refresh());
+    const any = clip.effects.some(e => e.tag?.startsWith('filter:'));
+    top.append(topRow(el, any && button('Remove all', () => editor.edit(() => removeEffects(clip, e => !!e.tag?.startsWith('filter:'))), { name: 'bin' })));
+    body.append(tileGrid('Filters', FILTERS.filter(f => now === 'All' || f.group === now).map(f => ({
+      id: f.id, label: f.label, on: hasPreset(clip, `filter:${f.id}`),
+      picture: canvas => drawCover(canvas, editor.pictures.withEffects(clip, `filter:${f.id}`, () => [f.create()]) ?? editor.pictures.of(clip)),
+      run: () => { const target = editor.target(); if (target) editor.edit(() => togglePreset(target, f, 'filter', false)); },
     }))));
   },
 };
@@ -69,6 +109,7 @@ export const filters: Tool = {
 
 let transitionSeconds = DEFAULT_TRANSITION_SECONDS;
 let lastKind = 'dissolve';
+const NO_CUT = 'Transitions go between two clips that touch.';
 
 /** The cut that a click applies to: the selected one, one beside the selected clip, or the one nearest to the playhead. */
 function currentCut(editor: Editor): Clip | null {
@@ -82,53 +123,49 @@ function currentCut(editor: Editor): Clip | null {
     const after = track.clips.find(c => clipBefore(track, c) === editor.clip);
     if (after) return after;
   }
-  const time = editor.engine.time;
+  const { time } = editor.engine;
   return tracks.flatMap(cutsOf).sort((a, b) => Math.abs(a.timelineStart - time) - Math.abs(b.timelineStart - time))[0] ?? null;
 }
 
-export function addToAllCuts(editor: Editor): void {
+function addToAllCuts(editor: Editor): void {
   const cuts = editor.project.tracks.filter(t => t.kind === 'video').flatMap(cutsOf);
-  if (cuts.length === 0) { editor.notify('Transitions go between two clips that touch.'); return; }
+  if (cuts.length === 0) { editor.notify(NO_CUT); return; }
   const all = cuts.every(c => c.transitionIn);
   editor.edit(() => { for (const c of cuts) if (all || !c.transitionIn) c.transitionIn = { kind: lastKind, duration: transitionSeconds }; });
   editor.notify(`Transitions added to ${cuts.length} ${cuts.length === 1 ? 'cut' : 'cuts'}.`);
 }
 
-export const transitions: Tool = {
-  title: 'Transitions',
-  groups: ['All transitions', 'Fades', 'Wipes', 'Slides', 'Shapes'],
-  render(body, editor, _, group) {
+export const transitions: View = {
+  label: 'Transitions',
+  render({ top, body }, editor) {
     const cut = currentCut(editor);
-    const current = cut?.transitionIn;
-    const from = cut && clipBefore(findClip(editor.project, cut.id)!.track, cut);
-    const a = editor.pictures.of(from ?? null, 'day'), b = editor.pictures.of(cut, 'dusk');
-    const bar = row(
-      slider({
-        label: 'Seconds', min: 0.2, max: 4, step: 0.1, value: current?.duration ?? transitionSeconds, show: v => v.toFixed(1), key: 'transition-seconds',
-        input: v => { transitionSeconds = v; if (current) { current.duration = v; editor.live(); } },
-      }),
-      button('Add to all cuts', () => addToAllCuts(editor), { name: 'wizard' }),
-      current && button('Remove', () => editor.edit(() => { cut!.transitionIn = undefined; }), { name: 'trash' }),
-    );
-    body.append(bar);
-    if (!cut) body.append(hint('Transitions go between two clips that touch.'));
+    if (!cut) { top.append(need(NO_CUT)); return; }
+    const current = cut.transitionIn;
+    const from = clipBefore(findClip(editor.project, cut.id)!.track, cut);
+    const { el, now } = groups('transitions', ['Fades', 'Wipes', 'Slides', 'Shapes'], () => editor.refresh());
+    const length = slider({
+      label: 'Length', min: 0.2, max: 4, step: 0.1, value: current?.duration ?? transitionSeconds, show: show.seconds, key: 'transition-seconds',
+      input: v => { transitionSeconds = v; if (cut.transitionIn) { cut.transitionIn.duration = v; editor.live(); } },
+    });
+    length.classList.add('in');
+    top.append(topRow(el), topRow(length,
+      current && button('Remove', () => editor.edit(() => { cut.transitionIn = undefined; }), { name: 'bin' }),
+      button('Add to all cuts', () => addToAllCuts(editor))));
     const draw = (id: string) => (canvas: HTMLCanvasElement, p: number) => {
       const ctx = canvas.getContext('2d')!;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      drawTransition(ctx, id, a, b, p, canvas.width, canvas.height);
+      drawTransition(ctx, id, editor.pictures.of(from), editor.pictures.of(cut, true), p, canvas.width, canvas.height);
     };
-    body.append(tileGrid('Transitions', TRANSITIONS.filter(t => group === 'All transitions' || t.group === group).map(t => ({
+    body.append(tileGrid('Transitions', TRANSITIONS.filter(t => now === 'All' || t.group === now).map(t => ({
       id: t.id, label: t.label, on: current?.kind === t.id,
       picture: canvas => draw(t.id)(canvas, 0.45),
       animate: draw(t.id),
       run: () => {
         lastKind = t.id;
-        const target = currentCut(editor);
-        if (!target) { editor.notify('Transitions go between two clips that touch.'); return; }
         editor.edit(() => {
-          target.transitionIn = target.transitionIn?.kind === t.id ? undefined : { kind: t.id, duration: target.transitionIn?.duration ?? transitionSeconds };
+          cut.transitionIn = cut.transitionIn?.kind === t.id ? undefined : { kind: t.id, duration: cut.transitionIn?.duration ?? transitionSeconds };
         });
-        if (target.transitionIn && !editor.engine.playing) editor.seek(target.timelineStart);
+        if (cut.transitionIn && !editor.engine.playing) editor.seek(cut.timelineStart);
       },
     }))));
   },
@@ -144,14 +181,14 @@ interface TitleStyle {
   motion?: TextPreset;
 }
 
+const PLAIN: TitleStyle = { id: 'plain', label: 'Plain', text: 'Text', font: 'Arial', weight: 400, size: 48, color: '#ffffff' };
 const TITLES: TitleStyle[] = [
-  { id: 'plain', label: 'Plain', text: 'Text', font: 'Arial', weight: 400, size: 48, color: '#ffffff' },
   { id: 'headline', label: 'Headline', text: 'Headline', font: 'Arial', weight: 800, size: 150, color: '#ffffff' },
   { id: 'poster', label: 'Poster', text: 'POSTER', font: 'Impact', weight: 400, size: 190, color: '#ffc93c' },
   { id: 'elegant', label: 'Elegant', text: 'Elegant', font: 'Georgia', weight: 400, italic: true, size: 130, color: '#ffffff', motion: 'fadeIn' },
   { id: 'subtitle', label: 'Subtitle', text: 'Subtitle', font: 'Arial', weight: 600, size: 58, color: '#ffffff', y: 0.89 },
-  { id: 'lower', label: 'Lower third', text: 'Name', font: 'Arial', weight: 700, size: 76, color: '#ffffff', x: 0.24, y: 0.78, motion: 'slideInLeft' },
-  { id: 'corner', label: 'Corner', text: 'Place', font: 'Verdana', weight: 400, size: 44, color: '#ffffff', x: 0.86, y: 0.1 },
+  { id: 'lower', label: 'Name', text: 'Name', font: 'Arial', weight: 700, size: 76, color: '#ffffff', x: 0.24, y: 0.78, motion: 'slideInLeft' },
+  { id: 'corner', label: 'Place', text: 'Place', font: 'Verdana', weight: 400, size: 44, color: '#ffffff', x: 0.86, y: 0.1 },
   { id: 'typewriter', label: 'Typewriter', text: 'Once upon a time', font: 'Courier New', weight: 700, size: 84, color: '#ffffff', motion: 'typewriter' },
   { id: 'credits', label: 'Credits', text: 'The end', font: 'Times New Roman', weight: 400, size: 110, color: '#e8e2d0', motion: 'fadeOut' },
   { id: 'bright', label: 'Bright', text: 'Bright', font: 'Trebuchet MS', weight: 800, size: 140, color: '#2ee6d6', motion: 'slideInRight' },
@@ -183,63 +220,52 @@ function addTitle(editor: Editor, style: TitleStyle): void {
       fontFamily: style.font, fontWeight: style.weight, fontStyle: style.italic ? 'italic' : 'normal',
       fontSize: Math.round(style.size * Math.min(width / 1920 * 1.2, height / 1080)), color: style.color,
     });
-    if (style.motion) applyTextPreset(clip, style.motion, width);
+    if (style.motion) { applyTextPreset(clip, style.motion, width); clip.motion = `text:${style.motion}`; }
   });
-  editor.openTool('titles', 1);
+  editor.options(0);
 }
 
-export const titles: Tool = {
-  title: 'Titles',
-  tabs: ['Styles', 'Edit'],
-  render(body, editor, tab) {
-    if (tab === 1) {
-      if (editor.text) showInspector(body, editor, 'text');
-      else body.append(hint('Select a title on the timeline, or add one under "Styles".'));
-      return;
-    }
-    body.append(
-      row(button('Add text', () => {
-        addTitle(editor, TITLES[0]);
-        editor.notify('Text added. Double-click it in the preview to change the words.');
-      }, { name: 'plus', primary: true, id: 'editor-add-text-btn' })),
-      tileGrid('Titles', TITLES.slice(1).map(s => ({
-        id: s.id, label: s.label, run: () => addTitle(editor, s),
-        picture: canvas => {
-          const ctx = canvas.getContext('2d')!;
-          drawCover(canvas, editor.pictures.of(null, 'dusk'));
-          ctx.fillStyle = 'rgba(18, 20, 32, 0.6)';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.fillStyle = s.color;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          const font = (size: number) => `${s.italic ? 'italic ' : ''}${s.weight} ${size}px "${s.font}"`;
-          ctx.font = font(40);
-          ctx.font = font(Math.min(40, 40 * 230 / ctx.measureText(s.text).width));
-          ctx.fillText(s.text, canvas.width / 2, canvas.height / 2);
-        },
-      }))),
-    );
+export const titles: View = {
+  label: 'Titles',
+  render({ top, body }, editor) {
+    top.append(topRow(button('Plain text', () => {
+      addTitle(editor, PLAIN);
+      editor.notify('Text added. Double-click it in the picture to change the words.');
+    }, { name: 'plus', id: 'editor-add-text-btn' })));
+    body.append(tileGrid('Titles', TITLES.map(s => ({
+      id: s.id, label: s.label, run: () => addTitle(editor, s),
+      picture: canvas => {
+        drawCover(canvas, editor.pictures.of(editor.shown, true));
+        const ctx = shade(canvas, 0.58);
+        const { width: w, height: h } = canvas;
+        ctx.fillStyle = s.color;
+        ctx.textBaseline = 'middle';
+        const size = Math.max(24, s.size * 0.33);
+        const font = (px: number) => `${s.italic ? 'italic ' : ''}${s.weight} ${px}px "${s.font}"`;
+        ctx.font = font(size);
+        ctx.font = font(Math.min(size, size * (w - 30) / ctx.measureText(s.text).width));
+        const x = s.x ?? 0.5, edge = x < 0.4 ? 'left' : x > 0.6 ? 'right' : 'center';
+        ctx.textAlign = edge;
+        ctx.fillText(s.text, edge === 'left' ? 24 : edge === 'right' ? w - 22 : w / 2, (s.y ?? 0.5) * h);
+      },
+    }))));
   },
 };
 
-export const stickers: Tool = {
-  title: 'Stickers',
-  tabs: ['Shapes', 'Edit'],
-  groups: ['All stickers', 'Shapes', 'Marks', 'Arrows', 'Nature'],
-  render(body, editor, tab, group) {
-    if (tab === 1) {
-      if (editor.text?.shape) showInspector(body, editor, 'text');
-      else body.append(hint('Select a sticker on the timeline first.'));
-      return;
-    }
-    body.append(tileGrid('Stickers', STICKERS.filter(s => group === 'All stickers' || s.group === group).map(s => ({
+export const stickers: View = {
+  label: 'Stickers',
+  render({ top, body }, editor) {
+    const { el, now } = groups('stickers', ['Shapes', 'Marks', 'Arrows', 'Nature'], () => editor.refresh());
+    top.append(topRow(el));
+    body.append(tileGrid('Stickers', STICKERS.filter(s => now === 'All' || s.group === now).map(s => ({
       id: s.id, label: s.label,
       picture: canvas => {
         const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = '#232738';
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#1d1d22';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.translate(canvas.width / 2, canvas.height / 2);
-        drawSticker(ctx, s.id, 105, s.color);
+        drawSticker(ctx, s.id, 100, s.color);
         ctx.setTransform(1, 0, 0, 1, 0, 0);
       },
       run: () => {
@@ -248,6 +274,7 @@ export const stickers: Tool = {
           clip.style.color = s.color;
           clip.style.fontSize = Math.round(Math.min(editor.project.width, editor.project.height) * 0.35);
         });
+        if (isPhone()) editor.notify('Sticker added. Drag it in the picture to move it.');
       },
     }))));
   },

@@ -66,6 +66,8 @@ export class PlaybackEngine {
 
   /** Changes how a clip is shown without changing the project, while a tool is open. */
   view: ((clip: Clip) => Clip) | undefined;
+  /** Id of the title that is being typed in the preview. */
+  typing: string | undefined;
 
   private _refreshWanted = false;
   private _refreshing    = false;
@@ -390,7 +392,7 @@ export class PlaybackEngine {
       await compose(
         this.ctx2d, this.project, t, layersAt(this.project, t),
         clip => this.decoders.get(clip.id)?.latestFrame,
-        this.effectChain, this._textRenderer, { view: this.view },
+        this.effectChain, this._textRenderer, { view: this.view, typing: this.typing },
       ).catch(e => console.warn('[PlaybackEngine] could not draw the frame:', e));
     } finally {
       this._rendering = false;

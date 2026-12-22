@@ -76,6 +76,8 @@ export function animatedEffects(clip: Pick<Clip, 'effects' | 'keyframeTracks'>, 
 export interface ComposeOptions {
   /** Changes a clip for display, e.g. to show it uncropped while the crop is edited. */
   view?: (clip: Clip) => Clip;
+  /** The title that is being typed in the preview, which draws it itself. */
+  typing?: string;
   /** Called between slow steps; throw to stop. */
   check?: () => void;
 }
@@ -95,7 +97,7 @@ function mixer(ctx: Ctx, width: number, height: number): OffscreenCanvasRenderin
 export async function compose(
   ctx: Ctx, project: Project, t: number, layers: Layer[],
   frameOf: (clip: Clip) => VideoFrame | null | undefined,
-  chain: EffectChain, text: TextRenderer, { view = c => c, check }: ComposeOptions = {},
+  chain: EffectChain, text: TextRenderer, { view = c => c, typing, check }: ComposeOptions = {},
 ): Promise<void> {
   const { width, height } = project;
   const picture = async (source: Clip): Promise<ImageBitmap | null> => {
@@ -139,7 +141,7 @@ export async function compose(
   for (const track of project.tracks) {
     if (track.kind !== 'text' || track.muted) continue;
     for (const clip of track.textClips ?? []) {
-      if (!textClipActiveAt(clip, t)) continue;
+      if (!textClipActiveAt(clip, t) || clip.id === typing) continue;
       const bitmap = text.render(clip, t - clip.timelineStart);
       ctx.drawImage(bitmap, 0, 0);
       bitmap.close();

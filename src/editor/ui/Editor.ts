@@ -1,42 +1,43 @@
 // ── Editor ────────────────────────────────────────────────────────────────────
-// What the tools and bars know about the rest of the editor.
+// What the panels and bars know about the rest of the editor.
 
 import type { Clip, Project } from '../types.ts';
 import type { TextClip } from '../TextClip.ts';
 import type { PlaybackEngine } from '../PlaybackEngine.ts';
 import type { Timeline } from '../timeline/Timeline.ts';
 import type { Filmstrip } from '../Filmstrip.ts';
+import type { WaveformCache } from '../WaveformCache.ts';
+import type { Item } from '../TimelineEdits.ts';
 import type { Stage } from './Stage.ts';
-import type { ColorGradingPanel } from '../ColorGradingPanel.ts';
-import type { TextInspectorPanel } from '../TextInspectorPanel.ts';
-import type { AudioTrackPanel } from '../AudioTrackPanel.ts';
 import type { TilePictures } from './Tiles.ts';
 
 export interface MediaItem { file: File; duration: number; hasVideo: boolean; width?: number; height?: number }
+
+/** The buttons at the far left. */
+export type RailId = 'media' | 'titles' | 'effects' | 'moves' | 'colour' | 'sound';
 
 export interface Editor {
   readonly project: Project;
   readonly engine: PlaybackEngine;
   readonly timeline: Timeline;
   readonly strips: Filmstrip;
+  readonly waves: WaveformCache;
   readonly pictures: TilePictures;
   readonly stage: Stage;
-  /** Files that were opened, for the import panel. */
+  /** Files that were opened. */
   readonly media: MediaItem[];
-  /** The three panels that existed before the tools, and their places. */
-  readonly inspectors: {
-    grading: { panel: ColorGradingPanel; element: HTMLElement };
-    text: { panel: TextInspectorPanel; element: HTMLElement };
-    audio: { panel: AudioTrackPanel; element: HTMLElement };
-  };
 
+  /** What is selected, if it's one thing. */
+  readonly item: Item | null;
   /** The selected clip of a video track. */
   readonly clip: Clip | null;
   /** The selected title or sticker. */
   readonly text: TextClip | null;
-  /** The selected clip of any kind that has sound. */
+  /** The selected clip of a sound track. */
   readonly soundClip: Clip | null;
-  /** The selected video clip. If nothing is selected, selects the one that is visible. */
+  /** The video clip that the panels change: the selected one or, if nothing is selected, the one in the preview. */
+  readonly shown: Clip | null;
+  /** `shown`, selected from now on. */
   target(): Clip | null;
 
   /** Makes a change that is one step to undo, and updates everything. */
@@ -48,29 +49,28 @@ export interface Editor {
   select(id: string | null): void;
   seek(time: number): void;
   notify(message: string): void;
-  openTool(id: ToolId, tab?: number): void;
-  /** Builds the open tool again. */
-  refreshTool(): void;
+  /** Opens a panel of the rail. */
+  open(rail: RailId, tab?: number): void;
+  /** Opens the options of what is selected. */
+  options(tab?: number): void;
+  /** Builds the open panel again. */
+  refresh(): void;
   /** The size of a clip's picture in pixels. */
   sizeOf(clip: Clip): { width: number; height: number };
   addFiles(): void;
   addToTimeline(item: MediaItem): void;
 }
 
-export type ToolId =
-  | 'import' | 'filters' | 'transitions' | 'titles' | 'stickers'
-  | 'all' | 'color' | 'crop' | 'animation' | 'pan' | 'pip' | 'conceal' | 'chroma' | 'speed' | 'scenes' | 'properties'
-  | 'volume' | 'mixer';
+/** Where a view puts its parts: rows that stay in place, and below them what scrolls. */
+export interface Place { top: HTMLElement; body: HTMLElement }
 
-export interface Tool {
-  title: string;
-  tabs?: string[];
-  /** Groups in the list at the left; the chosen one is given to `render`. */
-  groups?: string[];
-  /** Builds the panel. Called again after edits and when the selection changes. */
-  render(body: HTMLElement, editor: Editor, tab: number, group: string): void;
-  /** The playhead moved, or a picture for the tiles got ready. */
+/** One tab of a panel. */
+export interface View {
+  label: string;
+  /** Builds the tab. Called again after edits and when the selection changes. */
+  render(place: Place, editor: Editor): void;
+  /** The playhead moved, or playing began or stopped. */
   update?(editor: Editor): void;
-  /** Called when another tool or tab opens. */
+  /** Called when another tab or panel opens. */
   close?(editor: Editor): void;
 }

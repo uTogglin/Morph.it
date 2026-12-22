@@ -1,7 +1,5 @@
-import "./legacy.css";
+import "./video.css";
 import type { Page } from "../../app/shell.ts";
 import { initEditorPage } from "../../editor-page.ts";
 
-initEditorPage();
-
-export const page: Page = {};
+export const page: Page = initEditorPage();

@@ -1,20 +1,20 @@
 // ── Picture ───────────────────────────────────────────────────────────────────
-// The tools that change the picture of one clip.
+// The tabs that change the picture of one clip.
 
-import type { ChromaKeyParams, Clip, ClipFraming, ConcealParams, Effect } from '../../types.ts';
-import { CONCEAL_MODES, DEFAULT_FRAMING, createChromaKeyEffect, createConcealEffect } from '../../types.ts';
+import type { ChromaKeyParams, Clip, ClipFraming, ConcealParams, Effect, LutParams } from '../../types.ts';
+import { CONCEAL_MODES, DEFAULT_FRAMING, createChromaKeyEffect, createColorCorrectEffect, createConcealEffect, createLutEffect } from '../../types.ts';
 import { GRADES, addPictureEffect, hasPreset, removeEffects, togglePreset } from '../../Filters.ts';
 import { clipEnd } from '../../Transitions.ts';
-import { setSpeed, settle, splitItems } from '../../TimelineEdits.ts';
-import { button, choice, hint, make, row, slider } from '../Dom.ts';
+import { splitItems } from '../../TimelineEdits.ts';
+import { loadCubeLutFile } from '../../LutParser.ts';
+import { progressBar } from '../../../ui/kit.ts';
+import { NO_CLIP, button, colours, hint, labelled, low, make, need, pick, row, section, show, slider, two, wide } from '../Dom.ts';
+import { clipKeys, keyed, param, type Keyed, type Prop, type Range } from '../Keyed.ts';
 import { drawCover, tileGrid } from '../Tiles.ts';
 import type { Rect } from '../Stage.ts';
-import type { Editor, Tool } from '../Editor.ts';
-import { NO_CLIP } from './Motion.ts';
+import type { Editor, View } from '../Editor.ts';
 
-const percent = (v: number) => `${Math.round(v * 100)} %`;
-
-/** Shows the clip differently in the preview while a tool is open, except during playback. */
+/** Shows the clip differently in the preview while a tab is open, except during playback. */
 function viewClip(editor: Editor, clip: Clip, change: (clip: Clip) => Clip): void {
   editor.engine.view = c => c.id === clip.id && !editor.engine.playing ? change(c) : c;
   editor.engine.refresh();
@@ -32,50 +32,109 @@ const visibleNow = (editor: Editor, clip: Clip) => {
 };
 const withoutMoves = (clip: Clip): Clip => ({ ...clip, effects: clip.effects.filter(e => e.kind !== 'transform' && e.kind !== 'crop') });
 
-// ── Color ─────────────────────────────────────────────────────────────────────
+// ── Looks ─────────────────────────────────────────────────────────────────────
 
-export const color: Tool = {
-  title: 'Color Adjustments',
-  tabs: ['Easy', 'Advanced'],
-  render(body, editor, tab) {
-    const { clip } = editor;
-    if (tab === 1) {
-      if (!clip) { body.append(hint(NO_CLIP)); return; }
-      showInspector(body, editor, 'grading');
-      return;
-    }
-    const base = editor.pictures.of(clip);
-    body.append(tileGrid('Color Adjustments', GRADES.map(preset => ({
-      id: preset.id, label: preset.label, on: !!clip && hasPreset(clip, `grade:${preset.id}`),
-      picture: canvas => drawCover(canvas, editor.pictures.withEffects(clip, `grade:${preset.id}`, () => [preset.create()]) ?? base),
-      run: () => {
-        const target = editor.target();
-        if (target) editor.edit(() => togglePreset(target, preset, 'grade', true));
-        else editor.notify('Add a video clip first.');
-      },
+export const looks: View = {
+  label: 'Looks',
+  render({ top, body }, editor) {
+    const clip = editor.shown;
+    if (!clip) { top.append(need(NO_CLIP)); return; }
+    body.append(tileGrid('Looks', GRADES.map(preset => ({
+      id: preset.id, label: preset.label, on: hasPreset(clip, `grade:${preset.id}`),
+      picture: canvas => drawCover(canvas, editor.pictures.withEffects(clip, `grade:${preset.id}`, () => [preset.create()]) ?? editor.pictures.of(clip)),
+      run: () => { const target = editor.target(); if (target) editor.edit(() => togglePreset(target, preset, 'grade', true)); },
     }))));
   },
 };
 
-/** Puts one of the three original panels into a tool. */
-export function showInspector(body: HTMLElement, editor: Editor, which: 'grading' | 'text' | 'audio'): void {
-  void body;
-  editor.inspectors[which].element.hidden = false;
+// ── Adjust ────────────────────────────────────────────────────────────────────
+
+export const COLOUR: Range[] = [
+  ['brightness', 'Brightness', -1, 1, 0.01, show.signed],
+  ['contrast', 'Contrast', -1, 1, 0.01, show.signed],
+  ['saturation', 'Colour strength', -1, 1, 0.01, show.signed],
+  ['hue', 'Shift colours', -180, 180, 1, show.degrees],
+  ['temperature', 'Cool to warm', -1, 1, 0.01, show.signed],
+  ['tint', 'Green to pink', -1, 1, 0.01, show.signed],
+];
+const BANDS = [['lift', 'Shadows'], ['gamma', 'Midtones'], ['gain', 'Highlights']] as const;
+type Band = typeof BANDS[number][0];
+let band: Band = 'lift';
+
+/** Midtones and highlights are factors around 1, but read like all the others: 0 changes nothing. */
+const SCALES: Record<Band, Prop['scale']> = {
+  lift: undefined,
+  gamma: { from: v => v < 1 ? (v - 1) / 0.9 : (v - 1) / 3, to: v => v < 0 ? 1 + v * 0.9 : 1 + v * 3 },
+  gain: { from: v => v < 1 ? v - 1 : (v - 1) / 3, to: v => v < 0 ? 1 + v : 1 + v * 3 },
+};
+
+/** The sliders of a colour correction, also for the list of effects. */
+export function colourSliders(editor: Editor, clip: Clip, find: () => Effect | undefined, ensure?: () => void): { sliders: Keyed[]; elements: HTMLElement[] } {
+  const target = clipKeys(editor, clip), make_ = (p: Prop) => keyed(p, target, editor);
+  const basic = COLOUR.map(r => make_(param(r, find, { ensure })));
+  const parts = [['R', 'Red'], ['G', 'Green'], ['B', 'Blue']].map(([c, name]) =>
+    make_(param([band + c, name, -1, 1, 0.01, show.signed], find, { ensure, neutral: band === 'lift' ? 0 : 1, scale: SCALES[band] })));
+  return {
+    sliders: [...basic, ...parts],
+    elements: [
+      ...basic.map(s => s.el), wide(section('Tint one part of the light')),
+      wide(pick('Part of the light', BANDS, band, v => { band = v; editor.refresh(); })), ...parts.map(s => s.el),
+    ],
+  };
 }
 
-export const properties: Tool = {
-  title: 'Clip Properties',
-  render(body, editor) {
-    if (editor.text) { showInspector(body, editor, 'text'); return; }
-    if (editor.clip) { showInspector(body, editor, 'grading'); return; }
-    if (editor.soundClip) { showInspector(body, editor, 'audio'); return; }
-    showInspector(body, editor, 'grading'); // Says that nothing is selected
+/** Lets the user choose a .cube file for an effect; `effect` may only be made then. */
+export function chooseLut(editor: Editor, effect: () => Effect): void {
+  const input = make('input');
+  input.type = 'file';
+  input.accept = '.cube';
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const { lutData, size } = await loadCubeLutFile(file);
+      editor.edit(() => { Object.assign(effect().params, { lutData, size, name: file.name }); });
+    } catch (e) {
+      console.warn('[editor] could not read a colour file:', e);
+      editor.notify(`“${file.name}” is not a colour file that can be read here.`);
+    }
+  });
+  input.click();
+}
+export const LUT_STRENGTH: Range = ['opacity', 'Strength', 0, 1, 0.01, show.percent];
+
+let adjusting: Keyed[] = [];
+export const adjust: View = {
+  label: 'Adjust',
+  close: () => { adjusting = []; },
+  update() { for (const s of adjusting) s.update(); },
+  render({ top, body }, editor) {
+    adjusting = [];
+    const clip = editor.shown;
+    if (!clip) { top.append(need(NO_CLIP)); return; }
+    const find = () => clip.effects.find(e => e.kind === 'colorCorrect' && !e.tag);
+    const { sliders, elements } = colourSliders(editor, clip, find, () => { if (!find()) addPictureEffect(clip, createColorCorrectEffect()); });
+    adjusting = sliders;
+
+    const lut = () => clip.effects.find(e => e.kind === 'lut' && !e.tag);
+    const loaded = lut(), params = loaded?.params as LutParams | undefined;
+    const choose = button(params?.size ? params.name ?? 'Another file' : 'Choose file', () => chooseLut(editor, () => {
+      let effect = lut();
+      if (!effect) addPictureEffect(clip, effect = createLutEffect());
+      return effect;
+    }), { name: 'folder', key: 'lut' });
+    const strength = params?.size ? keyed(param(LUT_STRENGTH, lut, { neutral: 1 }), clipKeys(editor, clip), editor) : null;
+    if (strength) adjusting.push(strength);
+    body.append(two(...elements), section('Colour file'), two(
+      make('div', '', hint('A .cube file with a look from another app.', 'gap'), row(choose, loaded && button('Remove', () => editor.edit(() => removeEffects(clip, e => e === loaded)), { name: 'bin', key: 'lut-off' }))),
+      strength?.el,
+    ));
   },
 };
 
-// ── Crop and rotate ───────────────────────────────────────────────────────────
+// ── Crop ──────────────────────────────────────────────────────────────────────
 
-const SHAPES: [string, string][] = [['free', 'Free'], ['16:9', '16:9'], ['9:16', '9:16'], ['4:3', '4:3'], ['1:1', '1:1']];
+const SHAPES = [['free', 'Free'], ['16:9', '16:9'], ['9:16', '9:16'], ['4:3', '4:3'], ['1:1', '1:1']] as const;
 let shape = 'free';
 
 /** Where the whole picture lies in the frame, as fractions. */
@@ -120,42 +179,43 @@ export function turn(clip: Clip, by: 90 | 270): void {
   clip.framing = f;
 }
 
-export const crop: Tool = {
-  title: 'Crop and Rotate',
+export const crop: View = {
+  label: 'Crop',
   close: normalView,
   update: editor => { if (editor.clip) placeCrop(editor, editor.clip); },
-  render(body, editor) {
+  render({ body }, editor) {
     const { clip } = editor;
-    if (!clip) { normalView(editor); body.append(hint(NO_CLIP)); return; }
+    if (!clip) { normalView(editor); return; }
     const framing = { ...DEFAULT_FRAMING, ...clip.framing };
     const edit = (change: (f: ClipFraming) => void) => editor.edit(() => {
       const f = { ...DEFAULT_FRAMING, ...clip.framing };
       change(f);
       clip.framing = f;
     });
-    body.append(
-      row(
-        button('Left', () => editor.edit(() => turn(clip, 270)), { name: 'undo', title: 'Rotate left' }),
-        button('Right', () => editor.edit(() => turn(clip, 90)), { name: 'redo', title: 'Rotate right' }),
-        button('Flip', () => edit(f => { f.flipX = !f.flipX; [f.left, f.right] = [f.right, f.left]; }), { name: 'flipX', title: 'Flip left and right' }),
-        button('Flip', () => edit(f => { f.flipY = !f.flipY; [f.top, f.bottom] = [f.bottom, f.top]; }), { name: 'flipY', title: 'Flip top and bottom' }),
-        button('Reset', () => { shape = 'free'; editor.edit(() => { clip.framing = undefined; }); }),
-      ),
-      choice('Crop shape', SHAPES, shape, value => {
+    const className = 'st-b v-sq';
+    body.append(two(
+      wide(labelled('Shape', pick('Crop shape', SHAPES, shape, value => {
         shape = value;
         const aspect = frameAspect(editor);
-        if (!aspect) { editor.refreshTool(); return; }
+        if (!aspect) { editor.refresh(); return; }
         const b = pictureBounds(editor, clip);
         const w = Math.min(b.w, b.h * aspect), h = w / aspect;
         editor.edit(() => setCrop(clip, { x: b.x + (b.w - w) / 2, y: b.y + (b.h - h) / 2, w, h }, b));
-      }),
-      choice('In the frame', [['fit', 'Fit'], ['fill', 'Fill']], framing.fill ? 'fill' : 'fit', value => edit(f => { f.fill = value === 'fill'; })),
+      }))),
+      labelled('Turn and flip', row(
+        button('', () => editor.edit(() => turn(clip, 270)), { name: 'undo', title: 'Turn left', className }),
+        button('', () => editor.edit(() => turn(clip, 90)), { name: 'redo', title: 'Turn right', className }),
+        button('', () => edit(f => { f.flipX = !f.flipX; [f.left, f.right] = [f.right, f.left]; }), { name: 'flipx', title: 'Flip left and right', className, pressed: framing.flipX }),
+        button('', () => edit(f => { f.flipY = !f.flipY; [f.top, f.bottom] = [f.bottom, f.top]; }), { name: 'flipy', title: 'Flip top and bottom', className, pressed: framing.flipY }),
+      )),
+      labelled('In the frame', pick('In the frame', [['fit', 'Fit'], ['fill', 'Fill']], framing.fill ? 'fill' : 'fit', value => edit(f => { f.fill = value === 'fill'; }))),
       slider({
-        label: 'Straighten', min: -45, max: 45, step: 0.5, value: framing.straighten, show: v => `${v}°`, key: 'straighten',
+        label: 'Straighten', min: -45, max: 45, step: 0.5, value: framing.straighten, show: show.degrees,
         input: v => { clip.framing = { ...DEFAULT_FRAMING, ...clip.framing, straighten: v }; editor.live(); },
       }),
-      hint('Drag the frame in the preview to crop. Play to see the result.'),
-    );
+      low(button('Reset', () => { shape = 'free'; editor.edit(() => { clip.framing = undefined; }); }, { name: 'undo', disabled: !clip.framing })),
+      wide(hint('Drag the frame in the picture to crop. Play to see the result.')),
+    ));
     viewClip(editor, clip, c => {
       const plain = withoutMoves(c);
       return { ...plain, framing: { ...DEFAULT_FRAMING, ...c.framing, left: 0, right: 0, top: 0, bottom: 0, fill: false } };
@@ -170,40 +230,37 @@ function placeCrop(editor: Editor, clip: Clip): void {
   editor.stage.showRect({
     rect: toRect({ ...DEFAULT_FRAMING, ...clip.framing }, bounds), bounds, aspect: frameAspect(editor), shade: true, label: 'Crop frame',
     change: rect => { setCrop(clip, rect, bounds); editor.live(); },
-    done: () => editor.commit(),
+    done: () => { editor.commit(); editor.refresh(); },
   });
 }
 
-// ── Highlight and conceal ─────────────────────────────────────────────────────
+// ── Hide or highlight ─────────────────────────────────────────────────────────
 
-const regionOf = (clip: Clip | null): Effect | undefined => clip?.effects.filter(e => e.kind === 'conceal')
-  .find((e, i, all) => e.id === region || i === all.length - 1 && !all.some(o => o.id === region));
+export const REGION_NAMES = ['Blur', 'Pixels', 'Spotlight'];
 /** The region that is being edited, if a clip has several. */
 let region = '';
+const regionsOf = (clip: Clip | null) => clip?.effects.filter(e => e.kind === 'conceal') ?? [];
+const regionOf = (clip: Clip | null): Effect | undefined => regionsOf(clip).find(e => e.id === region) ?? regionsOf(clip).at(-1);
 
-export const conceal: Tool = {
-  title: 'Highlight and Conceal',
+export const conceal: View = {
+  label: 'Hide or highlight',
   close: normalView,
-  update: editor => { if (editor.clip) placeRegion(editor, editor.clip); },
-  render(body, editor) {
-    const { clip } = editor;
-    const effect = regionOf(clip);
-    const regions = clip?.effects.filter(e => e.kind === 'conceal') ?? [];
-    const base = editor.pictures.of(clip);
+  update: editor => { if (editor.shown) placeRegion(editor, editor.shown); },
+  render({ top, body }, editor) {
+    const clip = editor.shown;
+    if (!clip) { normalView(editor); top.append(need(NO_CLIP)); return; }
+    const effect = regionOf(clip), regions = regionsOf(clip);
     const params = effect?.params as ConcealParams | undefined;
-    if (clip && regions.length > 1) {
-      body.append(choice('Region', regions.map((e, i): [string, string] => [e.id, String(i + 1)]), effect!.id, id => { region = id; editor.refreshTool(); }));
-    }
-    body.append(tileGrid('Highlight and Conceal', CONCEAL_MODES.map((label, mode) => ({
-      id: label.toLowerCase(), label, on: params?.mode === mode,
+    body.append(tileGrid('Hide or highlight', CONCEAL_MODES.map((id, mode) => ({
+      id: id.toLowerCase(), label: REGION_NAMES[mode], on: params?.mode === mode,
       picture: canvas => drawCover(canvas, editor.pictures.withEffects(clip, `conceal:${mode}`, () => {
         const example = createConcealEffect(mode);
         Object.assign(example.params, { w: 0.42, h: 0.6, round: 1, amount: 0.8 });
         return [example];
-      }) ?? base),
+      }) ?? editor.pictures.of(clip)),
       run: () => {
         const target = editor.target();
-        if (!target) { editor.notify('Add a video clip first.'); return; }
+        if (!target) return;
         const existing = regionOf(target);
         editor.edit(() => {
           if (existing) { (existing.params as ConcealParams).mode = mode; return; }
@@ -213,21 +270,27 @@ export const conceal: Tool = {
         });
       },
     }))));
-    if (!clip || !effect || !params) { normalView(editor); return; }
-    const change = <K extends keyof ConcealParams>(key: K) => (v: number) => { params[key] = v; editor.live(); };
-    body.append(
-      choice('Shape', [[0, 'Rectangle'], [1, 'Ellipse']], params.round, v => editor.edit(() => { params.round = v; })),
-      slider({ label: 'Strength', min: 0.1, max: 1, step: 0.01, value: params.amount, show: percent, key: 'conceal-amount', input: change('amount') }),
-      row(
-        button('Add region', () => editor.edit(() => {
+    if (!effect || !params) {
+      normalView(editor);
+      body.append(hint('Covers a face or a number plate, or draws the eye to one place.', 'after'));
+      return;
+    }
+    const controls = two(
+      regions.length > 1 && wide(labelled('Which one', pick('Which one', regions.map((e, i) => [e.id, String(i + 1)] as const), effect.id, id => { region = id; editor.refresh(); }))),
+      labelled('Shape', pick('Shape', [[0, 'Rectangle'], [1, 'Ellipse']], params.round > 0.5 ? 1 : 0, v => editor.edit(() => { params.round = v; }))),
+      slider({ label: 'Strength', min: 0.1, max: 1, step: 0.01, value: params.amount, show: show.percent, key: 'conceal-amount', input: v => { params.amount = v; editor.live(); } }),
+      wide(row(
+        button('Add another', () => editor.edit(() => {
           const added = createConcealEffect(params.mode);
           region = added.id;
           addPictureEffect(clip, added);
         }), { name: 'plus' }),
-        button('Remove', () => editor.edit(() => removeEffects(clip, e => e === effect)), { name: 'trash' }),
-      ),
-      hint(`Drag the frame in the preview. To follow something, set keyframes for "${CONCEAL_MODES[params.mode]}" under Clip Properties.`),
+        button('Remove', () => editor.edit(() => removeEffects(clip, e => e === effect)), { name: 'bin' }),
+      )),
+      wide(hint('Drag the frame in the picture. To follow something that moves, set keyframes under Effects in the clip’s options.')),
     );
+    controls.classList.add('after');
+    body.append(controls);
     viewClip(editor, clip, withoutMoves);
     placeRegion(editor, clip);
   },
@@ -244,75 +307,65 @@ function placeRegion(editor: Editor, clip: Clip): void {
   });
 }
 
-// ── Chroma key ────────────────────────────────────────────────────────────────
+// ── Remove a colour ───────────────────────────────────────────────────────────
 
-const toHex = (p: ChromaKeyParams) => '#' + [p.r, p.g, p.b].map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
+export const toHex = (p: ChromaKeyParams) => '#' + [p.r, p.g, p.b].map(v => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
+export const fromHex = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+const keyOf = (clip: Clip) => clip.effects.find(e => e.kind === 'chromaKey');
 
-export const chroma: Tool = {
-  title: 'Chroma Key',
-  close: normalView,
-  render(body, editor) {
-    const { clip } = editor;
-    if (!clip) { normalView(editor); body.append(hint(NO_CLIP)); return; }
-    const effect = clip.effects.find(e => e.kind === 'chromaKey');
-    const setColor = ([r, g, b]: number[]) => editor.edit(() => {
-      let key = clip.effects.find(e => e.kind === 'chromaKey');
-      if (!key) clip.effects.unshift(key = createChromaKeyEffect()); // Before anything that changes colors
+let keying: Keyed[] = [];
+export const chroma: View = {
+  label: 'Remove a colour',
+  close: editor => { keying = []; normalView(editor); },
+  update() { for (const s of keying) s.update(); },
+  render({ top, body }, editor) {
+    keying = [];
+    const clip = editor.shown;
+    if (!clip) { normalView(editor); top.append(need(NO_CLIP)); return; }
+    const effect = keyOf(clip);
+    const setColour = ([r, g, b]: number[]) => editor.edit(() => {
+      let key = keyOf(clip);
+      if (!key) clip.effects.unshift(key = createChromaKeyEffect()); // Before anything that changes colours
       Object.assign(key.params, { r, g, b });
     });
-    const pick = button('Pick color in the preview', () => {
+    const picking = button('Pick in the picture', b => {
       if (editor.stage.picking) { editor.stage.cancelPicking(); return; }
       if (editor.engine.playing) editor.engine.pause();
       if (!visibleNow(editor, clip)) editor.seek(clip.timelineStart);
-      viewClip(editor, clip, c => ({ ...c, effects: [] })); // The colors as they are in the file
-      pick.setAttribute('aria-pressed', 'true');
-      editor.stage.pickColor(setColor, () => { pick.setAttribute('aria-pressed', 'false'); normalView(editor); });
-    }, { name: 'picker', primary: !effect });
-    pick.dataset.key = 'pick';
-    body.append(hint('Makes one color transparent, so that the track below shows.'), row(pick, button('Green', () => setColor([0.1, 0.8, 0.2])), button('Blue', () => setColor([0.1, 0.2, 0.9]))));
+      viewClip(editor, clip, c => ({ ...c, effects: [] })); // The colours as they are in the file
+      b.setAttribute('aria-pressed', 'true');
+      b.lastChild!.textContent = 'Click the colour in the picture';
+      editor.stage.pickColor(setColour, () => {
+        b.setAttribute('aria-pressed', 'false');
+        b.lastChild!.textContent = 'Pick in the picture';
+        normalView(editor);
+      });
+    }, { name: 'drop', key: 'pick', pressed: false });
+    body.append(
+      hint('Makes one colour see-through, so the track below shows. Made for green screens.', 'gap'),
+      row(picking, button('Green', () => setColour([0.1, 0.8, 0.2])), button('Blue', () => setColour([0.1, 0.2, 0.9])),
+        effect && button('Remove', () => editor.edit(() => removeEffects(clip, e => e === effect)), { name: 'bin' })),
+    );
     if (!effect) return;
-    const p = effect.params as ChromaKeyParams;
-    const input = make('input', 've-color');
-    input.type = 'color';
-    input.value = toHex(p);
-    input.addEventListener('input', () => {
-      [p.r, p.g, p.b] = [1, 3, 5].map(i => parseInt(input.value.slice(i, i + 2), 16) / 255);
+    const p = effect.params as ChromaKeyParams, target = clipKeys(editor, clip);
+    keying = ([
+      ['similarity', 'How much around it', 0, 0.8, 0.005, show.percent],
+      ['smoothness', 'Soft edge', 0, 0.5, 0.005, show.percent],
+      ['spill', 'Clean the edges', 0, 0.6, 0.005, show.percent],
+    ] as Range[]).map(r => keyed(param(r, () => keyOf(clip)), target, editor));
+    const swatch = colours('Colour', toHex(p), [], (hex, done) => {
+      [p.r, p.g, p.b] = fromHex(hex);
+      if (done) editor.commit();
       editor.live();
     });
-    const change = <K extends keyof ChromaKeyParams>(key: K) => (v: number) => { p[key] = v; editor.live(); };
-    body.append(
-      make('label', 've-slider', make('span', 've-slider-label', 'Color'), input),
-      slider({ label: 'Similarity', min: 0, max: 0.8, step: 0.005, value: p.similarity, show: percent, key: 'chroma-similarity', input: change('similarity') }),
-      slider({ label: 'Smoothness', min: 0, max: 0.5, step: 0.005, value: p.smoothness, show: percent, key: 'chroma-smoothness', input: change('smoothness') }),
-      slider({ label: 'Remove tint', min: 0, max: 0.6, step: 0.005, value: p.spill, show: percent, key: 'chroma-spill', input: change('spill') }),
-      row(button('Remove', () => editor.edit(() => removeEffects(clip, e => e === effect)), { name: 'trash' })),
-    );
+    swatch.append(hint('Click it to change it'));
+    const controls = two(labelled('Colour', swatch), ...keying.map(s => s.el));
+    controls.classList.add('after');
+    body.append(controls);
   },
 };
 
-// ── Speed ─────────────────────────────────────────────────────────────────────
-
-const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4];
-
-export const speed: Tool = {
-  title: 'Slow Motion',
-  render(body, editor) {
-    const clip = editor.clip ?? editor.soundClip;
-    if (!clip) { body.append(hint('Select a clip on the timeline first.')); return; }
-    const set = (v: number) => { setSpeed(editor.project, clip, v); settle(editor.project); };
-    const length = (v: number) => `${((clip.sourceEnd - clip.sourceStart) / v).toFixed(1)} s`;
-    body.append(
-      choice('Speed', SPEEDS.map((v): [number, string] => [v, `${v}×`]), clip.speed, v => editor.edit(() => set(v))),
-      slider({
-        label: 'Custom', min: 0.1, max: 4, step: 0.05, value: clip.speed, show: v => `${v.toFixed(2)}×, ${length(v)}`, key: 'speed',
-        input: v => { set(v); editor.live(); }, done: () => editor.refreshTool(),
-      }),
-      hint('Below 1× is slow motion. The sound changes its speed too.'),
-    );
-  },
-};
-
-// ── Scene detection ───────────────────────────────────────────────────────────
+// ── Scenes ────────────────────────────────────────────────────────────────────
 
 let sensitivity = 0.5;
 let search: AbortController | null = null;
@@ -320,49 +373,51 @@ let found: { clip: string; at: string; times: number[] } | null = null;
 
 const placeOf = (clip: Clip) => JSON.stringify([clip.timelineStart, clip.sourceStart, clip.sourceEnd, clip.speed]);
 
-export const scenes: Tool = {
-  title: 'Scene Detection',
+export const scenes: View = {
+  label: 'Scenes',
   close: () => { search?.abort(); search = null; },
-  render(body, editor) {
+  render({ body }, editor) {
     const { clip } = editor;
-    if (!clip) { body.append(hint(NO_CLIP)); return; }
-    if (search) return;
-    const progress = make('progress', 've-progress');
-    progress.max = 1;
-    progress.hidden = true;
+    if (!clip) return;
+    search?.abort();
+    search = null;
+    const progress = progressBar('Looking for cuts');
+    progress.el.hidden = true;
+    progress.el.classList.add('w');
     const find = button('Find scenes', () => {
-      if (search) { search.abort(); return; }
+      if (search) { search.abort(); search = null; editor.refresh(); return; }
       const own = search = new AbortController();
-      find.textContent = 'Cancel';
-      progress.hidden = false;
-      progress.value = 0;
+      find.lastChild!.textContent = 'Cancel';
+      result?.remove();
+      progress.el.hidden = false;
+      progress.set(0);
       import('../../SceneDetection.ts')
-        .then(m => m.findScenes(clip, sensitivity, p => { progress.value = p; }, own.signal))
+        .then(m => m.findScenes(clip, sensitivity, p => progress.set(p), own.signal))
         .then(times => { found = { clip: clip.id, at: placeOf(clip), times }; })
-        .catch(e => { if (!own.signal.aborted) { console.warn('[editor] scene detection failed:', e); editor.notify('Could not read this video.'); } })
-        .finally(() => { if (search === own || own.signal.aborted) { search = null; if (body.isConnected) editor.refreshTool(); } });
-    }, { primary: true });
-    body.append(
-      hint('Finds the cuts inside a video, for example in a recording of several scenes.'),
-      slider({ label: 'Sensitivity', min: 0, max: 1, step: 0.05, value: sensitivity, show: percent, key: 'sensitivity', input: v => { sensitivity = v; } }),
-      row(find), progress,
-    );
-    if (found?.clip !== clip.id || found.at !== placeOf(clip)) return;
-    const { times } = found;
-    if (times.length === 0) { body.append(hint('No cuts found. Try a higher sensitivity.')); return; }
-    body.append(
-      make('p', 've-hint', `${times.length} ${times.length === 1 ? 'cut' : 'cuts'} found.`),
-      row(
-        button('Split the clip', () => editor.edit(() => {
-          let ids = [clip.id];
-          for (const t of times) ids = splitItems(editor.project, ids, t);
-        }), { name: 'cut' }),
-        button('Add markers', () => editor.edit(() => {
+        .catch(e => { if (!own.signal.aborted) { console.warn('[editor] scene detection failed:', e); editor.notify('This video could not be read.'); } })
+        .finally(() => { if (search === own) { search = null; editor.refresh(); } });
+    }, { name: 'search', key: 'find' });
+    const times = found?.clip === clip.id && found.at === placeOf(clip) ? found.times : null;
+    const number = times && `${times.length} ${times.length === 1 ? 'cut' : 'cuts'} found`;
+    const result = times && wide(times.length === 0 ? make('p', 'note', 'No cuts found. Try a higher sensitivity.') : make('div', '',
+      make('p', 'note', make('span', '', make('b', '', number!))), row(
+        button('Split the clip', () => {
+          editor.edit(() => {
+            let ids = [clip.id];
+            for (const t of times) ids = splitItems(editor.project, ids, t);
+          });
+          editor.notify(`Split into ${times.length + 1} clips.`);
+        }, { name: 'split' }),
+        button('Add markers', () => {
           const { project } = editor;
           const free = times.filter(t => !project.markers?.some(m => Math.abs(m.t - t) < 0.02));
-          project.markers = [...project.markers ?? [], ...free.map(t => ({ id: crypto.randomUUID(), t }))].sort((a, b) => a.t - b.t);
-        }), { name: 'marker' }),
-      ),
-    );
+          editor.edit(() => { project.markers = [...project.markers ?? [], ...free.map(t => ({ id: crypto.randomUUID(), t }))].sort((a, b) => a.t - b.t); });
+          editor.notify(`${free.length} ${free.length === 1 ? 'marker' : 'markers'} added.`);
+        }, { name: 'flag' }),
+      )));
+    body.append(hint('Finds the cuts inside a video, for example in a recording of several scenes.', 'gap'), two(
+      slider({ label: 'Sensitivity', min: 0, max: 1, step: 0.05, value: sensitivity, show: show.percent, input: v => { sensitivity = v; } }),
+      low(find), progress.el, result,
+    ));
   },
 };
