@@ -5,7 +5,7 @@
 //! step, so Undo takes a whole AI result back.
 
 use photocraft_color::{BlendMode, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::{DocId, Document, Layer, LayerContent, LayerId, LayerMask, LayerTree};
+use photocraft_doc::{DocId, Document, Layer, LayerContent, LayerId, LayerMask};
 use photocraft_geom::{Rect, Size};
 use photocraft_raster::Surface;
 
@@ -105,7 +105,7 @@ pub fn layer_png(doc: &Document, layer: LayerId) -> Result<Vec<u8>> {
     alone.advanced = Default::default();
     alone.excluded_channels = 0;
     let mut scratch = doc.clone();
-    scratch.layers = LayerTree::from(vec![alone]);
+    scratch.layers = vec![alone].into();
     scratch.quick_mask = None;
     scratch.channels.clear();
     composite_png(&scratch)

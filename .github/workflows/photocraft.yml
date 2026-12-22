@@ -62,7 +62,7 @@ jobs:
           path: build-src/photocraft/Cargo.lock
       - name: Check for the browser
         working-directory: build-src/photocraft
-        run: cargo check --locked --target wasm32-unknown-unknown -p photocraft-web -p photocraft-web-boot --features photocraft-web/heif
+        run: cargo check --keep-going --locked --target wasm32-unknown-unknown -p photocraft-web -p photocraft-web-boot --features photocraft-web/heif
       - name: Unit tests
         working-directory: build-src/photocraft
         run: |
