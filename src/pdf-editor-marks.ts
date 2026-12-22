@@ -18,10 +18,13 @@ export interface TextEdit {
   width: number;
   /** Recognised by OCR, so there is no real text underneath. */
   ocr: boolean;
-  look: { family: string; size: number; color: string; bold: boolean; italic: boolean; at: [number, number] };
+  look: { family: string; size: number; color: string; bold: boolean; italic: boolean; at: [number, number]; weight?: number; /** charSpacing */ spacing?: number };
 }
 
-const EXTRAS = ["_pdeRedact", "_pdeTextEditId", "_pdeCoverRect", "_pdeEdit"];
+/** On text shown in a font of the PDF: that font, and what to use for letters it doesn't have. */
+export interface PdfFontUse { css: string; family: string; weight: number; italic: boolean; }
+
+const EXTRAS = ["_pdeRedact", "_pdeTextEditId", "_pdeCoverRect", "_pdeEdit", "_pdeFont"];
 
 /** Maps PDF coordinates to the scene, for a page turned by `rotate` degrees on top of its own rotation. */
 export function sceneMatrix(page: any, rotate: number): Matrix {
@@ -42,16 +45,13 @@ export function invert([a, b, c, d, e, f]: Matrix): Matrix {
 export const apply = (m: Matrix, x: number, y: number): [number, number] =>
   [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 
-/**
- * Fabric JSON for the objects, or "" when there are none. `states` is their toObject()
- * output, and `font` the document-wide font that was applied to the page's own text.
- */
-export function marksToJson(objects: any[], states: any[], rotate: number, font?: string): string {
-  if (!objects.length && !font) return "";
+/** Fabric JSON for the objects, or "" when there are none. `states` is their toObject() output. */
+export function marksToJson(objects: any[], states: any[], rotate: number): string {
+  if (!objects.length) return "";
   states.forEach((state, i) => {
     for (const key of EXTRAS) if (objects[i][key]) state[key] = objects[i][key];
   });
-  return JSON.stringify({ rotate, font, objects: states });
+  return JSON.stringify({ rotate, objects: states });
 }
 
 export const hasRedaction = (json: string | undefined) => !!json?.includes('"_pdeRedact":true');
@@ -114,8 +114,51 @@ function untouched({ str, look, direction }: TextEdit, text: any, back: Matrix) 
   const at = apply(back, x, y);
   const across = Math.hypot(m[0], m[1]), size = text.fontSize * Math.hypot(m[2], m[3]);
   return text.text === str && text.fontFamily === look.family && text.fill === look.color
-    && (text.fontWeight === "bold") === look.bold && (text.fontStyle === "italic") === look.italic
-    && !text.underline && !text.linethrough && text.opacity === 1
+    && weightOf(text) === (look.weight ?? (look.bold ? 700 : 400)) && (text.fontStyle === "italic") === look.italic
+    && !text.underline && !text.linethrough && (text.charSpacing ?? 0) === (look.spacing ?? 0) && text.opacity === 1
     && Math.abs(size - look.size) < 0.1 && Math.hypot(at[0] - look.at[0], at[1] - look.at[1]) < 0.5
     && Math.abs(m[0] / across - direction[0]) < 0.01 && Math.abs(m[1] / across - direction[1]) < 0.01;
+}
+
+export const weightOf = (text: any): number => text.fontWeight === "bold" ? 700 : Number(text.fontWeight) || 400;
+export const cssWeight = (weight: number) => weight === 400 ? "normal" : weight === 700 ? "bold" : weight;
+
+/** Fabric draws the baseline this far below the top of a line, in font sizes. */
+export const BASELINE = 0.87914;
+
+/** The page's text as it is now, for an edit that was made on it before. */
+export interface TextNow { x: number; y: number; width: number; size: number; css: string; family: string; weight: number; italic: boolean; }
+
+/**
+ * Edited text follows when the font under it is replaced or put back, unless it was given
+ * another font by hand. `find` gives the text that is now where the edit was made.
+ */
+export function restyleEdits(json: string, find: (edit: TextEdit, text: string) => TextNow | null): string {
+  const saved = JSON.parse(json);
+  for (const { _pdeEdit: edit, _pdeTextEditId: id } of saved.objects as { _pdeEdit?: TextEdit; _pdeTextEditId?: string }[]) {
+    if (!edit || edit.ocr) continue;
+    const text = saved.objects.find((o: any) => o._pdeTextEditId === id && !o._pdeCoverRect), now = find(edit, text?.text ?? "");
+    if (!now) continue;
+    Object.assign(edit, { x: now.x, y: now.y, width: now.width });
+    const { look } = edit;
+    if (!text || (text._pdeFont?.css !== look.family && text.fontFamily !== look.family)) continue;
+    // The baseline stays where it is
+    const by = now.size / look.size, turn = (text.angle ?? 0) * Math.PI / 180, down = BASELINE * text.fontSize * (1 - by) * (text.scaleY ?? 1);
+    const [dx, dy] = edit.direction, step = BASELINE * look.size * (1 - by);
+    text.left -= Math.sin(turn) * down;
+    text.top += Math.cos(turn) * down;
+    text.fontSize *= by;
+    look.at = [look.at[0] + dy * step, look.at[1] - dx * step];
+    look.size = now.size;
+    if (look.spacing && text.charSpacing === look.spacing) text.charSpacing = look.spacing = 0;
+    look.family = text.fontFamily = now.css || now.family;
+    look.weight = now.css ? 400 : now.weight;
+    look.bold = look.weight >= 600;
+    look.italic = !now.css && now.italic;
+    text.fontWeight = cssWeight(look.weight);
+    text.fontStyle = look.italic ? "italic" : "normal";
+    if (now.css) text._pdeFont = { css: now.css, family: now.family, weight: now.weight, italic: now.italic } satisfies PdfFontUse;
+    else delete text._pdeFont;
+  }
+  return JSON.stringify(saved);
 }

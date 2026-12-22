@@ -166,6 +166,7 @@
 
         <!-- Right sidebar: Properties -->
         <aside class="pde-sidebar pde-sidebar-right">
+          <div id="pde-fonts-panel" role="region" aria-label="Fonts in this PDF" hidden></div>
           <div class="pde-sidebar-header"><span>Properties</span></div>
           <div class="pde-props-body">
             <!-- Color -->
@@ -180,12 +181,13 @@
             <div id="pde-text-props" class="pde-prop-group">
               <label class="pde-prop-label">Font</label>
               <div id="pde-font-picker" class="pde-font-picker">
-                <input type="text" id="pde-font-search" class="pde-font-search" placeholder="Search fonts..." autocomplete="off" value="Arial">
-                <div id="pde-font-list" class="pde-font-list"></div>
+                <input type="text" id="pde-font-search" class="pde-font-search" placeholder="Search fonts..." aria-label="Font" autocomplete="off" value="Arial">
               </div>
+              <p id="pde-font-note" class="pde-prop-hint" role="status" hidden></p>
               <div class="pde-prop-row">
-                <input type="number" id="pde-font-size" min="8" max="120" value="16" class="pde-size-input">
+                <input type="number" id="pde-font-size" min="8" max="120" value="16" class="pde-size-input" aria-label="Font size">
                 <span class="pde-prop-unit">px</span>
+                <select id="pde-font-weight" class="pde-select" aria-label="Weight"></select>
               </div>
               <div class="pde-style-row">
                 <button id="pde-bold" class="pde-style-btn" title="Bold"><strong>B</strong></button>
@@ -208,9 +210,11 @@
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>
                 </button>
               </div>
+              <div class="pde-font-spacing">
+                <label>Line spacing<input type="number" id="pde-line-spacing" class="pde-size-input" min="0.5" max="4" step="0.05" value="1.16"></label>
+                <label>Letter spacing %<input type="number" id="pde-letter-spacing" class="pde-size-input" min="-20" max="100" value="0"></label>
+              </div>
               <button id="pde-match-text" class="pde-match-btn" title="Match font, size and color from nearby PDF text">Match Surrounding Text</button>
-              <button id="pde-change-doc-font" class="pde-match-btn" title="Change the font of all text across the entire document">Change Document Font</button>
-              <span id="pde-doc-font-status" class="pde-prop-hint" style="display:none"></span>
             </div>
             <!-- Draw properties -->
             <div id="pde-draw-props" class="pde-prop-group" style="display:none">
@@ -267,6 +271,11 @@
                 <input type="range" id="pde-opacity" min="0" max="100" value="100" class="pde-range">
                 <span id="pde-opacity-label" class="pde-range-label">100%</span>
               </div>
+            </div>
+            <!-- Fonts of the document -->
+            <div class="pde-prop-group">
+              <label class="pde-prop-label">Document</label>
+              <button id="pde-fonts-open" class="pde-match-btn" aria-controls="pde-fonts-panel" aria-expanded="false">Fonts in this PDF…</button>
             </div>
           </div>
         </aside>

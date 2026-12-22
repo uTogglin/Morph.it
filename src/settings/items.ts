@@ -156,7 +156,7 @@ export const SECTIONS: Section[] = [
     of("sttLanguage", { type: "select", label: "Spoken language", top: true, options: SPOKEN_LANGUAGES, words: "stt transcribe" }),
   ] },
   { id: "summarize", name: "Summarize", icon: "sum", about: "Model, length, blocked pages", tools: ["summarize"], items: [
-    of("sumModel", { type: "list", label: "Model", options: [["distilbart-6-6", "Fast", "300 MB"], ["distilbart-12-6", "Balanced", "600 MB"], ["bart-large-cnn", "Best", "1.6 GB"]], words: "download ai" }),
+    of("sumModel", { type: "list", label: "Model", options: [["distilbart-6-6", "Fast", "270 MB to 1.1 GB"], ["distilbart-12-6", "Balanced", "340 MB to 1.4 GB"], ["bart-large-cnn", "Best", "440 MB to 1.8 GB"]], words: "download ai" }),
     of("sumWords", { type: "number", label: "Length", min: 50, max: 500, step: 10, unit: "words", words: "short long" }),
     of("sumProxy", { type: "switch", label: "Open blocked web pages", online: true, hint: "A helper service (allorigins.win or codetabs.com) gets the page’s address", words: "cors proxy link url" }),
   ] },
