@@ -1,0 +1,124 @@
+name: Image editor
+
+on:
+  push:
+    branches: [photocraft-build]
+    paths:
+      - "photocraft/**"
+      - ".github/workflows/photocraft.yml"
+  workflow_dispatch:
+    inputs:
+      final:
+        description: "Smallest file size (slower)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photocraft-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CRAFT_I18N_REQUIRED: "1"
+  SRC: ${{ github.workspace }}/build-src
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare sources
+        run: |
+          python3 photocraft/tools/prepare.py "$SRC"
+          echo "CRAFT_I18N_DIR=$SRC/craft-i18n" >> "$GITHUB_ENV"
+          cd "$SRC/photocraft" && rustup toolchain install && rustc -V
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            build-src/photocraft/target
+          key: photocraft-check-${{ github.run_id }}
+          restore-keys: photocraft-check-
+      - run: python3 photocraft/tools/stamp.py "$SRC" "$SRC/photocraft/target/sources.json"
+      - name: Lock file
+        working-directory: build-src/photocraft
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/photocraft/Cargo.lock" ]; then
+            cargo fetch --locked --target wasm32-unknown-unknown
+          else
+            cargo fetch --target wasm32-unknown-unknown
+          fi
+          ! grep -n 'git+' Cargo.lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: build-src/photocraft/Cargo.lock
+      - name: Check for the browser
+        working-directory: build-src/photocraft
+        run: cargo check --locked --target wasm32-unknown-unknown -p photocraft-web -p photocraft-web-boot --features photocraft-web/heif
+      - name: Unit tests
+        working-directory: build-src/photocraft
+        run: |
+          cargo test --locked -p photocraft-engine-core --lib ai_layers
+          cargo test --locked -p photocraft-text --lib webfonts
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            build-src/photocraft/target
+          key: photocraft-check-${{ github.run_id }}
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TRUNK_VERSION: 0.21.14
+      TRUNK_SHA256: f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare sources
+        run: |
+          python3 photocraft/tools/prepare.py "$SRC"
+          cd "$SRC/photocraft" && rustup toolchain install && rustc -V
+      - name: Install trunk
+        run: |
+          curl -sSfL -o trunk.tar.gz "https://github.com/trunk-rs/trunk/releases/download/v$TRUNK_VERSION/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$TRUNK_SHA256  trunk.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/bin" && tar -xzf trunk.tar.gz -C "$HOME/bin" trunk
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/trunk
+            build-src/photocraft/target
+          key: photocraft-build-${{ github.run_id }}
+          restore-keys: photocraft-build-
+      - run: python3 photocraft/tools/stamp.py "$SRC" "$SRC/photocraft/target/sources.json"
+      - name: Build the site
+        run: bash photocraft/tools/package.sh "$SRC" "$GITHUB_WORKSPACE/site" ${{ inputs.final && ' ' || 'fast' }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: photocraft-web
+          path: site
+          include-hidden-files: true
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/trunk
+            build-src/photocraft/target
+          key: photocraft-build-${{ github.run_id }}

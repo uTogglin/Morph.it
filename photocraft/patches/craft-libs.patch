@@ -1,0 +1,83 @@
+diff --git a/crates/font-manager/src/picker.rs b/crates/font-manager/src/picker.rs
+index ec836be..6e86c0e 100644
+--- a/crates/font-manager/src/picker.rs
++++ b/crates/font-manager/src/picker.rs
+@@ -41,6 +41,16 @@ use crate::missing::MissingFontsWords;
+ use crate::panel::browse::SCAN_POLL_SECONDS;
+ pub use rank::FamilyInfos;
+ use rank::{Info, shown_name};
++
++/// Set while a picker's list is on screen.
++static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether a font picker's list was on screen since the last call: a host that lists fonts it
++/// fetches from the network asks for them only then.
++pub fn take_opened() -> bool {
++    OPENED.swap(false, std::sync::atomic::Ordering::Relaxed)
++}
++
+ #[doc(hidden)]
+ #[cfg(feature = "screen-testing")]
+ pub use rank::{rankings, replaced_reads_hold, table_reads};
+@@ -100,7 +110,7 @@ craft_ui::words! {
+         format_open_type: "fontPicker.formatOpenType" = "OpenType";
+         format_true_type: "fontPicker.formatTrueType" = "TrueType";
+         format_variable: "fontPicker.formatVariable" = "Variable";
+-        served: "fontPicker.served" = "Not installed";
++        served: "fontPicker.served" = "Web font";
+         all_scripts: "fontPicker.allScripts" = "All Scripts";
+         script_filter: "fontPicker.scriptFilter" = "Script";
+         script_latin: "fontPicker.scriptLatin" = "Latin";
+diff --git a/crates/font-manager/src/picker/rows.rs b/crates/font-manager/src/picker/rows.rs
+index 7c2b0c0..5c02a2f 100644
+--- a/crates/font-manager/src/picker/rows.rs
++++ b/crates/font-manager/src/picker/rows.rs
+@@ -812,6 +812,9 @@ pub(super) fn popup<'a>(picker: &mut FontPicker<'a>, ui: &mut OverlayUi<'_>, cx:
+     let (folder, collator) = (cx.env.folder(), cx.env.collator());
+     let listing = Listing { query: &query, settings: settings.as_ref(), filters: &narrowing, language: &language_code, served: picker.served, sets };
+     let open = popup.is_open(cx);
++    if open {
++        super::OPENED.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
+     // A closed popup lists with the reads already held, so a bound property filter starts no reads for a list nobody
+     // sees, and a fading popup keeps its rows.
+     let language = Language { folder: &folder, collator: &collator };
+diff --git a/crates/theme/themes/artcraft.json b/crates/theme/themes/artcraft.json
+index e25e702..92536fa 100644
+--- a/crates/theme/themes/artcraft.json
++++ b/crates/theme/themes/artcraft.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.artcraft",
+-  "name": "ArtCraft",
++  "name": "Default",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
+diff --git a/crates/theme/themes/vectorcraft-modern-medium.json b/crates/theme/themes/vectorcraft-modern-medium.json
+index fac83ba..bc482b7 100644
+--- a/crates/theme/themes/vectorcraft-modern-medium.json
++++ b/crates/theme/themes/vectorcraft-modern-medium.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.vectorcraft-modern-medium",
+-  "name": "VectorCraft Modern Medium",
++  "name": "Modern Medium",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
+diff --git a/crates/theme/themes/vectorcraft-modern.json b/crates/theme/themes/vectorcraft-modern.json
+index a118d9c..63be62b 100644
+--- a/crates/theme/themes/vectorcraft-modern.json
++++ b/crates/theme/themes/vectorcraft-modern.json
+@@ -2,7 +2,7 @@
+   "schema": "craft-design-theme",
+   "schema_version": 1,
+   "id": "craft.vectorcraft-modern",
+-  "name": "VectorCraft Modern",
++  "name": "Modern",
+   "version": 1,
+   "variants": "both",
+   "contrast_intent": "standard",
