@@ -59,6 +59,9 @@ export class PlaybackEngine {
   // C4: guard against concurrent renderFrame() calls
   private _rendering = false;
 
+  private _refreshWanted = false;
+  private _refreshing    = false;
+
   // M3: track which track IDs have been registered with the mixer so stale ones can be removed
   private _registeredMixerTrackIds = new Set<string>();
 
@@ -130,6 +133,51 @@ export class PlaybackEngine {
     this.currentTime = Math.max(0, Math.min(seconds, this.project.duration));
     this.setState('seeking');
 
+    await this.seekDecoders();
+    await this.renderFrame();
+    this.opts.onTimeUpdate?.(this.currentTime);
+
+    if (!this.is('seeking')) return; // Play was pressed meanwhile
+
+    // M2 fix: restore to correct prior state
+    if (prevState === 'playing' || prevState === 'paused') {
+      this.setState('paused');
+    } else {
+      this.setState('idle');
+    }
+  }
+
+  /**
+   * Show the current frame again after an edit. Can be called as often as needed: calls
+   * during a refresh lead to one more afterwards. Does nothing while playing.
+   */
+  refresh(): void {
+    this._refreshWanted = true;
+    if (!this._refreshing) void this.runRefresh();
+  }
+
+  /** The state may change during an await, which TypeScript doesn't expect. */
+  private is(state: EngineState): boolean {
+    return this.state === state;
+  }
+
+  private async runRefresh(): Promise<void> {
+    this._refreshing = true;
+    try {
+      while (this._refreshWanted && !this.is('playing')) {
+        this._refreshWanted = false;
+        await this.seekDecoders();
+        while (this._rendering) await new Promise(resolve => setTimeout(resolve, 5));
+        if (!this.is('playing')) await this.renderFrame();
+      }
+    } finally {
+      this._refreshing    = false;
+      this._refreshWanted = false;
+    }
+  }
+
+  /** Bring the clips under the playhead to their current frame. */
+  private async seekDecoders(): Promise<void> {
     const seekPromises: Promise<void>[] = [];
     for (const track of this.videoTracks()) {
       for (const clip of track.clips) {
@@ -147,15 +195,6 @@ export class PlaybackEngine {
     }
 
     await Promise.all(seekPromises);
-    await this.renderFrame();
-    this.opts.onTimeUpdate?.(this.currentTime);
-
-    // M2 fix: restore to correct prior state
-    if (prevState === 'playing' || prevState === 'paused') {
-      this.setState('paused');
-    } else {
-      this.setState('idle');
-    }
   }
 
   /** Hot-swap the project reference (e.g. after an edit). Does not restart playback. */
@@ -165,6 +204,7 @@ export class PlaybackEngine {
   }
 
   dispose(): void {
+    this._refreshWanted = false;
     this.cancelRAF();
     document.removeEventListener('visibilitychange', this._onVisibilityChange);
     this.decoders.disposeAll();
@@ -296,7 +336,10 @@ export class PlaybackEngine {
    * C4 fix: _rendering guard prevents overlapping async render calls.
    */
   private async renderFrame(): Promise<void> {
-    if (this._rendering) return;
+    if (this._rendering) {
+      this.refresh(); // The frame being rendered may already be outdated
+      return;
+    }
     this._rendering = true;
 
     try {

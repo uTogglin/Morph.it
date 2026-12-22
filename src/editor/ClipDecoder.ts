@@ -133,8 +133,10 @@ export class ClipDecoder {
       return Promise.resolve(this.latestFrame);
     }
     return new Promise<VideoFrame>((resolve, reject) => {
-      this._seekPending = resolve;
-      this._seekReject  = reject;
+      // A seek that is replaced by this one ends together with it
+      const pending = this._seekPending, pendingReject = this._seekReject;
+      this._seekPending = frame => { pending?.(frame); resolve(frame); };
+      this._seekReject  = error => { pendingReject?.(error); reject(error); };
       this.video.currentTime = target;
     });
   }

@@ -259,7 +259,7 @@ export function initEditorPage(): void {
     if (tlRenderer) tlRenderer.setProject(project);
     tlRenderer?.render(engine.time);
     refreshDuration();
-    if (!engine.playing) void engine.seekTo(engine.time); // Show the change
+    engine.refresh();
   }, showToast, (clip: Clip, property: string) => {
     // onKeyframeSelect: open the graph editor for this property
     graphEditor?.show(clip, property);
@@ -307,7 +307,7 @@ export function initEditorPage(): void {
       snapshot();
       project.modifiedAt = Date.now();
       engine.updateProject(project);
-      void engine.seekTo(engine.time); // force re-render at current time
+      engine.refresh();
     },
   );
 
@@ -320,7 +320,7 @@ export function initEditorPage(): void {
       if (!project || !engine) return;
       project.modifiedAt = Date.now();
       engine.updateProject(project);
-      void engine.seekTo(engine.time);
+      engine.refresh();
       tlRenderer?.render(engine.time);
     },
     project?.width ?? 1920,
@@ -373,6 +373,9 @@ export function initEditorPage(): void {
         },
         onBeforeChange() {
           snapshot();
+        },
+        onClipsEdited() {
+          engine?.refresh();
         },
         onSelectionChanged(ids: Set<string>) {
           const clipId = ids.size === 1 ? [...ids][0] : null;
@@ -558,6 +561,7 @@ export function initEditorPage(): void {
 
     tlController.selectClips(new Set());
     engine.updateProject(project);
+    engine.refresh();
     tlController.setProject(project);
     if (tlRenderer) {
       tlRenderer.setProject(project);
@@ -603,6 +607,7 @@ export function initEditorPage(): void {
     updateInspector(null);
 
     engine?.updateProject(project);
+    engine?.refresh();
     tlController.setProject(project);
     if (tlRenderer) {
       tlRenderer.setProject(project);
@@ -891,6 +896,7 @@ export function initEditorPage(): void {
     tlController?.setProject(project);
     tlRenderer?.setProject(project);
     tlRenderer?.render(0);
+    engine.refresh();
     refreshDuration();
     refreshTrackLabels();
     checkEmptyState();
@@ -978,6 +984,7 @@ export function initEditorPage(): void {
     project.modifiedAt = Date.now();
 
     engine.updateProject(project);
+    engine.refresh();
     if (tlController) tlController.setProject(project);
     if (tlRenderer) {
       tlRenderer.setProject(project);
@@ -1062,7 +1069,7 @@ export function initEditorPage(): void {
     requestAnimationFrame(() => {
       if (!engine) return;
       engine.updateProject(project!);
-      void engine.seekTo(engine.time);
+      engine.refresh();
       tlRenderer?.render(engine.time);
       textInspectorPanel?.update(textClip);
     });
@@ -1103,7 +1110,7 @@ export function initEditorPage(): void {
       textClip.content = newContent;
       project.modifiedAt = Date.now();
       engine.updateProject(project);
-      void engine.seekTo(engine.time);
+      engine.refresh();
       tlRenderer?.render(engine.time);
       textInspectorPanel?.show(textClip);
     });
@@ -1136,6 +1143,7 @@ export function initEditorPage(): void {
       project.modifiedAt = Date.now();
 
       engine.updateProject(project);
+      engine.refresh();
       if (tlController) tlController.setProject(project);
       if (tlRenderer) {
         tlRenderer.setProject(project);

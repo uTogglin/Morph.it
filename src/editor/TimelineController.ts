@@ -57,6 +57,8 @@ export interface TimelineCallbacks {
   onTextClipSelected?: (textClipId: string) => void;
   /** Fired just before a clip move or trim drag begins — use to take an undo snapshot. */
   onBeforeChange?: () => void;
+  /** Fired while clips are moved or trimmed. */
+  onClipsEdited?: () => void;
   onChange?: () => void;
 }
 
@@ -518,6 +520,7 @@ export class TimelineController {
         newStart        = this.snap(newStart, this.drag.clip.id);
         this.drag.clip.timelineStart = newStart;
         if (this.drag.linkedClip) this.drag.linkedClip.timelineStart = newStart;
+        this.callbacks.onClipsEdited?.();
         this.callbacks.onChange?.();
         break;
       }
@@ -550,6 +553,7 @@ export class TimelineController {
           this.drag.linkedClip.sourceStart   = newSrcStart;
           this.drag.linkedClip.timelineStart = newTlStart;
         }
+        this.callbacks.onClipsEdited?.();
         this.callbacks.onChange?.();
         break;
       }
@@ -570,6 +574,7 @@ export class TimelineController {
 
         this.drag.clip.sourceEnd = newSrcEnd;
         if (this.drag.linkedClip) this.drag.linkedClip.sourceEnd = newSrcEnd;
+        this.callbacks.onClipsEdited?.();
         this.callbacks.onChange?.();
         break;
       }
