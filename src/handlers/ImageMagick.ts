@@ -3,6 +3,7 @@ import {
   Magick,
   MagickFormat,
   MagickImageCollection,
+  type IMagickImageCollection,
   MagickReadSettings,
   MagickGeometry,
   MagickColors,
@@ -28,6 +29,14 @@ const OPAQUE_FORMATS = new Set([
   "PS", "PS2", "PS3", "EPS", "EPS2", "EPS3", "EPSF", "EPSI", "EPI", "PCL"
 ]);
 const ANIMATED_FORMATS = new Set(["GIF", "WEBP"]);
+
+/** Changes pictures on their way through {@link ImageMagickHandler.doConvert} */
+export interface PictureTweak {
+  /** Gets the frames of each file after reading it */
+  read: (frames: IMagickImageCollection) => void;
+  /** Gets everything that goes into the output file */
+  write: (output: IMagickImageCollection) => void;
+}
 
 class ImageMagickHandler implements FormatHandler {
 
@@ -115,7 +124,9 @@ class ImageMagickHandler implements FormatHandler {
   async doConvert (
     inputFiles: FileData[],
     inputFormat: FileFormat,
-    outputFormat: FileFormat
+    outputFormat: FileFormat,
+    _args?: string[],
+    tweak?: PictureTweak
   ): Promise<FileData[]> {
 
     // Formats that hold several images get all files in one (PDF pages, GIF frames).
@@ -124,7 +135,7 @@ class ImageMagickHandler implements FormatHandler {
     if (inputFiles.length > 1 && (outputFormat.internal === "ICO" || isSinglePicture(outputFormat.internal) || !outputInfo?.supportsMultipleFrames)) {
       const results: FileData[] = [];
       for (const file of inputFiles) {
-        results.push(...await this.doConvert([file], inputFormat, outputFormat));
+        results.push(...await this.doConvert([file], inputFormat, outputFormat, _args, tweak));
       }
       return results;
     }
@@ -159,6 +170,7 @@ class ImageMagickHandler implements FormatHandler {
               && !ANIMATED_FORMATS.has(outputFormat.internal)
             ) fileCollection.coalesce();
             joinColorPlanes(fileCollection, inputFormat.internal);
+            tweak?.read(fileCollection);
             while (fileCollection.length > 0) {
               const image = fileCollection.shift();
               if (!image) break;
@@ -173,7 +185,7 @@ class ImageMagickHandler implements FormatHandler {
                 const geometry = new MagickGeometry(256, 256);
                 image.resize(geometry);
               }
-              if (stripMeta) image.strip();
+              if (stripMeta && !tweak) image.strip();
               if (image.hasAlpha && OPAQUE_FORMATS.has(outputFormat.internal)) {
                 image.backgroundColor = MagickColors.White;
                 image.alpha(AlphaAction.Remove);
@@ -189,6 +201,7 @@ class ImageMagickHandler implements FormatHandler {
           settings.ditherMethod = DitherMethod.FloydSteinberg;
           outputCollection[0].quantize(settings);
         }
+        tweak?.write(outputCollection);
         outputCollection.write(outputMagickFormat, (bytes) => {
           resolve(new Uint8Array(bytes));
         });

@@ -17,6 +17,8 @@ import {
   VideoSampleSink, type InputVideoTrack, type InputAudioTrack,
   type ConversionVideoOptions, type ConversionAudioOptions,
 } from "mediabunny";
+import { changesVideo, type ConvertSettings } from "./convert-settings/model.ts";
+import { chosenAudioOptions, chosenVideoOptions, keepsVideo } from "./convert-settings/webcodecs.ts";
 
 // Not ALL_FORMATS: that includes HLS playlists, which would load files from the network.
 const INPUT_FORMATS = [MP4, QTFF, MATROSKA, WEBM, MPEG_TS, MP3, WAVE, OGG, ADTS, FLAC];
@@ -107,7 +109,8 @@ async function isHighBitDepth(track: InputVideoTrack): Promise<boolean> {
 }
 
 async function videoOptions(
-  track: InputVideoTrack, target: Target, container: OutputFormat, hardwareAcceleration: Acceleration
+  track: InputVideoTrack, target: Target, container: OutputFormat, hardwareAcceleration: Acceleration,
+  settings?: ConvertSettings
 ): Promise<ConversionVideoOptions> {
   const codec = await track.getCodec();
   if (!codec || !target.video) throw new Unsupported("unknown video codec");
@@ -122,6 +125,7 @@ async function videoOptions(
     // Copying is the only way to keep all colors
     copyable = container.getSupportedVideoCodecs().includes(codec);
   }
+  if (settings && changesVideo(settings)) copyable = keepsVideo(settings, codec, copyable, container);
   const isRotated = await track.getRotation() !== 0 || await track.getFlip();
   if (copyable && (!isRotated || container.supportsVideoTransformationMetadata)) return { alpha: "keep" };
 
@@ -140,6 +144,14 @@ async function videoOptions(
   height += height % 2;
 
   const { averageBitrate } = await track.computePacketStats();
+  if (settings && changesVideo(settings)) {
+    const chosen = chosenVideoOptions(settings, target.video, width, height, averageBitrate);
+    if (!chosen || !await canEncodeVideo(chosen.codec, { ...chosen, hardwareAcceleration })) throw new Unsupported("chosen video settings");
+    return {
+      ...chosen, hardwareAcceleration, forceTranscode: true,
+      alpha: chosen.codec === "vp9" && await track.canBeTransparent() ? "keep" : "discard",
+    };
+  }
   const bitrate = Math.max(Math.round(averageBitrate * 1.5) || 0, 200_000);
   // Constant quality, like FFmpeg's default. H.264 encoders without it aim for a bitrate instead.
   const quality = target.video === "vp9" ? new Quality(0.8) : new Quality({ quantizer: 22, bitrate });
@@ -151,9 +163,12 @@ async function videoOptions(
   };
 }
 
-async function audioOptions(track: InputAudioTrack, target: Target): Promise<ConversionAudioOptions> {
+async function audioOptions(track: InputAudioTrack, target: Target, settings?: ConvertSettings): Promise<ConversionAudioOptions> {
   const codec = await track.getCodec();
   if (!codec) return { discard: true }; // e.g. Apple's spatial audio next to the normal track
+  const chosen = settings && await chosenAudioOptions(settings, track, codec, target.audio);
+  if (chosen === null) throw new Unsupported("chosen sound settings");
+  if (chosen) return chosen;
   if (target.copyAudio.includes(codec)) return {};
   if (!target.audio) throw new Unsupported(`${codec} audio needs re-encoding`);
 
@@ -167,20 +182,40 @@ async function audioOptions(track: InputAudioTrack, target: Target): Promise<Con
   throw new Unsupported("audio encoder missing");
 }
 
+/** Whether a file's video fits the output format as it is, so that only the sound needs work */
+export async function canCopyVideo(file: FileData, to: FileFormat): Promise<boolean> {
+  const target = TARGETS[to.format];
+  if (!target?.video) return false;
+  const input = new Input({ formats: INPUT_FORMATS, source: new BufferSource(file.bytes) });
+  try {
+    const track = await input.canRead() ? await input.getPrimaryVideoTrack() : null;
+    // FFmpeg's joining of files, which the handler uses, loses the rotation
+    if (!track || await track.getRotation() !== 0 || await track.getFlip()) return false;
+    return !(await videoOptions(track, target, target.container(), "no-preference")).codec;
+  } catch {
+    return false;
+  } finally {
+    input.dispose();
+  }
+}
+
 /**
  * Converts one file. Returns null if FFmpeg should do it instead, or if `isCancelled` became true.
  * @param isCancelled Checked regularly while converting.
  * @param onProgress Called with a number from 0 to 1.
+ * @param settings What the user chose, if anything.
  */
 export async function convertWithWebCodecs(
   file: FileData,
   to: FileFormat,
   isCancelled: () => boolean,
   onProgress?: (progress: number) => void,
-  hardwareAcceleration: Acceleration = "no-preference"
+  hardwareAcceleration: Acceleration = "no-preference",
+  settings?: ConvertSettings
 ): Promise<FileData | null> {
   const target = TARGETS[to.format];
-  if (!target) return null;
+  // Sound files are only copied here, so FFmpeg applies settings to them
+  if (!target || (settings && !target.video)) return null;
 
   const input = new Input({ formats: INPUT_FORMATS, source: new BufferSource(file.bytes) });
   let conversion: Conversion | undefined;
@@ -207,8 +242,8 @@ export async function convertWithWebCodecs(
       tracks: target.video ? "all" : "primary",
       video: track => !target.video || track.id !== mainVideo?.id
         ? { discard: true }
-        : videoOptions(track, target, container, hardwareAcceleration),
-      audio: track => audioOptions(track, target),
+        : videoOptions(track, target, container, hardwareAcceleration, settings),
+      audio: track => audioOptions(track, target, settings),
       // Audio often starts a few milliseconds early (encoder delay), which some containers can't store
       copy: { mode: target.video ? "preferred" : "forced", shiftTolerance: 0.1 },
       ...(isPrivate ? { tags: {} } : {}),
@@ -258,5 +293,5 @@ export async function convertWithWebCodecs(
     if (conversion?.state === "idle" || conversion?.state === "executing") void conversion.cancel().catch(() => {});
     input.dispose();
   }
-  return retryInSoftware ? convertWithWebCodecs(file, to, isCancelled, onProgress, "prefer-software") : null;
+  return retryInSoftware ? convertWithWebCodecs(file, to, isCancelled, onProgress, "prefer-software", settings) : null;
 }

@@ -50,3 +50,19 @@ export function toBase64(bytes: Uint8Array): string {
 export function toBase64Url(bytes: Uint8Array): string {
   return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_");
 }
+
+/** Numbers files with the same name, e.g. "a (2).mp3", so none of them replaces another in an archive */
+export function withUniqueNames<T extends { name: string }>(files: T[]): T[] {
+  // Windows sees "A.mp3" and "a.mp3" as the same file
+  const taken = new Set(files.map(f => f.name.toLowerCase())), used = new Set<string>();
+  return files.map(file => {
+    let name = file.name;
+    if (used.has(name.toLowerCase())) {
+      const dot = name.lastIndexOf("."), cut = dot > 0 ? dot : name.length;
+      for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${file.name.slice(0, cut)} (${n})${file.name.slice(cut)}`;
+      taken.add(name.toLowerCase());
+    }
+    used.add(name.toLowerCase());
+    return name === file.name ? file : { ...file, name };
+  });
+}

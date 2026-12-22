@@ -9,6 +9,7 @@ import { TraversionGraph, type DeadRoute } from "./TraversionGraph.js";
 import JSZip from "jszip";
 import { gzip as pakoGzip } from "pako";
 import { createTar } from "./handlers/archive.js";
+import { withUniqueNames } from "./utils/file-utils.ts";
 import { setSvgTraceTarget } from "./svg-trace-options.ts";
 import { initSvgTracePanel } from "./svg-trace-panel.ts";
 import { applyFileCompression, stripMetadataViaFFmpeg, QUALITY_PRESETS, type CompressQuality, type CompressionNote } from "./compress.js";
@@ -23,6 +24,9 @@ import { FinalError, categoriesOf } from "./utils/final-error.ts";
 import { removeBackgroundLocally, type BgModel } from "./bg-removal.ts";
 import { refreshVoices, savedVoice, showVoice } from "./tts-voices.ts";
 import { createImageEditor } from "./photocraft-editor.ts";
+import { initConvertSettings } from "./convert-settings/panel.ts";
+import { applyAfterCutout, convertWithSettings, getSameFormatTool } from "./convert-settings/run.ts";
+import type { ConvertSettings } from "./convert-settings/model.ts";
 
 // ── In-app console log capture ─────────────────────────────────────────────
 interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
@@ -2142,6 +2146,8 @@ function showConversionFailedPopup(fromFmt: string, toFmt: string) {
 
 let _conversionCancelled = false;
 let _batchCancelled = false;
+/** Settings of the conversion that is running, or null if they are all on Auto */
+let _convertSettings: ConvertSettings | null = null;
 let _inBatchMode = false;
 
 // ── Dynamic Memory Detection ──────────────────────────────────────────────
@@ -2249,7 +2255,7 @@ async function tryWebCodecs(
   const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
   const results: FileData[] = [];
   for (const file of files) {
-    const result = await convertWithWebCodecs(file, to.format, isCancelled, onProgress);
+    const result = await convertWithWebCodecs(file, to.format, isCancelled, onProgress, undefined, _convertSettings ?? undefined);
     if (!result) return null;
     results.push(result);
   }
@@ -2286,6 +2292,15 @@ async function convertFileDirectly(
         const fast = await tryWebCodecs(files, route[0], route[1], isCancelled);
         if (fast) return fast;
         if (isCancelled()) return null;
+      }
+      if (_convertSettings && i === route.length - 2) {
+        return convertWithSettings(handlers, handler, files, inputFormat!, route[i + 1].format, _convertSettings, (other, run) => {
+          if (other === handler) return run();
+          // Another tool finishes the file, so wait for its turn as well
+          const turn = (_handlerChain.get(other.name) ?? Promise.resolve()).catch(() => {}).then(run);
+          _handlerChain.set(other.name, turn.catch(() => {}));
+          return turn;
+        });
       }
       return handler.doConvert(files, inputFormat!, route[i + 1].format);
     });
@@ -2439,7 +2454,13 @@ async function attemptConvertPath (files: FileData[], path: ConvertPathNode[]) {
       ) ?? (handler.supportAnyInput ? path[i].format : undefined)!;
       window._activeConversionHandler = handler;
       files = (await Promise.all([
-        handler.doConvert(files, inputFormat, path[i + 1].format),
+        _convertSettings && i === path.length - 2
+          ? convertWithSettings(handlers, handler, files, inputFormat, path[i + 1].format, _convertSettings, (other, run) => {
+              if (_conversionCancelled) throw new Error("Cancelled");
+              window._activeConversionHandler = other;
+              return run();
+            })
+          : handler.doConvert(files, inputFormat, path[i + 1].format),
         // Ensure that we wait long enough for the UI to update
         new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       ]))[0];
@@ -2530,6 +2551,13 @@ window.tryConvertByTraversing = async function (
   if (ffmpeg && await canTryWebCodecs(from, to)) {
     const direct = await attemptConvertPath(files, [from, { handler: ffmpeg, format: to.format }]);
     if (direct || _conversionCancelled || _finalFailure) return direct;
+  }
+
+  // With settings, a file can also be rewritten in its own format
+  if (_convertSettings && from.format.mime === to.format.mime && from.format.format === to.format.format) {
+    if (_convertSettings.afterCutout) return { files, path: [from, to] };
+    const tool = getSameFormatTool(handlers, to.format);
+    return tool ? attemptConvertPath(files, [from, tool]) : null;
   }
 
   // Live listener: update popup with the path currently being explored
@@ -3204,7 +3232,9 @@ async function applyToolProcessing(files: FileData[]): Promise<FileData[]> {
   if (activeTool === "convert") {
     // Convert: BG removal (if switched on) → metadata strip (privacy)
     files = await applyBgRemoval(files);
-    files = await applyMetadataStrip(files);
+    if (_convertSettings?.afterCutout) files = await applyAfterCutout(handlers, files, _convertSettings);
+    // Chosen settings already took care of the metadata. This would encode the pictures once more.
+    if (!_convertSettings) files = await applyMetadataStrip(files);
   } else if (activeTool === "compress") {
     // Compress: strip image metadata (privacy) + compression
     files = await applyMetadataStrip(files);
@@ -3679,11 +3709,12 @@ ui.createArchiveBtn.addEventListener("click", async () => {
   const archiveFiles = allUploadedFiles.length ? allUploadedFiles : selectedFiles;
   if (!archiveFiles.length) return alert("No files uploaded.");
 
-  const inputFileData: FileData[] = [];
+  let inputFileData: FileData[] = [];
   for (const file of archiveFiles) {
     const buffer = await file.arrayBuffer();
     inputFileData.push({ name: file.name, bytes: new Uint8Array(buffer) });
   }
+  inputFileData = withUniqueNames(inputFileData);
 
   window.showPopup("<h2>Creating archives...</h2>");
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -4722,6 +4753,9 @@ document.addEventListener("fullscreenchange", () => {
 
 
 initSvgTracePanel(ui.inputList, ui.outputList, () => selectedFiles);
+const convertSettings = initConvertSettings({
+  inputList: ui.inputList, outputList: ui.outputList, convertButton: ui.convertButton, allOptions
+});
 
 ui.convertButton.onclick = async function () {
 
@@ -4746,7 +4780,7 @@ ui.convertButton.onclick = async function () {
         fileData.push({ name: file.name, bytes: new Uint8Array(buf) });
       }
 
-      fileData = await applyToolProcessing(fileData);
+      fileData = withUniqueNames(await applyToolProcessing(fileData));
 
       // Image tools: processing now handled via miniPaint action bar
       {
@@ -4793,6 +4827,7 @@ ui.convertButton.onclick = async function () {
   const outputFormat = outputOption.format;
   const _convertStartTime = Date.now();
   _failureReasons.clear();
+  _convertSettings = convertSettings.current(removeBg);
 
   try {
 
@@ -4846,7 +4881,7 @@ ui.convertButton.onclick = async function () {
 
       for (const state of batchStates) {
         const { format } = state.inputOption;
-        if (format.mime === outputFormat.mime && format.format === outputFormat.format) continue;
+        if (!_convertSettings && format.mime === outputFormat.mime && format.format === outputFormat.format) continue;
         if (_batchCancelled) break;
         if (cachedRoutes.has(routeKey(state))) continue;
         if (state.cancelToken.cancelled) continue;
@@ -4873,7 +4908,7 @@ ui.convertButton.onclick = async function () {
       // Handle same-format pass-throughs immediately
       for (const state of batchStates) {
         if (state.status !== "queued") continue;
-        if (state.inputOption.format.mime === outputFormat.mime && state.inputOption.format.format === outputFormat.format) {
+        if (!_convertSettings && state.inputOption.format.mime === outputFormat.mime && state.inputOption.format.format === outputFormat.format) {
           state.result = [fileDataMap.get(state.file)!];
           state.status = "done";
         }
@@ -4950,7 +4985,7 @@ ui.convertButton.onclick = async function () {
         return;
       }
 
-      const processedOutputFiles = await applyToolProcessing(allOutputFiles);
+      const processedOutputFiles = withUniqueNames(await applyToolProcessing(allOutputFiles));
 
       if (processedOutputFiles.length === 1) {
         downloadFile(processedOutputFiles[0].bytes, processedOutputFiles[0].name);
@@ -5013,7 +5048,7 @@ ui.convertButton.onclick = async function () {
       }));
       for (const { file, bytes } of readResults) {
         const option = inputOptions.get(file)!;
-        if (inputKey(option) === inputKey(outputOption)) {
+        if (!_convertSettings && inputKey(option) === inputKey(outputOption)) {
           downloadFile(bytes, file.name);
           passThroughFiles.push({ name: file.name, bytes });
         } else {
@@ -5112,7 +5147,7 @@ ui.convertButton.onclick = async function () {
         _inBatchMode = false;
 
         if (queueSuccessFiles.length > 0) {
-          const processedQueueFiles = await applyToolProcessing(queueSuccessFiles);
+          const processedQueueFiles = withUniqueNames(await applyToolProcessing(queueSuccessFiles));
           if (processedQueueFiles.length === 1) {
             downloadFile(processedQueueFiles[0].bytes, processedQueueFiles[0].name);
           } else if (archiveMultiOutput) {
@@ -5193,7 +5228,7 @@ ui.convertButton.onclick = async function () {
       const fileOptions: typeof inputOption[] = [];
       for (const { file, bytes } of readResults) {
         const option = inputOptions.get(file)!;
-        if (inputKey(option) === inputKey(outputOption)) {
+        if (!_convertSettings && inputKey(option) === inputKey(outputOption)) {
           downloadFile(bytes, file.name);
         } else {
           inputFileData.push({ name: file.name, bytes });
@@ -5338,7 +5373,7 @@ ui.convertButton.onclick = async function () {
         return;
       }
 
-      const processedSingleFiles = await applyToolProcessing(singleResults);
+      const processedSingleFiles = withUniqueNames(await applyToolProcessing(singleResults));
       if (processedSingleFiles.length === 1) {
         downloadFile(processedSingleFiles[0].bytes, processedSingleFiles[0].name);
       } else if (archiveMultiOutput) {
@@ -5397,6 +5432,8 @@ ui.convertButton.onclick = async function () {
       `<button onclick="window.hidePopup()">OK</button>`
     );
 
+  } finally {
+    _convertSettings = null;
   }
 
 };

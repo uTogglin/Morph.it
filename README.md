@@ -94,7 +94,7 @@ Check out more information on the tools in the table below &darr;
 ### Convert
 > **700+ file formats** across every media type
 
-Change files between images, video, audio, documents, archives, fonts, 3D models, game assets, and more. Auto-detects input format with batch conversion and category queueing. Simple mode for everyday use, Advanced mode for power users.
+Change files between images, video, audio, documents, archives, fonts, 3D models, game assets, and more. Auto-detects input format with batch conversion and category queueing. Simple mode for everyday use, Advanced mode for power users. Optional settings per output format: size, quality, codec, bitrate, frame rate, sample rate and more.
 
 </td>
 <td width="50%" valign="top">
