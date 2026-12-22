@@ -1432,6 +1432,7 @@ export function initPdfEditor(): ShellPage {
     },
     addFiles: files => void addFiles(files, "end"),
     escape() {
+      if (document.fullscreenElement) { void document.exitFullscreen(); return true; }
       if (closeMenu(true)) return true;
       if (fontList) { leaveFonts(false); return true; }
       if (swap.isOpen()) { swap.escape(); return true; }

@@ -317,8 +317,9 @@
     .view s { margin: 0 2px; }
     .view .ib { width: 36px; }
     #pde-page-info { min-width: 42px; }
-    #pde-tool-list.two { grid-template-columns: 94px minmax(0, 1fr); }
-    .two li button { gap: 10px; font-size: 15px; }
+    #pde-tool-list.two { grid-template-columns: 97px minmax(0, 1fr); }
+    .two li button { gap: 13px; font-size: 15px; }
+    #pde-compare:not(:empty) ~ .nx { display: none; }
     .pd.step { grid-template-columns: 172px minmax(0, 1fr) 392px; }
     .fr { grid-template-columns: minmax(0, 1fr) 18px 190px; gap: 0 10px; }
     .mn.weights { right: 20px; width: 212px; }
