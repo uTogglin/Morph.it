@@ -72,6 +72,8 @@ const kinds = {
   // PDF editor
   pdfBrush: number("convert-pde-brush", 3),
   pdfFont: number("convert-pde-font", 16),
+  /** The signature for PDFs, see pdf-editor-sign.ts. It never leaves this browser. */
+  pdfSignature: text("convert-pde-signature"),
 
   // This device
   aiDevice: choice<"auto" | "wasm">("convert-ai-device", "auto", "wasm"),

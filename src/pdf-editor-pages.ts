@@ -1,13 +1,12 @@
 /**
- * The page sidebar of the PDF editor: thumbnails, selecting, reordering, rotating,
- * deleting and adding pages, and the watermark. The editor owns the document and its
- * undo history; this module shows it and asks for changes through PanelHost.
+ * The page list of the PDF editor: thumbnails, choosing, reordering, turning, copying,
+ * deleting and adding pages. The editor owns the document and its undo history; this
+ * module shows it and asks for changes through PanelHost.
  */
-import {
-  cleanWatermarkText, measureWatermark, parsePageRange, watermarkFontSize, type PageInfo, type Watermark,
-} from "./pdf-pages.ts";
+import { cleanWatermarkText, measureWatermark, parsePageRange, watermarkFontSize, type PageInfo, type Watermark } from "./pdf-pages.ts";
 import type { FontChoice } from "./pdf-fonts.ts";
-import "./pdf-editor-pages.css";
+import { closeMenu, menuItem, openMenu } from "./pdf-editor-menu.ts";
+import { esc, icon, phone } from "./pdf-editor-ui.ts";
 
 export interface Source {
   name: string;
@@ -28,29 +27,39 @@ export type Stamp = Watermark & { pages: string };
 /** Where new pages go; a number is the position of the first one. */
 export type Place = "start" | "after" | "end" | number;
 
+export type PageAct = "left" | "right" | "up" | "down" | "copy" | "take" | "delete";
+export const PAGE_ACTS: [PageAct, Parameters<typeof icon>[0], name: string, short: string, keys: string][] = [
+  ["left", "turnl", "Turn left", "Turn left", "Shift R"], ["right", "turnr", "Turn right", "Turn right", "R"],
+  ["up", "mup", "Move up", "Move up", "Shift ↑"], ["down", "mdn", "Move down", "Move down", "Shift ↓"],
+  ["copy", "copy", "Copy", "Copy", ""], ["take", "take", "Take out as a new PDF", "Take out", ""], ["delete", "bin", "Delete", "Delete", "Del"],
+];
+
 export interface PanelHost {
   sources: () => Source[];
   pages: () => Page[];
   currentId: () => number;
   stamp: () => Stamp | null;
+  stamped: () => Set<number>;
   show: (id: number) => void;
-  /** Replace the page list as one undoable step. */
-  change: (next: Page[], message: string) => void;
-  setStamp: (stamp: Stamp | null) => void;
-  add: (files: File[], place: Place) => void;
+  /** Replace the page list as one undoable step. `show` is the page to go to. */
+  change: (next: Page[], message: string, show?: number) => void;
+  /** New pages with the same content, for these */
+  copy: (pages: Page[]) => Page[];
+  /** Choose pages of another PDF, or pictures */
+  addFiles: (kind: "pdf" | "pictures", place: Place) => void;
+  drop: (files: File[], place: Place) => void;
   /** `at` is the position of the new page. */
   addBlank: (at: number) => void;
   extract: (pages: Page[]) => void;
-  close: () => void;
-  say: (message: string) => void;
+  /** Other entries of the menu of the whole file */
+  menu: (what: string) => void;
+  /** Another set of pages is chosen */
+  chosen: () => void;
   fail: (message: string) => void;
   /** Changes whenever the page's thumbnail would look different. */
   look: (page: Page) => string;
   draw: (page: Page, canvas: HTMLCanvasElement, width: number) => Promise<void>;
 }
-
-/** Widest and tallest a thumbnail gets, in CSS pixels. */
-const WIDE = 116, HIGH = 164;
 
 export const plural = (n: number) => `${n} page${n === 1 ? "" : "s"}`;
 
@@ -63,9 +72,6 @@ export function pageSize(source: Source, { index, rotate }: Page): PageInfo {
 /** Positions of the pages that get the watermark. Throws on a bad range. */
 export const stampedPages = (stamp: Stamp | null, total: number) => new Set(
   !stamp || !cleanWatermarkText(stamp.text) ? [] : stamp.pages.trim() ? parsePageRange(stamp.pages, total) : Array(total).keys());
-
-/** Focusing a text box on a touch screen would open the keyboard over the page. */
-const canType = () => !matchMedia("(pointer: coarse)").matches;
 
 /** Style an element as the watermark of a page shown at `scale` pixels per point. */
 export function showStamp(el: HTMLElement, stamp: Stamp | null, size: PageInfo, scale: number) {
@@ -81,10 +87,7 @@ export function showStamp(el: HTMLElement, stamp: Stamp | null, size: PageInfo, 
 
 export function initPagePanel(host: PanelHost) {
   const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
-  const panel = el("pde-pages-panel"), list = el("pde-thumbnails"), files = el("pde-merge-list"), count = el("pde-pages-count");
-  const pdfInput = el<HTMLInputElement>("pde-merge-file-input"), imageInput = el<HTMLInputElement>("pde-page-img-input");
-  const where = el<HTMLSelectElement>("pde-add-where"), rangeInput = el<HTMLInputElement>("pde-range");
-  const markPanel = el("pde-mark");
+  const editor = el("pde-editor"), shelf = el("pde-shelf"), list = el("pde-thumbnails"), title = el("pde-shelf-title"), acts = el("pde-page-acts");
 
   const selected = new Set<number>();
   let anchorId = 0;
@@ -92,66 +95,39 @@ export function initPagePanel(host: PanelHost) {
   const at = (id: number) => host.pages().findIndex(p => p.id === id);
   const picked = () => host.pages().filter(p => selected.has(p.id));
 
-  /* ── Menus ── */
-  const menus = [["pde-pages-add", "pde-add-menu"], ["pde-pages-more", "pde-more-menu"]].map(([b, m]) => ({ button: el(b), menu: el(m) }));
-  function openMenu(button: HTMLElement | null) {
-    for (const m of menus) {
-      m.menu.hidden = m.button !== button || !m.menu.hidden;
-      m.button.setAttribute("aria-expanded", String(!m.menu.hidden));
-    }
-  }
-  for (const { button, menu } of menus) {
-    button.addEventListener("click", () => {
-      openMenu(button);
-      if (!menu.hidden && canType()) menu.querySelector<HTMLElement>("button, input, select")?.focus();
-    });
-    menu.addEventListener("click", e => { if ((e.target as HTMLElement).closest("[data-page-act]")) openMenu(null); });
-  }
-  document.addEventListener("pointerdown", e => {
-    if (!(e.target as HTMLElement).closest?.(".pde-menu, #pde-pages-add, #pde-pages-more")) openMenu(null);
-  });
-  panel.addEventListener("keydown", e => {
-    const open = menus.find(m => !m.menu.hidden);
-    if (e.key !== "Escape" || (!open && !panel.classList.contains("open"))) return;
-    e.stopPropagation();
-    if (open) { openMenu(null); open.button.focus(); } else toggleDrawer(false);
-  });
-
-  /* ── Slide-over on phones ── */
-  function toggleDrawer(on: boolean) {
-    panel.classList.toggle("open", on);
-    el("pde-pages-toggle").setAttribute("aria-expanded", String(on));
-    if (on) { void drawThumbs(); reveal(host.currentId()); } else if (panel.contains(document.activeElement)) el("pde-pages-toggle").focus();
-  }
-  el("pde-pages-toggle").addEventListener("click", () => toggleDrawer(!panel.classList.contains("open")));
-  el("pde-pages-close").addEventListener("click", () => toggleDrawer(false));
-
-  /* ── Adding ── */
-  function insertAt() {
-    if (where.value === "start") return 0;
-    return where.value === "after" ? at(host.currentId()) + 1 : host.pages().length;
-  }
-  for (const input of [pdfInput, imageInput]) input.addEventListener("change", () => {
-    const chosen = [...(input.files ?? [])];
-    input.value = "";
-    if (chosen.length) host.add(chosen, where.value as Place);
-  });
-
-  /* ── Page actions ── */
-  function rotate(by: number) {
-    const n = selected.size;
-    host.change(host.pages().map(p => selected.has(p.id) ? { ...p, rotate: (p.rotate + by + 360) % 360 } : p),
-      `Rotated ${plural(n)} ${by > 0 ? "right" : "left"}.`);
+  // ── The list as a sheet on phones ──
+  function toggleSheet(on: boolean) {
+    if (editor.classList.contains("shelfopen") === on) return;
+    editor.classList.toggle("shelfopen", on);
+    if (on) { reveal(host.currentId()); void drawThumbs(); el("pde-shelf-close").focus({ preventScroll: true }); return; }
+    if (selected.size > 1) only(host.currentId());
+    editor.querySelector<HTMLElement>("[data-do=pages]")?.focus({ preventScroll: true });
   }
 
-  function remove() {
-    const pages = host.pages(), next = pages.filter(p => !selected.has(p.id)), n = selected.size;
-    if (!n) return;
-    if (!next.length) { host.fail("A PDF needs at least one page, so the last ones can't be deleted."); return; }
-    const hadFocus = list.contains(document.activeElement);
-    selected.clear();
-    host.change(next, `Deleted ${plural(n)}. Undo brings ${n === 1 ? "it" : "them"} back.`);
-    if (hadFocus) tiles.get(host.currentId())?.focus();
+  // ── What can be done with the chosen pages ──
+  function cant(act: PageAct): boolean {
+    const pages = host.pages(), n = selected.size;
+    return act === "delete" ? n >= pages.length : act === "up" ? pages.slice(0, n).every(p => selected.has(p.id))
+      : act === "down" ? pages.slice(-n).every(p => selected.has(p.id)) : false;
+  }
+
+  function act(what: PageAct) {
+    if (cant(what)) { if (what === "delete") host.fail("A PDF needs at least one page, so the last ones can’t be deleted."); return; }
+    const pages = host.pages(), n = selected.size, ids = new Set(selected);
+    if (what === "left" || what === "right") {
+      host.change(pages.map(p => ids.has(p.id) ? { ...p, rotate: (p.rotate + (what === "left" ? 270 : 90)) % 360 } : p), `Turned ${plural(n)} ${what}.`);
+    } else if (what === "delete") {
+      const had = list.contains(document.activeElement);
+      selected.clear();
+      host.change(pages.filter(p => !ids.has(p.id)), `Deleted ${plural(n)}.`);
+      if (had) tiles.get(host.currentId())?.focus();
+    } else if (what === "copy") {
+      const last = Math.max(...pages.map((p, i) => ids.has(p.id) ? i : -1)), made = host.copy(picked());
+      selected.clear();
+      made.forEach(p => selected.add(p.id));
+      host.change([...pages.slice(0, last + 1), ...made, ...pages.slice(last + 1)], `Copied ${plural(n)}.`, made[0].id);
+    } else if (what === "take") host.extract(picked());
+    else nudge(ids, what === "up" ? -1 : 1);
   }
 
   /** Move pages one place up or down, keeping gaps between them. */
@@ -174,45 +150,94 @@ export function initPagePanel(host: PanelHost) {
     const pages = host.pages();
     if (next.every((p, i) => p === pages[i])) return;
     const place = next.findIndex(p => ids.has(p.id)) + 1;
-    host.change(next, ids.size === 1 ? `Moved to position ${place} of ${next.length}.` : `Moved ${plural(ids.size)}; the first is now page ${place}.`);
+    host.change(next, ids.size === 1 ? `Moved. It is now page ${place}.` : `Moved ${plural(ids.size)}. The first is now page ${place}.`);
   }
 
-  const actions: Record<string, () => void> = {
-    files: () => pdfInput.click(),
-    images: () => imageInput.click(),
-    blank: () => host.addBlank(insertAt()),
-    left: () => rotate(-90), right: () => rotate(90), delete: remove,
-    up: () => nudge(new Set(selected), -1), down: () => nudge(new Set(selected), 1),
-    all: () => { host.pages().forEach(p => selected.add(p.id)); refreshSelection(); },
-    extract: () => host.extract(picked()),
-    watermark: () => { markPanel.hidden = false; toggleDrawer(false); if (!host.stamp()) host.setStamp(readStamp()); fillStamp(); if (canType()) el("pde-mark-text").focus(); },
-    close: () => host.close(),
-  };
-  panel.addEventListener("click", e => {
-    const act = (e.target as HTMLElement).closest<HTMLElement>("[data-page-act]")?.dataset.pageAct;
-    if (act) actions[act]();
-  });
-
-  el("pde-range-form").addEventListener("submit", e => {
-    e.preventDefault();
+  /** Choose pages by numbers. Gives back what is wrong with them. */
+  function chooseRange(text: string): string {
     const pages = host.pages();
     try {
-      const wanted = parsePageRange(rangeInput.value, pages.length);
+      const wanted = parsePageRange(text, pages.length);
       selected.clear();
       wanted.forEach(i => selected.add(pages[i].id));
-      host.fail("");
-      rangeInput.removeAttribute("aria-invalid");
       refreshSelection();
-      host.say(`Selected ${plural(wanted.length)}.`);
-      openMenu(null);
       reveal(pages[wanted[0]].id);
-    } catch (err: any) {
-      rangeInput.setAttribute("aria-invalid", "true");
-      host.fail(err.message);
-    }
+      return "";
+    } catch (err: any) { return err.message; }
+  }
+
+  function chooseAll() { host.pages().forEach(p => selected.add(p.id)); refreshSelection(); }
+  function only(id: number) { selected.clear(); selected.add(id); anchorId = id; refreshSelection(); }
+
+  // ── Menus ──
+  function pageMenu(button: HTMLElement) {
+    const id = idOf(tileAt(button)!);
+    if (!selected.has(id) || selected.size < 2) choose(id, false, false);
+    const small = phone.matches, tile = tiles.get(id)!.getBoundingClientRect(), box = shelf.getBoundingClientRect(), high = PAGE_ACTS.length * 44 + 24;
+    openMenu(shelf, PAGE_ACTS.map(([what, name, text, , keys]) => menuItem(what, name, text, small ? "" : keys, cant(what))).join(""), {
+      opener: button, style: `width:290px;${small ? "right:12px" : "left:20px"};top:${Math.max(8, Math.min(tile.bottom - box.top - (small ? 20 : 4), box.height - high - 10))}px`,
+      onClick: what => act(what as PageAct),
+    });
+  }
+
+  function fileMenu(button: HTMLElement) {
+    const pages = host.pages(), sources = host.sources(), small = phone.matches, shown = filesOf();
+    const inBar = !!button.closest(".mrow"), holder = inBar ? editor : shelf;
+    const files = shown.length < 2 ? "" : `<hr><h3>All pages from one file</h3>${shown.map((source, i) => {
+      const { name } = sources[source], n = pages.filter(p => p.source === source).length;
+      return `<div class="file"><button type="button" class="r" data-menu="file" data-source="${source}" title="${esc(name)}"><em>${esc(name)}</em><span>${n}</span></button>` +
+        (i ? `<button type="button" class="ib" data-menu="before" data-source="${source}" aria-label="Move ${esc(name)} before ${esc(sources[shown[i - 1]].name)}" title="Move before ${esc(sources[shown[i - 1]].name)}">${icon("mup")}</button>` : "") +
+        `<button type="button" class="ib" data-menu="remove" data-source="${source}" aria-label="Remove all pages of ${esc(name)}" title="Remove its pages">${icon("x")}</button></div>`;
+    }).join("")}`;
+    const menu = openMenu(holder, `<form class="fld"><label for="pde-range">Choose pages</label><div class="st-key"><input type="text" id="pde-range" placeholder="1-3, 7, 10-" autocomplete="off"><button type="submit">Choose</button></div><p class="wrong" role="alert" hidden></p></form>` +
+      menuItem("all", "pages", "All pages", small ? "" : "Ctrl A") + files + "<hr>" + menuItem("fonts", "aa", "Replace fonts") + menuItem("pictures", "image", "Save the pictures in it") +
+      (small ? "" : menuItem("keys", "keys", "Keyboard shortcuts")) + menuItem("close", "x", "Close this PDF"), {
+      opener: button, className: "long", style: small ? `right:12px;top:${inBar ? 54 : 56}px` : "left:0;top:68px;width:290px",
+      onClick: (what, target) => {
+        const source = Number(target.dataset.source), own = pages.filter(p => p.source === source), ids = new Set(own.map(p => p.id));
+        if (what === "all") { if (small) toggleSheet(true); chooseAll(); }
+        else if (what === "file" || what === "remove") {
+          if (small && what === "file") toggleSheet(true);
+          selected.clear();
+          ids.forEach(id => selected.add(id));
+          if (what === "remove") act("delete"); else { refreshSelection(); reveal(own[0].id); }
+        } else if (what === "before") moveTo(ids, pages.findIndex(p => p.source === shown[shown.indexOf(source) - 1]));
+        else host.menu(what);
+      },
+    });
+    menu.querySelector("form")!.addEventListener("submit", e => {
+      e.preventDefault();
+      const wrong = menu.querySelector<HTMLElement>(".wrong")!, input = menu.querySelector("input")!;
+      wrong.textContent = chooseRange(input.value);
+      wrong.hidden = !wrong.textContent;
+      input.setAttribute("aria-invalid", String(!wrong.hidden));
+      if (wrong.hidden) { closeMenu(true); if (small) toggleSheet(true); }
+    });
+  }
+  /** Sources that are files of their own, in the order of their first pages */
+  const filesOf = () => [...new Set(host.pages().map(p => p.source))].filter(s => !host.sources()[s].made);
+
+  let where: Place = "end";
+  const insertAt = () => where === "start" ? 0 : where === "after" ? at(host.currentId()) + 1 : host.pages().length;
+  function addMenu(button: HTMLElement) {
+    const holder = button.closest<HTMLElement>(".adds")!;
+    where = "end";
+    const menu = openMenu(holder, menuItem("pdf", "pdf", "Another PDF") + menuItem("pictures", "image", "Pictures as pages") + menuItem("blank", "blank", "A blank page") +
+      `<div class="fld"><label for="pde-add-where">Where</label><div class="st-sel"><select id="pde-add-where"><option value="after">After page ${at(host.currentId()) + 1}</option><option value="start">At the start</option><option value="end" selected>At the end</option></select>${icon("chev")}</div></div>`, {
+      opener: button, style: "left:0;bottom:62px;width:260px",
+      onClick: what => { if (what === "blank") host.addBlank(insertAt()); else host.addFiles(what as "pdf", where); },
+    });
+    menu.querySelector("select")!.addEventListener("change", e => { where = (e.target as HTMLSelectElement).value as Place; });
+  }
+
+  acts.addEventListener("click", e => {
+    const what = (e.target as HTMLElement).closest<HTMLElement>("[data-act]")?.dataset.act;
+    if (what) act(what as PageAct);
   });
 
-  /* ── Showing the list ── */
+  // ── Showing the list ──
+  const wide = () => parseFloat(getComputedStyle(list.firstElementChild ?? list).getPropertyValue("--w")) || 196;
+
   function refresh() {
     const pages = host.pages(), sources = host.sources(), current = host.currentId();
     const live = new Set(pages.map(p => p.id));
@@ -220,14 +245,7 @@ export function initPagePanel(host: PanelHost) {
     if (!selected.size && live.has(current)) selected.add(current);
     for (const [id, tile] of tiles) if (!live.has(id)) { observer.unobserve(tile); dropThumb(tile); tiles.delete(id); }
 
-    const several = new Set(pages.map(p => p.source)).size > 1;
-    let stamped = new Set<number>();
-    const problem = el("pde-mark-error");
-    problem.hidden = true;
-    try { stamped = stampedPages(host.stamp(), pages.length); } catch (err: any) {
-      problem.textContent = err.message;
-      problem.hidden = false;
-    }
+    const several = new Set(pages.map(p => p.source)).size > 1, stamped = host.stamped();
     const focused = document.activeElement;
     const order = pages.map((page, i) => {
       let tile = tiles.get(page.id);
@@ -236,88 +254,69 @@ export function initPagePanel(host: PanelHost) {
         observer.observe(tile);
       }
       const source = sources[page.source], size = pageSize(source, page);
-      const scale = Math.min(WIDE / size.width, HIGH / size.height);
-      const paper = tile.querySelector<HTMLElement>(".pde-thumb-paper")!;
-      paper.style.width = `${size.width * scale}px`;
-      paper.style.height = `${size.height * scale}px`;
-      showStamp(tile.querySelector(".pde-stamp")!, stamped.has(i) ? host.stamp() : null, size, scale);
+      // As wide as the list, but no taller than a page one and a half times that
+      const fit = Math.min(1, 1.5 * size.width / size.height), paper = tile.querySelector<HTMLElement>(".paper")!;
+      paper.style.setProperty("--fit", String(fit));
+      paper.style.setProperty("--shape", `${size.width} / ${size.height}`);
+      tile.dataset.fit = String(fit);
+      const mark = tile.querySelector<HTMLElement>(".stamp")!;
+      showStamp(mark, stamped.has(i) ? host.stamp() : null, size, 196 * fit / size.width);
+      if (!mark.hidden) mark.style.fontSize = `calc(var(--w) * ${(parseFloat(mark.style.fontSize) / 196).toFixed(5)})`;
       const from = source.made ? source.name : `${source.name}, page ${page.index + 1}`;
       tile.dataset.page = String(i + 1);
       tile.title = from;
-      tile.setAttribute("aria-label", `Page ${i + 1} of ${pages.length}, from ${from}${page.rotate ? `, rotated ${page.rotate} degrees` : ""}`);
-      tile.querySelector(".pde-thumb-num")!.textContent = String(i + 1);
-      tile.querySelector(".pde-thumb-from")!.textContent = several ? source.made ? source.name : `${source.name} · ${page.index + 1}` : "";
+      tile.setAttribute("aria-label", `Page ${i + 1} of ${pages.length}, from ${from}${page.rotate ? `, turned ${page.rotate} degrees` : ""}`);
+      tile.querySelector(".cap > div")!.innerHTML = `${i + 1}${several ? `<small>${esc(source.name.replace(/\.pdf$/i, ""))}</small>` : ""}`;
+      tile.querySelector(".cap .ib")!.setAttribute("aria-label", `More for page ${i + 1}`);
       if (tile.dataset.look !== undefined && tile.dataset.look !== host.look(page)) wanted.add(tile);
       return tile;
     });
     if (order.length !== list.children.length || order.some((tile, i) => tile !== list.children[i])) {
+      const top = list.scrollTop;
       list.replaceChildren(...order);
+      list.scrollTop = top;
       if (focused instanceof HTMLElement && list.contains(focused)) focused.focus({ preventScroll: true });
     }
     refreshSelection();
-    renderFiles();
     void drawThumbs();
   }
 
   function makeTile(id: number) {
     const tile = document.createElement("div");
-    tile.className = "pde-thumb";
+    tile.className = "tn pde-thumb";
     tile.setAttribute("role", "option");
     tile.dataset.id = String(id);
-    tile.innerHTML = `<div class="pde-thumb-paper"><span class="pde-stamp" hidden></span></div>
-      <span class="pde-thumb-check" title="Select" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg></span>
-      <span class="pde-thumb-grip" title="Drag to reorder" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.8"/><circle cx="15" cy="6" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="18" r="1.8"/><circle cx="15" cy="18" r="1.8"/></svg></span>
-      <span class="pde-thumb-num"></span><span class="pde-thumb-from"></span>`;
+    tile.innerHTML = `<span class="paper"><span class="stamp" hidden></span></span><span class="ck" title="Choose" aria-hidden="true">${icon("ok")}</span>` +
+      `<div class="cap"><div></div><button type="button" class="ib" tabindex="-1" aria-haspopup="true">${icon("dots")}</button></div><span class="grip" aria-hidden="true">${icon("grip")}</span>`;
     return tile;
   }
 
   function refreshSelection() {
-    const total = host.pages().length, current = host.currentId();
+    const pages = host.pages(), n = selected.size, current = host.currentId();
     for (const [id, tile] of tiles) {
       tile.setAttribute("aria-selected", String(selected.has(id)));
-      tile.classList.toggle("active", id === current);
+      tile.classList.toggle("cur", id === current);
+      tile.classList.toggle("pick", n > 1 && selected.has(id));
       tile.tabIndex = id === current ? 0 : -1;
     }
-    panel.classList.toggle("several", selected.size > 1);
-    count.textContent = selected.size > 1 ? `${selected.size} of ${total}` : plural(total);
+    shelf.classList.toggle("several", n > 1);
+    const name = host.sources()[pages[0]?.source]?.name ?? "";
+    title.textContent = phone.matches ? n > 1 ? `${n} of ${pages.length} chosen` : plural(pages.length) : name;
+    title.title = name;
+    for (const h of editor.querySelectorAll(".fname")) h.textContent = name;
+    acts.innerHTML = PAGE_ACTS.map(([what, i, , short]) => `<button type="button" data-act="${what}"${cant(what) ? " disabled" : ""}>${icon(i)}${short}</button>`).join("");
+    host.chosen();
+  }
+  phone.addEventListener("change", () => { if (host.pages().length) refresh(); });
+
+  function reveal(id: number) {
+    const tile = tiles.get(id);
+    if (!tile) return;
+    const top = tile.offsetTop, end = top + tile.offsetHeight;
+    if (top < list.scrollTop || end > list.scrollTop + list.clientHeight) list.scrollTop = top - 20;
   }
 
-  function reveal(id: number) { tiles.get(id)?.scrollIntoView({ block: "nearest" }); }
-
-  /** Merged files, so each can be selected, moved or removed as a whole. */
-  function renderFiles() {
-    const pages = host.pages(), sources = host.sources();
-    const shown = [...new Set(pages.map(p => p.source))].filter(s => !sources[s].made);
-    files.hidden = shown.length < 2;
-    files.replaceChildren(...(files.hidden ? [] : shown).map((source, position) => {
-      const { name } = sources[source], own = pages.filter(p => p.source === source);
-      const row = document.createElement("div");
-      row.className = "pde-merge-item";
-      const button = (text: string, label: string, run: () => void) => {
-        const b = document.createElement("button");
-        b.className = "pde-merge-item-btn";
-        b.textContent = text;
-        b.title = label;
-        b.setAttribute("aria-label", label);
-        b.addEventListener("click", run);
-        row.append(b);
-        return b;
-      };
-      button(`${name} (${own.length})`, `Select the pages of ${name}`, () => {
-        selected.clear();
-        own.forEach(p => selected.add(p.id));
-        refreshSelection();
-        reveal(own[0].id);
-      }).className = "pde-merge-item-name";
-      const ids = new Set(own.map(p => p.id));
-      if (position) button("▲", `Move ${name} before ${sources[shown[position - 1]].name}`,
-        () => moveTo(ids, pages.findIndex(p => p.source === shown[position - 1])));
-      button("×", `Remove all pages of ${name}`, () => { selected.clear(); own.forEach(p => selected.add(p.id)); remove(); });
-      return row;
-    }));
-  }
-
-  /* ── Thumbnails: drawn when near the visible part of the list, freed when far from it ── */
+  // ── Thumbnails: drawn when near the visible part of the list, freed when far from it ──
   const wanted = new Set<HTMLElement>();
   let drawing = false;
 
@@ -348,14 +347,14 @@ export function initPagePanel(host: PanelHost) {
       tile.dataset.look = look;
       const canvas = document.createElement("canvas");
       try {
-        await host.draw(page, canvas, parseFloat(tile.querySelector<HTMLElement>(".pde-thumb-paper")!.style.width));
+        await host.draw(page, canvas, Math.max(60, wide() * Number(tile.dataset.fit)));
       } catch (err) {
         if (tile.isConnected) console.warn("[PDF Editor] Preview failed:", err);
       }
       const old = tile.querySelector("canvas");
       // It may have been removed or scrolled far away in the meantime.
       if (tile.isConnected && tile.dataset.look === look) {
-        tile.querySelector(".pde-thumb-paper")!.prepend(canvas);
+        tile.querySelector(".paper")!.prepend(canvas);
         if (old) { old.width = old.height = 0; old.remove(); }
       } else canvas.width = canvas.height = 0;
     }
@@ -364,8 +363,8 @@ export function initPagePanel(host: PanelHost) {
     function next() { return wanted.values().next().value as HTMLElement | undefined; }
   }
 
-  /* ── Selecting ── */
-  const tileAt = (target: EventTarget | null) => (target as HTMLElement | null)?.closest?.<HTMLElement>(".pde-thumb") ?? null;
+  // ── Choosing ──
+  const tileAt = (target: EventTarget | null) => (target as HTMLElement | null)?.closest?.<HTMLElement>(".tn") ?? null;
   const idOf = (tile: HTMLElement) => Number(tile.dataset.id);
 
   function choose(id: number, add: boolean, extend: boolean) {
@@ -381,7 +380,7 @@ export function initPagePanel(host: PanelHost) {
       selected.clear();
       selected.add(id);
       anchorId = id;
-      if (id !== host.currentId()) { host.show(id); return; }
+      host.show(id);
     }
     refreshSelection();
   }
@@ -389,19 +388,20 @@ export function initPagePanel(host: PanelHost) {
   let suppressClick = false;
   list.addEventListener("click", e => {
     if (suppressClick) { suppressClick = false; return; }
-    const tile = tileAt(e.target);
+    const target = e.target as HTMLElement, tile = tileAt(target);
     if (!tile) return;
-    const check = !!(e.target as HTMLElement).closest(".pde-thumb-check");
-    choose(idOf(tile), check || e.ctrlKey || e.metaKey, e.shiftKey);
+    const more = target.closest<HTMLElement>(".cap .ib");
+    if (more) { pageMenu(more); return; }
+    choose(idOf(tile), !!target.closest(".ck") || e.ctrlKey || e.metaKey, e.shiftKey);
     tile.focus({ preventScroll: true });
   });
 
   list.addEventListener("keydown", e => {
     const tile = tileAt(e.target), pages = host.pages();
-    if (!tile || e.altKey) return;
+    if (!tile || e.target !== tile || e.altKey) return;
     const id = idOf(tile), from = at(id), key = e.key.toLowerCase();
     if (e.ctrlKey || e.metaKey) {
-      if (key === "a") { e.preventDefault(); actions.all(); }
+      if (key === "a") { e.preventDefault(); chooseAll(); }
       return;
     }
     const target = ({ arrowup: from - 1, arrowleft: from - 1, arrowdown: from + 1, arrowright: from + 1, home: 0, end: pages.length - 1 } as Record<string, number>)[key];
@@ -416,114 +416,126 @@ export function initPagePanel(host: PanelHost) {
       focus.focus({ preventScroll: true });
       focus.scrollIntoView({ block: "nearest" });
     } else if (key === " " || key === "enter") choose(id, key === " ", e.shiftKey);
-    else if (key === "delete" || key === "backspace") { if (!selected.has(id)) choose(id, false, false); remove(); }
-    else if (key === "r") rotate(e.shiftKey ? -90 : 90);
+    else if (key === "delete" || key === "backspace") { if (!selected.has(id)) choose(id, false, false); act("delete"); }
+    else if (key === "r") act(e.shiftKey ? "left" : "right");
     else return;
     e.preventDefault();
-    e.stopPropagation(); // Delete also works on the canvas
+    e.stopPropagation(); // Delete also works on the document
   });
 
-  /* ── Dragging: pointer events, so it works with mouse, pen and touch ── */
-  let drag: { id: number; x: number; y: number; pointer: number; moving: boolean; ids: Set<number>; to?: number } | null = null;
+  // ── Dragging: pointer events, so it works with mouse, pen and touch ──
+  let drag: { id: number; x: number; y: number; dx: number; dy: number; pointer: number; ids: Set<number>; ghost?: HTMLElement; to?: number } | null = null;
   let scrollTimer = 0;
+  const hole = document.createElement("div");
+  hole.className = "hole";
 
   list.addEventListener("pointerdown", e => {
-    const tile = tileAt(e.target);
+    const tile = tileAt(e.target), target = e.target as HTMLElement;
     suppressClick = false;
-    if (!tile || drag || e.button !== 0) return;
+    if (!tile || drag || e.button !== 0 || target.closest("button")) return;
     // A finger on the page itself scrolls the list; the grip is what drags.
-    if (e.pointerType !== "mouse" && !(e.target as HTMLElement).closest(".pde-thumb-grip")) return;
-    const id = idOf(tile);
-    drag = { id, x: e.clientX, y: e.clientY, pointer: e.pointerId, moving: false, ids: selected.has(id) ? new Set(selected) : new Set([id]) };
+    if (e.pointerType !== "mouse" && !target.closest(".grip")) return;
+    const id = idOf(tile), box = tile.getBoundingClientRect();
+    drag = { id, x: e.clientX, y: e.clientY, dx: phone.matches ? 20 : e.clientX - box.left, dy: e.clientY - box.top, pointer: e.pointerId, ids: selected.has(id) ? new Set(selected) : new Set([id]) };
   });
 
   window.addEventListener("pointermove", e => {
     if (!drag || e.pointerId !== drag.pointer) return;
-    if (!drag.moving) {
-      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
-      drag.moving = true;
-      list.classList.add("pde-dragging");
-      drag.ids.forEach(id => tiles.get(id)?.classList.add("pde-thumb-dragging"));
-      scrollTimer = window.setInterval(autoScroll, 16);
-    }
-    drag.x = e.clientX; drag.y = e.clientY;
-    drag.to = markDrop(drag.x, drag.y) ?? drag.to;
+    if (!drag.ghost && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    if (!drag.ghost) lift();
+    carry();
   });
 
-  function autoScroll() {
-    if (!drag) return;
-    const box = list.getBoundingClientRect();
-    const speed = drag.y < box.top + 40 ? -10 : drag.y > box.bottom - 40 ? 10 : 0;
-    if (speed) { list.scrollTop += speed; drag.to = markDrop(drag.x, drag.y) ?? drag.to; }
+  function lift() {
+    const { id, ids } = drag!, tile = tiles.get(id)!, ghost = tile.cloneNode(true) as HTMLElement, from = tile.querySelector("canvas"), to = ghost.querySelector("canvas");
+    if (from && to) to.getContext("2d")!.drawImage(from, 0, 0);
+    ghost.classList.add("ghost");
+    ghost.classList.remove("cur", "pick");
+    ghost.style.width = `${phone.matches ? 170 : tile.offsetWidth}px`;
+    if (ids.size > 1) ghost.insertAdjacentHTML("beforeend", `<b>${ids.size}</b>`);
+    editor.append(ghost);
+    drag!.ghost = ghost;
+    ids.forEach(i => tiles.get(i)?.classList.add("lift"));
+    scrollTimer = window.setInterval(() => {
+      const box = list.getBoundingClientRect(), speed = drag!.y < box.top + 40 ? -10 : drag!.y > box.bottom - 40 ? 10 : 0;
+      if (speed) { list.scrollTop += speed; carry(); }
+    }, 16);
   }
 
-  /** Show where a drop would land. Returns that position. */
-  function markDrop(x: number, y: number) {
+  function carry() {
+    const { ghost, ids, x, y, dx, dy } = drag!, box = editor.getBoundingClientRect();
+    // Fixed inside an element that may be transformed or scrolled
+    ghost!.style.left = `${x - dx}px`;
+    ghost!.style.top = `${y - dy}px`;
+    const to = position(x, y, box);
+    if (to === undefined || to === drag!.to) return;
+    drag!.to = to;
+    markDrop(to, `Page ${host.pages().slice(0, to).filter(p => !ids.has(p.id)).length + 1}`);
+  }
+
+  /** Where in the list a drop at this point would land */
+  function position(x: number, y: number, _box?: DOMRect): number | undefined {
     const area = list.getBoundingClientRect();
-    const tile = tileAt(document.elementFromPoint(area.left + area.width / 2, Math.max(area.top + 1, Math.min(area.bottom - 1, y))));
-    if (!tile || !list.contains(tile) || x < area.left - 80 || x > area.right + 80) return undefined;
-    clearMarker();
-    const box = tile.getBoundingClientRect(), after = y > box.top + box.height / 2;
-    tile.classList.add(after ? "pde-thumb-drop-below" : "pde-thumb-drop-above");
-    return at(idOf(tile)) + (after ? 1 : 0);
+    if (x < area.left - 80 || x > area.right + 80) return undefined;
+    // The gap that marks the place pushes the pages after it down
+    const gap = hole.isConnected ? hole.offsetHeight + parseFloat(getComputedStyle(list).rowGap || "0") : 0, holeTop = hole.isConnected ? hole.getBoundingClientRect().top : Infinity;
+    let to = 0;
+    host.pages().forEach((page, i) => {
+      const box = tiles.get(page.id)!.getBoundingClientRect();
+      if (y > box.top - (box.top > holeTop ? gap : 0) + box.height / 2) to = i + 1;
+    });
+    return to;
   }
 
-  function clearMarker() {
-    list.querySelectorAll(".pde-thumb-drop-above, .pde-thumb-drop-below").forEach(t => t.classList.remove("pde-thumb-drop-above", "pde-thumb-drop-below"));
+  function markDrop(to: number, text: string) {
+    hole.textContent = text;
+    list.insertBefore(hole, tiles.get(host.pages()[to]?.id) ?? null);
   }
 
   function endDrag(e: PointerEvent, drop: boolean) {
     if (!drag || e.pointerId !== drag.pointer) return;
-    const { moving, ids, to } = drag;
+    const { ghost, ids, to } = drag;
     drag = null;
-    if (!moving) return;
+    if (!ghost) return;
     window.clearInterval(scrollTimer);
-    clearMarker();
-    list.classList.remove("pde-dragging");
-    ids.forEach(id => tiles.get(id)?.classList.remove("pde-thumb-dragging"));
+    ghost.remove();
+    hole.remove();
+    ids.forEach(id => tiles.get(id)?.classList.remove("lift"));
     suppressClick = true;
+    setTimeout(() => { suppressClick = false; });
     if (drop && to !== undefined) moveTo(ids, to);
   }
   window.addEventListener("pointerup", e => endDrag(e, true));
   window.addEventListener("pointercancel", e => endDrag(e, false));
 
-  /* Files dropped on the list land where the marker is. */
+  /* Files dropped on the list land where the gap is. */
   let dropAt: number | undefined;
-  list.addEventListener("dragover", e => { dropAt = markDrop(e.clientX, e.clientY) ?? dropAt; });
-  list.addEventListener("dragleave", e => { if (!list.contains(e.relatedTarget as Node | null)) { clearMarker(); dropAt = undefined; } });
+  list.addEventListener("dragover", e => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    const to = position(e.clientX, e.clientY);
+    if (to === undefined || to === dropAt) return;
+    dropAt = to;
+    markDrop(to, "Drop here");
+  });
+  list.addEventListener("dragleave", e => { if (!list.contains(e.relatedTarget as Node | null)) { hole.remove(); dropAt = undefined; } });
   list.addEventListener("drop", e => {
     e.preventDefault();
-    e.stopPropagation();
-    clearMarker();
-    const dropped = [...(e.dataTransfer?.files ?? [])];
-    if (dropped.length) host.add(dropped, dropAt ?? "end");
+    e.stopPropagation(); // the site takes files dropped elsewhere
+    hole.remove();
+    const files = [...(e.dataTransfer?.files ?? [])], to = dropAt ?? "end";
     dropAt = undefined;
+    if (files.length) host.drop(files, to);
   });
 
-  /* ── Watermark ── */
-  const field = (name: string) => el<HTMLInputElement>(`pde-mark-${name}`);
-  function readStamp(): Stamp {
-    return {
-      text: field("text").value, pages: field("pages").value, color: field("color").value,
-      size: Number(field("size").value), opacity: Number(field("opacity").value) / 100, diagonal: field("diagonal").checked,
-    };
-  }
-  function fillStamp() {
-    const stamp = host.stamp();
-    if (!stamp) { markPanel.hidden = true; return; }
-    if (markPanel.contains(document.activeElement)) return;
-    for (const key of ["text", "pages", "color"] as const) field(key).value = stamp[key];
-    field("size").value = String(stamp.size);
-    field("opacity").value = String(Math.round(stamp.opacity * 100));
-    field("diagonal").checked = stamp.diagonal;
-  }
-  markPanel.addEventListener("input", () => host.setStamp(readStamp()));
-  el("pde-mark-done").addEventListener("click", () => { markPanel.hidden = true; });
-  el("pde-mark-remove").addEventListener("click", () => { host.setStamp(null); markPanel.hidden = true; });
-
   return {
-    /** The page list, the watermark or a page's look changed. */
-    refresh() { refresh(); fillStamp(); },
+    refresh, act, cant, chooseRange, chooseAll, addMenu, fileMenu, toggleSheet,
+    picked,
+    several: () => selected.size > 1,
+    /** Only the page on screen stays chosen. */
+    clear: () => only(host.currentId()),
     /** Another page is shown now. */
     showCurrent() {
       const id = host.currentId();
@@ -531,14 +543,13 @@ export function initPagePanel(host: PanelHost) {
       refreshSelection();
       reveal(id);
     },
+    sheetOpen: () => editor.classList.contains("shelfopen"),
     reset() {
       for (const tile of tiles.values()) { observer.unobserve(tile); dropThumb(tile); }
       tiles.clear();
       selected.clear();
       list.replaceChildren();
-      files.replaceChildren();
-      markPanel.hidden = true;
-      toggleDrawer(false);
+      editor.classList.remove("shelfopen");
     },
   };
 }

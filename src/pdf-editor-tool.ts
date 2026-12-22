@@ -1,324 +1,160 @@
-// ── PDF Editor Tool ──────────────────────────────────────────────────────────
-// Renders PDF pages with pdfjs-dist and lets users annotate them with Fabric.js.
-// The page sidebar is in pdf-editor-pages.ts, saving in pdf-editor-save.ts.
-
+/**
+ * The PDF editor: the open document with its undo steps, the tools, and the shell's hooks.
+ *
+ *   pdf-editor-doc.ts        the column of pages          pdf-editor-pages.ts      the page list
+ *   pdf-editor-side.ts       html of tools and options    pdf-editor-text.ts       text already on the pages
+ *   pdf-editor-font-list.ts  choosing a font              pdf-editor-font-swap.ts  replacing the fonts of the PDF
+ *   pdf-editor-comments.ts, -shapes.ts, -sign.ts          things to add
+ *   pdf-editor-export.ts     questions before saving      pdf-editor-save.ts       writing the file
+ */
 import type { PDFDocumentProxy } from "pdfjs-dist";
-import { loadPdfjs, openPdf } from "./utils/pdfjs.ts";
+import type { Page as ShellPage } from "./app/shell.ts";
+import { initStart, progressBar } from "./ui/kit.ts";
+import { look } from "./ui/look.ts";
+import { settings } from "./settings/store.ts";
+import { openPdf } from "./utils/pdfjs.ts";
 import { inspectPdf, lockedMessage, PdfFileError } from "./pdf-pages.ts";
 import {
-  apply, BASELINE, cssWeight, invert, loadMarks, marksToJson, paintMarks, restyleEdits, SCENE, sceneMatrix, weightOf,
-  type Matrix, type PdfFontUse, type TextEdit,
+  apply, cssWeight, hasRedaction, loadMarks, paintMarks, restyleEdits, SCENE, sceneMatrix, weightOf, type Matrix, type PdfFontUse,
 } from "./pdf-editor-marks.ts";
-import { initPagePanel, pageSize, plural, showStamp, stampedPages, type Page, type Place, type Source, type Stamp } from "./pdf-editor-pages.ts";
-import { initFontPanel, initFontPicker, lackingLetters, PdfFaces, standIn, type PdfFace } from "./pdf-editor-fonts.ts";
-import { findFont, loadLibrary, nearestStyle, showFont, styleName, WEIGHTS, type FontChoice } from "./pdf-fonts.ts";
+import { initComments, paintNotes } from "./pdf-editor-comments.ts";
+import { initDoc, type Sheet } from "./pdf-editor-doc.ts";
+import { askClose, askSave, askSigned, showKeys, zipPictures, type SaveWhat } from "./pdf-editor-export.ts";
+import { openFontList, type FontList } from "./pdf-editor-font-list.ts";
+import { initFontSwap } from "./pdf-editor-font-swap.ts";
+import { lackingLetters, PdfFaces } from "./pdf-editor-fonts.ts";
+import { closeMenu, openMenu } from "./pdf-editor-menu.ts";
+import { initPagePanel, PAGE_ACTS, pageSize, plural, stampedPages, type Page, type PageAct, type Place, type Source, type Stamp } from "./pdf-editor-pages.ts";
+import { dress, keepOutline, makeShape, restyleShape, setAccent, type ShapeKind, type ShapeLook } from "./pdf-editor-shapes.ts";
+import { colourMenuHtml, optionsHtml, spacingMenuHtml, toolsHtml, weightMenuHtml, type Kind, type SideState, type TextLook, type Tool } from "./pdf-editor-side.ts";
+import { askSignature, placeSignature, readSignature, signatureHtml } from "./pdf-editor-sign.ts";
+import { initPageText, useFace, type TextFont } from "./pdf-editor-text.ts";
+import { dots, esc, fileSize, formatRange, icon, keepFocus, phone, radioKeys, showSlide } from "./pdf-editor-ui.ts";
+import { findFont, loadLibrary, nearestStyle, showFont, styleName, type FontChoice } from "./pdf-fonts.ts";
+import type { Note } from "./pdf-notes.ts";
 
-type PdeTool = "select" | "text" | "draw" | "highlight" | "redact" | "image";
-type HlMode = "pen" | "box";
+/** Everything undo and redo restore. Never changed in place. */
+interface DocState {
+  pages: Page[];
+  /** Page id → what was added to it (see pdf-editor-marks.ts) */
+  marks: Map<number, string>;
+  notes: Map<number, Note[]>;
+  stamp: Stamp | null;
+}
+/** An earlier or later state, with the page its change was made on */
+type Step = DocState & { at: number };
+const EMPTY: DocState = { pages: [], marks: new Map(), notes: new Map(), stamp: null };
+const PLACEHOLDER = "Type here";
+const MAX_OPEN_DOCS = 3;
 
-export function initPdfEditorTool() {
-  /* ── DOM refs ── */
-  const uploadSection = document.getElementById("pde-upload") as HTMLDivElement;
-  const editorSection = document.getElementById("pde-editor") as HTMLDivElement;
-  const dropArea = document.getElementById("pde-drop-area") as HTMLDivElement;
-  const dropText = document.getElementById("pde-drop-text") as HTMLSpanElement;
-  const fileInput = document.getElementById("pde-file-input") as HTMLInputElement;
-  const imgInput = document.getElementById("pde-img-input") as HTMLInputElement;
+const isText = (obj: any) => obj?.type === "i-text" || obj?.type === "textbox" || obj?.type === "text";
+const isPicture = (file: File) => file.type.startsWith("image/");
+const bulleted = (text: string) => text.split("\n").every(line => line.startsWith("•"));
 
-  const canvasWrap = document.getElementById("pde-canvas-wrap") as HTMLDivElement;
-  const bgCanvas = document.getElementById("pde-bg-canvas") as HTMLCanvasElement;
-  let _bgImageData: ImageData | null = null;
-  const fabricCanvasEl = document.getElementById("pde-fabric-canvas") as HTMLCanvasElement;
+function kindOf(obj: any): Kind | null {
+  if (!obj) return null;
+  if (obj.type === "activeselection") return "several";
+  if (isText(obj)) return "text";
+  return obj._pdeRedact ? "redact" : obj._pdeShape ? "shape" : obj._pdeSign ? "sign" : obj._pdeHighlight ? "highlight" : obj.type === "image" ? "picture" : "draw";
+}
 
-  const prevBtn = document.getElementById("pde-prev") as HTMLButtonElement;
-  const nextBtn = document.getElementById("pde-next") as HTMLButtonElement;
-  const pageInfo = document.getElementById("pde-page-info") as HTMLSpanElement;
-  const zoomInBtn = document.getElementById("pde-zoom-in") as HTMLButtonElement;
-  const zoomOutBtn = document.getElementById("pde-zoom-out") as HTMLButtonElement;
-  const zoomLabel = document.getElementById("pde-zoom-label") as HTMLSpanElement;
-  const downloadBtn = document.getElementById("pde-download") as HTMLButtonElement;
-  const exportImagesBtn = document.getElementById("pde-export-images") as HTMLButtonElement;
-  const fullscreenBtn = document.getElementById("pde-fullscreen") as HTMLButtonElement;
-  const fsEnterIcon = document.getElementById("pde-fs-enter-icon") as HTMLElement;
-  const fsExitIcon = document.getElementById("pde-fs-exit-icon") as HTMLElement;
-  const pdfEditorPage = document.getElementById("pdf-editor-page") as HTMLElement;
+/** "#rrggbb" and percent as a colour that lets the page through, and back */
+const seeThrough = (hex: string, percent: number) => `rgba(${[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(", ")}, ${percent / 100})`;
+function readColour(colour: string): { colour: string; strength: number } {
+  const [r, g, b, a = 1] = (colour.match(/[\d.]+/g) ?? []).map(Number);
+  return { colour: `#${[r, g, b].map(c => Math.round(c || 0).toString(16).padStart(2, "0")).join("")}`, strength: Math.round(a * 100) };
+}
 
-  const undoBtn = document.getElementById("pde-undo") as HTMLButtonElement;
-  const redoBtn = document.getElementById("pde-redo") as HTMLButtonElement;
-  const deleteBtn = document.getElementById("pde-delete-obj") as HTMLButtonElement;
+export function initPdfEditor(): ShellPage {
+  const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+  const root = $("pdf-editor-page"), start = $("pde-upload"), editor = $("pde-editor"), docEl = $("pde-doc"), step = $("pde-step");
+  const toolList = $("pde-tool-list"), options = $("pde-options"), startText = $("pde-start-text"), START_TEXT = startText.textContent!;
+  const addInput = $<HTMLInputElement>("pde-add-input"), pageInput = $<HTMLInputElement>("pde-page-img-input"), pictureInput = $<HTMLInputElement>("pde-img-input");
 
-  const colorInput = document.getElementById("pde-color") as HTMLInputElement;
-  const colorHex = document.getElementById("pde-color-hex") as HTMLSpanElement;
-  const textProps = document.getElementById("pde-text-props") as HTMLDivElement;
-  const drawProps = document.getElementById("pde-draw-props") as HTMLDivElement;
-  const redactProps = document.getElementById("pde-redact-props") as HTMLDivElement;
-  const redactColorInput = document.getElementById("pde-redact-color") as HTMLInputElement;
-  const redactColorHex = document.getElementById("pde-redact-color-hex") as HTMLSpanElement;
-  const highlightProps = document.getElementById("pde-highlight-props") as HTMLDivElement;
-  const hlColorInput = document.getElementById("pde-hl-color") as HTMLInputElement;
-  const hlColorHex = document.getElementById("pde-hl-color-hex") as HTMLSpanElement;
-  const hlStrengthInput = document.getElementById("pde-hl-strength") as HTMLInputElement;
-  const hlStrengthLabel = document.getElementById("pde-hl-strength-label") as HTMLSpanElement;
-  const hlPenSizeGroup = document.getElementById("pde-hl-pen-size-group") as HTMLDivElement;
-  const hlPenSizeInput = document.getElementById("pde-hl-pen-size") as HTMLInputElement;
-  const hlPenSizeLabel = document.getElementById("pde-hl-pen-size-label") as HTMLSpanElement;
-  const opacityGroup = document.getElementById("pde-opacity-group") as HTMLDivElement;
-  const brushInput = document.getElementById("pde-brush-size") as HTMLInputElement;
-  const brushLabel = document.getElementById("pde-brush-label") as HTMLSpanElement;
-  const fontInput = document.getElementById("pde-font-size") as HTMLInputElement;
-  const fontSearchInput = document.getElementById("pde-font-search") as HTMLInputElement;
-  const fontNote = document.getElementById("pde-font-note") as HTMLParagraphElement;
-  const weightSelect = document.getElementById("pde-font-weight") as HTMLSelectElement;
-  const lineSpacingInput = document.getElementById("pde-line-spacing") as HTMLInputElement;
-  const letterSpacingInput = document.getElementById("pde-letter-spacing") as HTMLInputElement;
-  const boldBtn = document.getElementById("pde-bold") as HTMLButtonElement;
-  const italicBtn = document.getElementById("pde-italic") as HTMLButtonElement;
-  const underlineBtn = document.getElementById("pde-underline") as HTMLButtonElement;
-  const strikeBtn = document.getElementById("pde-strikethrough") as HTMLButtonElement;
-  const bulletBtn = document.getElementById("pde-bullet") as HTMLButtonElement;
-  const matchTextBtn = document.getElementById("pde-match-text") as HTMLButtonElement;
-  const alignBtns = document.querySelectorAll<HTMLButtonElement>("[data-pde-align]");
-  const hlModePenBtn = document.getElementById("pde-hl-mode-pen") as HTMLButtonElement;
-  const hlModeBoxBtn = document.getElementById("pde-hl-mode-box") as HTMLButtonElement;
-  const opacityInput = document.getElementById("pde-opacity") as HTMLInputElement;
-  const opacityLabel = document.getElementById("pde-opacity-label") as HTMLSpanElement;
-  const stampEl = document.getElementById("pde-stamp") as HTMLSpanElement;
-  const statusEl = document.getElementById("pde-status") as HTMLParagraphElement;
-  const errorEl = document.getElementById("pde-error") as HTMLParagraphElement;
-
-  /* ── State ── */
-  /* ── State ── */
-  /** Everything undo and redo restore. Never changed in place. */
-  interface DocState {
-    pages: Page[];
-    /** Page id → what was added to it (see pdf-editor-marks.ts) */
-    marks: Map<number, string>;
-    stamp: Stamp | null;
-  }
-  const EMPTY: DocState = { pages: [], marks: new Map(), stamp: null };
-  let state = EMPTY;
-  /** Earlier states, each with the page its change was made on. */
-  let undoStack: (DocState & { at: number })[] = [];
-  let redoStack: (DocState & { at: number })[] = [];
+  // ── State ──
+  let state = EMPTY, saved = EMPTY;
+  let undoStack: Step[] = [], redoStack: Step[] = [];
   let sources: Source[] = [];
-  let nextId = 1;
-  let currentId = 0;
-  let zoom = 1;
-  /** Canvas pixels of the page per scene unit. More than the zoom on phones, to stay sharp and readable for OCR. */
-  let pixels = 1;
-  /** Each page is fitted to the width until the user zooms. Phones start this way. */
-  let fitWidth = false;
-  const phone = matchMedia("(max-width: 640px)");
-  let activePdeTool: PdeTool = "select";
-  let hlMode: HlMode = "pen";
-  let fabricCanvas: any = null;
-  let fabricModule: any = null;
-  let opening = false;
-  let saving = false;
-
-  // The page on the canvas
-  /** Its id once its marks are loaded, 0 while pages are being switched */
-  let loadedId = 0;
-  let currentView: any = null;
-  let scene: Matrix = [1, 0, 0, 1, 0, 0];
-  /** Its marks as last saved in `state` */
-  let savedMarks = "";
-  let holdHistory = false;
+  let nextId = 1, currentId = 0;
+  let fabric: any = null;
+  let opening = false, saving = false;
+  /** Pages stay as they are while their fonts are being replaced. */
+  let replacing = false;
+  let tool: Tool = "select";
+  /** Whether the options are open on phones */
+  let sheetOn = false;
   let imageUrls: string[] = [];
-
-  // Bullet point state
-  const bulletedObjects = new WeakSet<any>();
-  let bulletModeActive = false;
-  let bulletGuard = false;
-
-  // Text of each page by page id, for finding and matching existing text
-  const pageTextContent: Map<number, any> = new Map();
-  let textEditCounter = 0;
-
-  const say = (message: string) => { statusEl.textContent = message; };
-  function fail(message: string) {
-    errorEl.textContent = message;
-    errorEl.hidden = !message;
-    if (message) errorEl.scrollIntoView({ block: "nearest" });
-  }
-  const pageById = (id: number) => state.pages.find(p => p.id === id);
-
-  // OCR fallback state — tracks image-only pages where text was detected via OCR
-  const ocrOverlay = document.getElementById("pde-ocr-overlay") as HTMLDivElement;
-  const ocrStatus = document.getElementById("pde-ocr-status") as HTMLSpanElement;
-  function showOcrOverlay(show: boolean) { ocrOverlay.classList.toggle("hidden", !show); }
-  function updateOcrProgress(pct: number, msg: string) { ocrStatus.textContent = `${msg} (${pct}%)`; }
-
-  // Redact tool state
-  let redactDragStart: { x: number; y: number } | null = null;
-  let redactDragRect: any = null;
-
-  /* ── Fonts of added and edited text ── */
-  /** `own` is a font of the PDF, used as long as it has all letters; the rest describes what stands in for it. */
-  interface TextFont { family: string; weight: number; italic: boolean; own?: PdfFontUse; }
-  /** For new text, and what the controls show. */
-  let current: TextFont = { family: "Arial", weight: 400, italic: false };
+  const signatureUrls = new Map<string, string>();
   const faces = new PdfFaces();
 
-  const isText = (obj: any) => obj?.type === "i-text" || obj?.type === "textbox" || obj?.type === "text";
-  const activeText = () => { const obj = fabricCanvas?.getActiveObject(); return isText(obj) ? obj : null; };
-  const useFace = (face: PdfFace): TextFont => {
-    const look = { family: standIn(face), weight: face.style.weight, italic: face.style.italic };
-    return face.css ? { ...look, own: { css: face.css, ...look } } : look;
+  const O = {
+    draw: { colour: "#27206e", width: settings.pdfBrush },
+    highlight: { mode: "pen" as "pen" | "box", colour: "#ffe600", strength: 35, width: 16 },
+    redact: { colour: "#161618" },
+    shape: { kind: "rect" as ShapeKind, colour: "#b3261e", width: 3, fill: "none" },
+    text: { size: settings.pdfFont, colour: "#161618", align: "left", opacity: 100, underline: false, strike: false, bullets: false, lines: 1.16, letters: 0 },
   };
-  function fontOf(obj: any): TextFont {
-    const own: PdfFontUse | undefined = obj._pdeFont;
-    if (own && obj.fontFamily === own.css) return { family: own.family, weight: own.weight, italic: own.italic, own };
-    return { family: obj.fontFamily || "Arial", weight: weightOf(obj), italic: obj.fontStyle === "italic" };
-  }
-  const labelOf = ({ family, own }: TextFont) => (own && faces.byCss.get(own.css)?.label) || family;
+  /** Font of the next new text */
+  let current: TextFont = { family: "Arial", weight: 400, italic: false };
 
-  /** Give text a font. One of the PDF gives way to its stand-in when it lacks a letter. */
-  function setTextFont(obj: any, font: TextFont, hint = "") {
-    const own = font.own && PdfFaces.has(faces.byCss.get(font.own.css), obj.text) ? font.own : undefined;
-    if (font.own) obj._pdeFont = font.own; else delete obj._pdeFont;
-    obj.set(own ? { fontFamily: own.css, fontWeight: "normal", fontStyle: "normal" }
-      : { fontFamily: font.family, fontWeight: cssWeight(font.weight), fontStyle: font.italic ? "italic" : "normal" });
-    obj.setCoords();
-    fabricCanvas.requestRenderAll();
-    void showText(obj, hint);
-  }
+  const pageById = (id: number) => state.pages.find(p => p.id === id);
+  const position = (id: number) => state.pages.findIndex(p => p.id === id);
 
-  /** Load what a piece of text needs, lay it out again, and say what its font can't do. */
-  async function showText(obj: any, hint = "") {
-    const { family, weight, italic, own } = fontOf(obj), text: string = obj.text;
-    const isCurrent = () => obj.fontFamily === (own?.css ?? family) && obj.text === text;
-    if (own) { note(hint); return; }
-    if (obj._pdeFont) {
-      const face = faces.byCss.get(obj._pdeFont.css), lacks = [...new Set(text.replace(/\s/g, ""))].filter(c => !PdfFaces.has(face, c));
-      hint = `The font in this PDF has no ${lacks.slice(0, 8).join(" ") || "such letters"}, so this text is in ${family} instead.`;
+  // ── Messages ──
+  let hide = 0;
+  function say(message: string, stay = false) {
+    const el = $("pde-status");
+    clearTimeout(hide);
+    if (el.textContent !== message) el.innerHTML = `<span>${esc(message)}</span>`;
+    el.hidden = !message;
+    if (message && !stay) hide = window.setTimeout(() => { el.hidden = true; }, 6000);
+  }
+  function fail(message: string) {
+    for (const [id, on] of [["pde-start-error", !start.hidden], ["pde-error", start.hidden]] as const) {
+      const el = $(id);
+      el.innerHTML = message && on ? `<span>${esc(message)}</span><button type="button" data-do="hush" aria-label="Close this message">${icon("x")}</button>` : "";
+      el.hidden = !message || !on;
     }
-    try {
-      let font = findFont(family);
-      if (!font || (font.system && !obj._pdeFont)) { await loadLibrary().catch(() => {}); font = findFont(family); }
-      if (font && !font.system) {
-        const style = nearestStyle(font, weight, italic);
-        await showFont(font, style.weight, style.italic, text);
-        const lacks = await lackingLetters(font, style.weight, style.italic, text);
-        if (lacks.length) hint = `${family} has no ${lacks.slice(0, 8).join(" ")}, so another font is used for ${lacks.length === 1 ? "it" : "them"}.`;
-        relayout(obj, family);
-      }
-    } catch (err: any) {
-      if (isCurrent()) note(`${family} couldn't be loaded. ${err.message}`, () => void showText(obj, hint));
-      return;
-    }
-    if (isCurrent()) note(hint);
   }
 
-  /** Measure text again once its font has arrived. That is no change of its own to undo. */
-  function relayout(obj: any, family: string) {
-    if (obj.fontFamily !== family || !fabricCanvas?.getObjects().includes(obj)) return;
-    const clean = loadedId && serializeFabricState() === savedMarks, width = obj.width;
-    (fabricModule.cache ?? fabricModule.default?.cache)?.clearFontCache(family);
-    obj.initDimensions();
-    obj.setCoords();
-    if (clean && obj.width !== width) { savedMarks = serializeFabricState(); keepMarks(loadedId, savedMarks); }
-    fabricCanvas.requestRenderAll();
-  }
-
-  function note(message: string, retry?: () => void) {
-    fontNote.textContent = message;
-    fontNote.hidden = !message;
-    if (!retry) return;
-    const again = document.createElement("button");
-    again.type = "button";
-    again.className = "pde-link-btn";
-    again.textContent = "Try again";
-    again.addEventListener("click", retry);
-    fontNote.append(" ", again);
-  }
-
-  /** Use a font for the selected text, or for the next one. */
-  function chooseFont(font: TextFont, hint = "") {
-    current = font;
-    const obj = activeText();
-    if (obj) { setTextFont(obj, font, hint); current = fontOf(obj); } else note(hint);
-    showCurrentFont();
-    if (obj) commitMarks();
-  }
-
-  function chooseStyle(weight: number, italic: boolean) {
-    const face = current.own && faces.byCss.get(current.own.css);
-    const sibling = face && faces.sibling(face, weight, italic, activeText()?.text ?? "");
-    if (sibling) { chooseFont(useFace(sibling)); return; }
-    const font = findFont(current.family), style = font ? nearestStyle(font, weight, italic) : { weight, italic };
-    const lacks = style.italic !== italic || (style.weight >= 600) !== (weight >= 600);
-    chooseFont({ family: current.family, ...style }, lacks ? `${current.family} has no ${styleName({ weight, italic }).toLowerCase()} style.` : "");
-  }
-
-  function showCurrentFont() {
-    const { weight, italic, family } = current, font = findFont(family);
-    fontPicker.refresh();
-    boldBtn.classList.toggle("active", weight >= 600);
-    italicBtn.classList.toggle("active", italic);
-    boldBtn.setAttribute("aria-pressed", String(weight >= 600));
-    italicBtn.setAttribute("aria-pressed", String(italic));
-    const weights = [...new Set([...(font?.weights ?? [400, 700]), weight])].sort((a, b) => a - b);
-    weightSelect.replaceChildren(...weights.map(w => new Option(WEIGHTS[w] ?? String(w), String(w), false, w === weight)));
-    weightSelect.disabled = weights.length < 2;
-  }
-
-  /** The fonts of the PDF seen so far, those of this page first. */
-  function facesNow(): FontChoice[] {
-    const here = [...(pageTextContent.get(currentId)?._faces as Map<string, PdfFace> | undefined)?.values() ?? []].filter(f => f.css);
-    return [...here, ...faces.byCss.values()].filter((f, i, all) => all.findIndex(o => o.label === f.label) === i)
-      .map(f => ({ id: `pdf:${f.css}`, family: f.label, category: f.kind, weights: [f.style.weight], italic: f.style.italic, subsets: [] }));
-  }
-
-  const fontPicker = initFontPicker({
-    input: fontSearchInput, place: document.getElementById("pde-font-picker")!,
-    current: () => labelOf(current),
-    text: () => activeText()?.text ?? "",
-    inPdf: facesNow,
-    pick: font => {
-      const face = font.id.startsWith("pdf:") && faces.byCss.get(font.id.slice(4));
-      chooseFont(face ? useFace(face) : { family: font.family, ...nearestStyle(font, current.weight, current.italic) });
-    },
-  });
-  showCurrentFont();
-
-  function getDefaults() {
-    const brush = (() => { try { return parseInt(localStorage.getItem("convert-pde-brush") ?? "3"); } catch { return 3; } })();
-    const font = (() => { try { return parseInt(localStorage.getItem("convert-pde-font") ?? "16"); } catch { return 16; } })();
-    return { brush, font };
-  }
-
-  /* ── Opening files ── */
+  // ── Reading files ──
   /** pdf.js documents, most recently used last. Only a few stay open. */
   const openDocs = new Map<number, Promise<PDFDocumentProxy>>();
-  const MAX_OPEN_DOCS = 3;
 
   function openSource(source: number): Promise<PDFDocumentProxy> {
-    const doc = openDocs.get(source) ?? openPdf(sources[source].bytes, true);
+    const pdf = openDocs.get(source) ?? openPdf(sources[source].bytes, true);
     openDocs.delete(source);
-    openDocs.set(source, doc);
+    openDocs.set(source, pdf);
     trimDocs(source);
-    return doc;
+    return pdf;
   }
 
   function trimDocs(keep?: number) {
-    if (saving) return; // the export may be reading any of them
-    for (const [source, doc] of openDocs) {
+    if (saving) return; // may be reading any of them
+    const shown = new Set([...doc.sheets.values()].filter(s => s.near).map(s => pageById(s.id)?.source));
+    for (const [source, pdf] of openDocs) {
       if (openDocs.size <= MAX_OPEN_DOCS) return;
-      if (source === keep || source === pageById(currentId)?.source) continue;
+      if (source === keep || shown.has(source)) continue;
       openDocs.delete(source);
-      void doc.then(d => d.loadingTask.destroy(), () => {});
+      void pdf.then(d => d.loadingTask.destroy(), () => {});
     }
   }
-
-  const isPicture = (file: File) => file.type.startsWith("image/");
+  function closeSource(source: number) {
+    void openDocs.get(source)?.then(d => d.loadingTask.destroy(), () => {});
+    openDocs.delete(source);
+  }
+  /** Forget the sources from `first` on. */
+  function dropSources(first: number) {
+    for (const source of [...openDocs.keys()]) if (source >= first) closeSource(source);
+    sources = sources.slice(0, first);
+  }
 
   /** Read files, keeping the good ones. Problems are reported by name. */
   async function readFiles(files: File[], first: number, viewOnly: boolean) {
     const added: Source[] = [], problems: string[] = [];
     let signed = false;
     for (const file of files) {
-      say(`Reading ${file.name}…`);
+      if (start.hidden) say(`Reading ${file.name}…`, true); else startText.textContent = `Reading ${file.name}…`;
       try {
         if (isPicture(file)) {
           const { picturePage } = await import("./pdf-editor-save.ts");
@@ -327,29 +163,29 @@ export function initPdfEditorTool() {
           continue;
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
-        let doc: PDFDocumentProxy;
-        try { doc = await openPdf(bytes, true); } catch (err: any) {
+        let pdf: PDFDocumentProxy;
+        try { pdf = await openPdf(bytes, true); } catch (err: any) {
           throw err?.name === "PasswordException" ? new PdfFileError(lockedMessage(file.name)) : err;
         }
         try {
           // Both PDF libraries have to agree on a file before it is accepted.
           const info = await inspectPdf(bytes, file.name);
-          if (info.pages.length !== doc.numPages) throw new PdfFileError(`"${file.name}" is damaged: its pages can't be counted reliably.`);
+          if (info.pages.length !== pdf.numPages) throw new PdfFileError(`“${file.name}” is damaged: its pages can’t be counted reliably.`);
           signed ||= info.signed;
           added.push({ name: file.name, bytes, pages: info.pages });
           const { missing } = info;
-          if (missing.length) problems.push(`"${file.name}" is damaged: content is missing on page${missing.length > 1 ? "s" : ""} ${missing.join(", ")}. The rest can be edited and saved.`);
+          if (missing.length) problems.push(`“${file.name}” is damaged: content is missing on page${missing.length > 1 ? "s" : ""} ${missing.join(", ")}. The rest can be edited and saved.`);
         } catch (err) {
-          if (!viewOnly || added.length || !(err instanceof PdfFileError)) { await doc.loadingTask.destroy(); throw err; }
-          const { width, height } = (await doc.getPage(1)).getViewport({ scale: 1 });
-          added.push({ name: file.name, bytes, pages: Array(doc.numPages).fill({ width, height }), problem: err.message });
+          if (!viewOnly || added.length || !(err instanceof PdfFileError)) { await pdf.loadingTask.destroy(); throw err; }
+          const { width, height } = (await pdf.getPage(1)).getViewport({ scale: 1 });
+          added.push({ name: file.name, bytes, pages: Array(pdf.numPages).fill({ width, height }), problem: err.message });
         }
         const source = first + added.length - 1;
-        openDocs.set(source, Promise.resolve(doc));
+        openDocs.set(source, Promise.resolve(pdf));
         trimDocs(source);
       } catch (err) {
         console.warn("[PDF Editor] Could not read file:", err);
-        problems.push(err instanceof PdfFileError ? err.message : `"${file.name}" couldn't be read. It may be damaged, or not a supported file.`);
+        problems.push(err instanceof PdfFileError ? err.message : `“${file.name}” couldn’t be read. It may be damaged, or not a supported file.`);
       }
     }
     say("");
@@ -361,6 +197,7 @@ export function initPdfEditorTool() {
 
   /** Ask which pages of the sources from `first` on to use. Null when cancelled. */
   async function askPages(first: number, problems: string[], places: { value: string; label: string }[], place: string) {
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
     const { pickPages } = await import("./pdf-editor-picker.ts");
     const picked = await pickPages({
       files: sources.slice(first), problems, places, place,
@@ -373,97 +210,80 @@ export function initPdfEditorTool() {
     return { pages: picked.pages.flatMap((which, i) => pagesOf(sources[first + i], first + i, which)), place: picked.place };
   }
 
-  function closeSource(source: number) {
-    void openDocs.get(source)?.then(d => d.loadingTask.destroy(), () => {});
-    openDocs.delete(source);
-  }
-
-  /** Forget the sources from `first` on. */
-  function dropSources(first: number) {
-    for (const source of [...openDocs.keys()]) if (source >= first) closeSource(source);
-    sources = sources.slice(0, first);
-  }
-
-  /** Open files as a new document. The first PDF can be view-only; it says so. */
+  /** Open files as a new document. A PDF of its own can be view-only; it says so. */
   async function openFiles(files: File[]) {
     if (opening || saving || !files.length) return;
     opening = true;
     fail("");
-    dropText.textContent = `Reading ${files[0].name}…`;
+    root.setAttribute("aria-busy", "true");
     try {
-      closeDocument();
+      if (!fabric) { const module: any = await import("fabric"); fabric = module.IText ? module : module.default; }
       const merging = files.length > 1;
       const { added, problems, signed } = await readFiles(files, 0, !merging);
       sources = added;
       const pages = merging ? (await askPages(0, problems.splice(0), [], ""))?.pages : added.flatMap((s, i) => pagesOf(s, i));
       if (pages?.length) {
-        state = { ...EMPTY, pages };
-        currentId = state.pages[0].id;
-        uploadSection.classList.add("hidden");
-        editorSection.classList.remove("hidden");
-        await initFabric();
-        fitWidth = phone.matches;
-        updateUndoRedoButtons();
+        saved = state = { ...EMPTY, pages };
+        currentId = pages[0].id;
+        start.hidden = true;
+        editor.hidden = false;
+        sheetOn = false;
+        setAccent(getComputedStyle(root).getPropertyValue("--ink-acc").trim());
+        doc.sync();
         panel.refresh();
-        await renderPage();
+        drawSide();
+        showSteps();
+        showPosition();
         const { problem } = added[0];
-        if (problem) problems.unshift(`${problem} You can look at it here, but changes can't be saved.`);
+        if (problem) problems.unshift(`${problem} You can look at it here, but changes can’t be saved.`);
         if (signed) say("This PDF has a digital signature. Saving changes will remove it.");
+        docEl.focus({ preventScroll: true });
       }
-      if (merging) (pages ? document.getElementById("pde-pages-add")! : dropArea).focus();
       fail(problems.join(" "));
     } catch (err: any) {
       console.error("[PDF Editor] Failed to open:", err);
-      fail(`This file couldn't be opened: ${err?.message || "unknown error"}`);
+      fail(`This file couldn’t be opened: ${err?.message || "unknown error"}`);
     } finally {
       opening = false;
-      dropText.textContent = DROP_TEXT;
+      startText.textContent = START_TEXT;
+      root.removeAttribute("aria-busy");
     }
   }
 
   /** Add the pages of more files, as one undo step. */
   async function addFiles(files: File[], place: Place) {
+    if (document.querySelector(".pop")) return; // a question is open
     if (!state.pages.length) { void openFiles(files); return; }
-    if (opening || saving) return;
+    if (opening || saving || !files.length) return;
     opening = true;
     fail("");
     try {
-      const before = typeof place === "number" ? state.pages[place - 1]?.id : 0;
-      const first = sources.length;
+      const before = typeof place === "number" ? state.pages[place - 1]?.id : 0, first = sources.length;
       const { added, problems, signed } = await readFiles(files, first, false);
-      if (!state.pages.length) return;
       sources = [...sources, ...added];
-      const at = (value: string) => value === "start" ? 0 : value === "end" ? state.pages.length
-        : state.pages.findIndex(p => p.id === (value === "after" ? currentId : before)) + 1;
+      const at = (value: string) => value === "start" ? 0 : value === "end" ? state.pages.length : position(value === "after" ? currentId : before) + 1;
       let pages: Page[] | undefined, where = String(place);
       if (files.every(isPicture)) pages = added.flatMap((s, i) => pagesOf(s, first + i));
       else {
-        const places = [["start", "at the start"], ["after", `after this page (${at("after")})`], ["end", "at the end"]];
+        const places = [["after", `After page ${at("after")}`], ["start", "At the start"], ["end", "At the end"]];
         if (before !== 0) {
           where = places.find(([value]) => at(value) === at(where))?.[0] ?? where;
-          if (where === String(place)) places.push([where, `where dropped (after ${at(where)})`]);
+          if (where === String(place)) places.push([where, `Where you dropped it, after page ${at(where)}`]);
         }
-        const from = document.activeElement as HTMLElement | null;
         const picked = await askPages(first, problems.splice(0), places.map(([value, label]) => ({ value, label })), where);
-        (from?.offsetParent && from !== document.body ? from : document.getElementById("pde-pages-add")!).focus({ preventScroll: true });
         if (picked) ({ pages, place: where } = picked);
       }
-      if (pages?.length) insertPages(pages, at(where), signed ? " A digital signature was found; it won't carry over to the new file." : "");
+      if (pages?.length) insertPages(pages, at(where), signed ? " It had a digital signature, which doesn’t carry over." : "");
       fail(problems.join(" "));
-    } finally {
-      opening = false;
-    }
+    } finally { opening = false; }
   }
 
   function insertPages(pages: Page[], at: number, note = "") {
-    changePages([...state.pages.slice(0, at), ...pages, ...state.pages.slice(at)],
-      `Added ${plural(pages.length)} ${at ? `after page ${at}` : "at the start"}.${note}`);
-    showPage(pages[0].id);
+    changePages([...state.pages.slice(0, at), ...pages, ...state.pages.slice(at)], `Added ${plural(pages.length)} ${at ? `after page ${at}` : "at the start"}.${note}`, pages[0].id);
   }
 
   async function addBlank(at: number) {
-    const { blankPage } = await import("./pdf-editor-save.ts");
-    const like = pageById(currentId);
+    const { blankPage } = await import("./pdf-editor-save.ts"), like = pageById(currentId);
     if (!like) return;
     const { width, height } = pageSize(sources[like.source], like);
     const source: Source = { name: "Blank page", bytes: await blankPage(width, height), pages: [{ width, height }], made: true, blank: true };
@@ -473,605 +293,754 @@ export function initPdfEditorTool() {
 
   /** Let go of the document and everything drawn from it. */
   function closeDocument() {
-    turn++;
-    renderTask?.cancel();
-    loadedId = currentId = 0;
-    currentView = null;
-    _bgImageData = null;
-    for (const doc of openDocs.values()) void doc.then(d => d.loadingTask.destroy(), () => {});
-    openDocs.clear();
+    closeMenu();
+    leaveFonts(true);
+    comments.reset();
+    swap.reset();
+    doc.reset();
+    panel.reset();
+    for (const source of [...openDocs.keys()]) closeSource(source);
     imageUrls.forEach(url => URL.revokeObjectURL(url));
     imageUrls = [];
+    signatureUrls.clear();
     sources = [];
-    state = EMPTY;
+    saved = state = EMPTY;
     undoStack = [];
     redoStack = [];
-    zoom = 1;
-    fitWidth = false;
-    pageTextContent.clear();
+    currentId = 0;
+    text.clear();
     faces.clear();
-    fontPanel.reset();
-    fontPreview = null;
-    shownPreview = false;
     current = { family: "Arial", weight: 400, italic: false };
-    showCurrentFont();
-    note("");
-    fabricCanvas?.clear();
-    fabricCanvas?.setDimensions({ width: 1, height: 1 });
-    bgCanvas.width = bgCanvas.height = 0;
-    panel.reset();
+    fontNote = { text: "" };
+    tool = "select";
     say("");
+    editor.hidden = true;
+    start.hidden = false;
     fail("");
-    editorSection.classList.add("hidden");
-    uploadSection.classList.remove("hidden");
   }
 
-  const DROP_TEXT = dropText.textContent!;
-  dropArea.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => {
-    const files = [...(fileInput.files ?? [])];
-    fileInput.value = "";
-    void openFiles(files);
-  });
-  pdfEditorPage.addEventListener("dragover", (e) => {
-    if (!e.dataTransfer?.types.includes("Files")) return;
-    e.preventDefault();
-    dropArea.classList.add("drag-over");
-  });
-  pdfEditorPage.addEventListener("dragleave", (e) => {
-    if (!pdfEditorPage.contains(e.relatedTarget as Node | null)) dropArea.classList.remove("drag-over");
-  });
-  pdfEditorPage.addEventListener("drop", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dropArea.classList.remove("drag-over");
-    const files = [...(e.dataTransfer?.files ?? [])];
-    if (files.length) void addFiles(files, "end");
-  });
-
-  /* ── Page sidebar ── */
-  const panel = initPagePanel({
-    sources: () => sources,
-    pages: () => state.pages,
-    currentId: () => currentId,
-    stamp: () => state.stamp,
-    show: showPage,
-    change: changePages,
-    setStamp,
-    add: (files, place) => void addFiles(files, place),
-    addBlank: at => void addBlank(at),
-    extract: pages => void save(pages, `${baseName()}-pages.pdf`),
-    close: () => {
-      if (saving || opening) return;
-      commitMarks();
-      if (undoStack.length && !confirm("Close this PDF? Changes you haven't downloaded will be lost.")) return;
-      closeDocument();
-      dropArea.focus();
-    },
-    say, fail,
-    look: page => `${page.source}|${page.rotate}|${lookIds.get(state.marks.get(page.id) ?? "") ?? numberLook(state.marks.get(page.id)!)}`,
-    draw: drawThumb,
-  });
-
-  /** Short stand-ins for marks, so thumbnails can tell when they changed. */
-  const lookIds = new Map<string, number>([["", 0]]);
-  function numberLook(marks: string) {
-    if (lookIds.size > 500) { lookIds.clear(); lookIds.set("", 0); }
-    const id = nextLook++;
-    lookIds.set(marks, id);
-    return id;
-  }
-  let nextLook = 1;
-
-  async function drawThumb(page: Page, canvas: HTMLCanvasElement, width: number) {
-    const marks = state.marks.get(page.id);
-    const view = await (await openSource(page.source)).getPage(page.index + 1);
-    const rotation = (view.rotate + page.rotate) % 360;
-    const base = view.getViewport({ scale: 1, rotation });
-    const scale = width * Math.min(window.devicePixelRatio || 1, 2) / base.width;
-    canvas.width = Math.max(1, Math.round(base.width * scale));
-    canvas.height = Math.max(1, Math.round(base.height * scale));
-    const ctx = canvas.getContext("2d")!;
-    ctx.imageSmoothingQuality = "high";
-    if (page.id === loadedId && !shownPreview) ctx.drawImage(bgCanvas, 0, 0, canvas.width, canvas.height);
-    else {
-      await view.render({ canvas, canvasContext: ctx, viewport: view.getViewport({ scale, rotation }) }).promise;
-      if (view !== currentView) view.cleanup();
-    }
-    if (!marks) return;
-    ctx.setTransform(scale / SCENE, 0, 0, scale / SCENE, 0, 0);
-    paintMarks(ctx, await loadMarks(fabricModule, marks, view, page.rotate));
+  async function askToClose() {
+    if (saving || opening) return;
+    comments.close();
+    doc.commitAll();
+    if (state !== saved && undoStack.length && !await askClose()) return;
+    closeDocument();
+    start.querySelector<HTMLElement>(".go")!.focus();
   }
 
-  function changePages(pages: Page[], message: string) {
-    commitMarks();
-    remember();
-    const at = state.pages.findIndex(p => p.id === currentId);
-    const turned = pageById(currentId)?.rotate;
-    state = { ...state, pages };
-    const still = pageById(currentId);
-    if (!still) currentId = pages[Math.min(at, pages.length - 1)].id;
-    say(message);
-    panel.refresh();
-    fontPanel.pagesChanged();
-    if (!still || still.rotate !== turned) void renderPage();
-    else updatePageInfo();
+  // ── Undo steps ──
+  /** Remember the state as it is, before something changes. */
+  function remember(at = currentId) {
+    undoStack.push({ ...state, at });
+    if (undoStack.length > 50) undoStack.shift();
+    redoStack = [];
+    showSteps();
   }
-
-  let stampedAt = 0;
-  function setStamp(stamp: Stamp | null) {
-    commitMarks();
-    // A drag of a slider or a typed word is one undo step.
-    if (!stamp || !state.stamp || Date.now() - stampedAt > 1500) remember();
-    stampedAt = stamp ? Date.now() : 0;
-    state = { ...state, stamp };
-    panel.refresh();
-    updateStamp();
+  function showSteps() {
+    for (const b of editor.querySelectorAll<HTMLButtonElement>("[data-do=undo]")) b.disabled = !undoStack.length;
+    for (const b of editor.querySelectorAll<HTMLButtonElement>("[data-do=redo]")) b.disabled = !redoStack.length;
   }
-
-  /** The watermark on the page being shown. */
-  function updateStamp() {
-    const page = pageById(currentId), at = state.pages.findIndex(p => p.id === currentId);
-    let on = false;
-    try { on = stampedPages(state.stamp, state.pages.length).has(at); } catch { /* the panel shows what's wrong */ }
-    if (page) showStamp(stampEl, on ? state.stamp : null, pageSize(sources[page.source], page), SCENE * zoom);
-  }
-
-  /* ── Properties panel ── */
-  function updatePropsPanel() {
-    if (!fabricCanvas) return;
-    const obj = fabricCanvas.getActiveObject();
-    const isTextObj = isText(obj);
-    const isHighlightTool = activePdeTool === "highlight";
-
-    // Show/hide property sections
-    textProps.style.display = (activePdeTool === "text" || isTextObj) ? "" : "none";
-    drawProps.style.display = activePdeTool === "draw" ? "" : "none";
-    redactProps.style.display = activePdeTool === "redact" ? "" : "none";
-    highlightProps.style.display = isHighlightTool ? "" : "none";
-    hlPenSizeGroup.style.display = (isHighlightTool && hlMode === "pen") ? "" : "none";
-
-    // Hide standard color & opacity when highlight tools are active (they have their own)
-    (colorInput.closest(".pde-prop-group") as HTMLElement).style.display = isHighlightTool ? "none" : "";
-    // A see-through redaction would leave what it covers readable
-    opacityGroup.style.display = isHighlightTool || activePdeTool === "redact" || obj?._pdeRedact ? "none" : "";
-
-    // Populate text properties from selected object
-    if (isTextObj) {
-      current = fontOf(obj);
-      showCurrentFont();
-      fontInput.value = String(Math.round(obj.fontSize || 16));
-      lineSpacingInput.value = String(Math.round((obj.lineHeight ?? 1.16) * 100) / 100);
-      letterSpacingInput.value = String(Math.round((obj.charSpacing ?? 0) / 10));
-      underlineBtn.classList.toggle("active", !!obj.underline);
-      strikeBtn.classList.toggle("active", !!obj.linethrough);
-      bulletBtn.classList.toggle("active", bulletedObjects.has(obj));
-      alignBtns.forEach(b => b.classList.toggle("active", b.dataset.pdeAlign === (obj.textAlign || "left")));
-      if (obj.fill && typeof obj.fill === "string") {
-        colorInput.value = obj.fill;
-        colorHex.textContent = obj.fill;
-      }
-    }
-
-    // Opacity
-    if (obj && !isHighlightTool) {
-      const op = Math.round((obj.opacity ?? 1) * 100);
-      opacityInput.value = String(op);
-      opacityLabel.textContent = `${op}%`;
-    } else if (!isHighlightTool) {
-      opacityInput.value = "100";
-      opacityLabel.textContent = "100%";
-    }
-  }
-
-  /* ── Fabric.js initialization ── */
-  async function initFabric() {
-    fabricModule = await import("fabric");
-    const FabricCanvas = fabricModule.Canvas || (fabricModule as any).default?.Canvas;
-
-    await fabricCanvas?.dispose();
-
-    fabricCanvas = new FabricCanvas(fabricCanvasEl, {
-      isDrawingMode: false,
-      selection: true,
-    });
-
-    const defaults = getDefaults();
-    brushInput.value = String(defaults.brush);
-    brushLabel.textContent = `${defaults.brush}px`;
-    fontInput.value = String(defaults.font);
-
-    // Explicitly create a PencilBrush for drawing/signing
-    const PencilBrush = fabricModule.PencilBrush || (fabricModule as any).default?.PencilBrush;
-    if (PencilBrush) {
-      fabricCanvas.freeDrawingBrush = new PencilBrush(fabricCanvas);
-      fabricCanvas.freeDrawingBrush.width = defaults.brush;
-      fabricCanvas.freeDrawingBrush.color = colorInput.value;
-    }
-
-    // Track modifications for undo
-    for (const change of ["object:added", "object:modified", "object:removed"]) fabricCanvas.on(change, commitMarks);
-
-    // Selection state for delete button + properties panel
-    fabricCanvas.on("selection:created", () => { deleteBtn.disabled = false; updatePropsPanel(); });
-    fabricCanvas.on("selection:updated", () => { deleteBtn.disabled = false; updatePropsPanel(); });
-    fabricCanvas.on("selection:cleared", () => {
-      deleteBtn.disabled = true;
-      lineSpacingInput.value = "1.16";
-      letterSpacingInput.value = "0";
-      updatePropsPanel();
-    });
-
-    // Letters the font lacks, or hasn't loaded yet
-    fabricCanvas.on("text:changed", ({ target: obj }: any) => {
-      if (!obj) return;
-      const own: PdfFontUse | undefined = obj._pdeFont;
-      if (own && (obj.fontFamily === own.css) !== PdfFaces.has(faces.byCss.get(own.css), obj.text)) {
-        setTextFont(obj, { ...own, own });
-        current = fontOf(obj);
-        showCurrentFont();
-      } else if (!own || obj.fontFamily !== own.css) void showText(obj);
-    });
-
-    // Auto-bullet on text changes
-    fabricCanvas.on("text:changed", (opt: any) => {
-      const obj = opt.target;
-      if (!obj) return;
-      if (!bulletedObjects.has(obj) || bulletGuard) return;
-      bulletGuard = true;
-      const lines = (obj.text as string).split("\n");
-      let changed = false;
-      for (let i = 0; i < lines.length; i++) {
-        if (!lines[i].startsWith("• ") && lines[i] !== "•") {
-          lines[i] = "• " + lines[i];
-          changed = true;
-        }
-      }
-      if (changed) {
-        obj.set("text", lines.join("\n"));
-        fabricCanvas.renderAll();
-      }
-      bulletGuard = false;
-    });
-
-    // Click to add or edit text
-    fabricCanvas.on("mouse:down", (opt: any) => {
-      if (activePdeTool === "text" && !opt.target) {
-        const fabricMod = fabricModule as any;
-        const IText = fabricMod.IText || fabricMod.default?.IText;
-        const defaults = getDefaults();
-        const pointer = fabricCanvas.getScenePoint(opt.e);
-
-        // Check if clicking on existing PDF text
-        const hit = findTextItemAtPoint(pointer.x, pointer.y);
-        if (hit && !hasEdit(hit)) {
-          const [cover, text] = createTextEdit(hit);
-          holdHistory = true;
-          fabricCanvas.add(cover, text);
-          holdHistory = false;
-          commitMarks();
-          void showText(text);
-          fabricCanvas.setActiveObject(text);
-          text.enterEditing();
-          text.selectAll();
-          return;
-        }
-
-        // No existing text hit — create new text
-        const initialText = bulletModeActive ? "• " : "Type here";
-        const text = new IText(initialText, {
-          left: pointer.x,
-          top: pointer.y,
-          fontSize: parseInt(fontInput.value) || defaults.font,
-          fill: colorInput.value,
-          lineHeight: Number(lineSpacingInput.value) || 1.16,
-          charSpacing: (Number(letterSpacingInput.value) || 0) * 10,
-          editable: true,
-        });
-        setTextFont(text, current);
-
-        if (bulletModeActive) bulletedObjects.add(text);
-
-        fabricCanvas.add(text);
-        fabricCanvas.setActiveObject(text);
-        text.enterEditing();
-        if (!bulletModeActive) text.selectAll();
-      } else if (activePdeTool === "highlight" && hlMode === "box" && !opt.target) {
-        const fabricMod = fabricModule as any;
-        const Rect = fabricMod.Rect || fabricMod.default?.Rect;
-        const pointer = fabricCanvas.getScenePoint(opt.e);
-        // Use highlight-specific color & strength
-        const hex = hlColorInput.value;
-        const r = parseInt(hex.slice(1, 3), 16);
-        const g = parseInt(hex.slice(3, 5), 16);
-        const b = parseInt(hex.slice(5, 7), 16);
-        const hlAlpha = parseInt(hlStrengthInput.value) / 100;
-        const rect = new Rect({
-          left: pointer.x,
-          top: pointer.y,
-          width: 200,
-          height: 30,
-          fill: `rgba(${r}, ${g}, ${b}, ${hlAlpha})`,
-          stroke: `rgba(${r}, ${g}, ${b}, ${Math.min(hlAlpha + 0.15, 1)})`,
-          strokeWidth: 1,
-        });
-        fabricCanvas.add(rect);
-        fabricCanvas.setActiveObject(rect);
-      } else if (activePdeTool === "redact" && !opt.target) {
-        // Start drag to draw redaction rect
-        const pointer = fabricCanvas.getScenePoint(opt.e);
-        redactDragStart = { x: pointer.x, y: pointer.y };
-        const fabricMod = fabricModule as any;
-        const Rect = fabricMod.Rect || fabricMod.default?.Rect;
-        redactDragRect = new Rect({
-          left: pointer.x,
-          top: pointer.y,
-          width: 0,
-          height: 0,
-          fill: redactColorInput.value,
-          stroke: "transparent",
-          strokeWidth: 0,
-          selectable: false,
-          evented: false,
-          opacity: 1,
-        });
-        // An undo step once it has its final size
-        redactDragRect._pdeRedact = true;
-        fabricCanvas.add(redactDragRect);
-      }
-    });
-
-    // Redact tool: drag to resize
-    fabricCanvas.on("mouse:move", (opt: any) => {
-      if (activePdeTool !== "redact" || !redactDragStart || !redactDragRect) return;
-      const pointer = fabricCanvas.getScenePoint(opt.e);
-      const left = Math.min(redactDragStart.x, pointer.x);
-      const top = Math.min(redactDragStart.y, pointer.y);
-      const width = Math.abs(pointer.x - redactDragStart.x);
-      const height = Math.abs(pointer.y - redactDragStart.y);
-      redactDragRect.set({ left, top, width, height });
-      fabricCanvas.renderAll();
-    });
-
-    // Redact tool: finish drag
-    fabricCanvas.on("mouse:up", () => {
-      if (activePdeTool !== "redact" || !redactDragStart || !redactDragRect) return;
-      const w = redactDragRect.width;
-      const h = redactDragRect.height;
-      if (w < 3 && h < 3) {
-        fabricCanvas.remove(redactDragRect);
-      } else {
-        redactDragRect.set({ selectable: true, evented: true });
-        fabricCanvas.setActiveObject(redactDragRect);
-      }
-      redactDragStart = null;
-      redactDragRect = null;
-      fabricCanvas.renderAll();
-      commitMarks();
-    });
-
-
-    imgInput.onchange = async () => {
-      if (!imgInput.files?.[0] || !fabricCanvas) return;
-      const file = imgInput.files[0];
-      imgInput.value = "";
-      // The saved marks refer to this URL, so it stays valid until the document is closed.
-      const url = URL.createObjectURL(file);
-      imageUrls.push(url);
-      const fabricMod = fabricModule as any;
-      const FabricImage = fabricMod.FabricImage || fabricMod.Image || fabricMod.default?.FabricImage || fabricMod.default?.Image;
-      if (FabricImage?.fromURL) {
-        const img = await FabricImage.fromURL(url).catch(() => null);
-        if (!img) { fail(`"${file.name}" couldn't be read as a picture.`); return; }
-        // Scale to fit if too large
-        const maxDim = Math.min(fabricCanvas.width!, fabricCanvas.height!) / 2 / zoom;
-        if (img.width! > maxDim || img.height! > maxDim) {
-          const scale = maxDim / Math.max(img.width!, img.height!);
-          img.scale(scale);
-        }
-        img.set({ left: 50, top: 50 });
-        fabricCanvas.add(img);
-        fabricCanvas.setActiveObject(img);
-      }
-    };
-    applyTool();
-  }
-
-  /* ── Existing text ── */
-  /** A piece of the page's own text, placed in the scene. */
-  interface PageText {
-    item: any;
-    /** Start of the baseline, and unit vectors along it and up from it */
-    x: number; y: number;
-    along: [number, number]; up: [number, number];
-    angle: number;
-    width: number;
-    /** Font size in points */
-    size: number;
-    font: () => TextFont;
-  }
-
-  function* pageTexts(textContent: any): Generator<PageText> {
-    const vt = textContent?._vpTransform;
-    if (!vt) return;
-    for (const item of textContent.items) {
-      if (!item.str?.trim() || !item.transform) continue;
-      const t = item.transform;
-      const ax = vt[0] * t[0] + vt[2] * t[1], ay = vt[1] * t[0] + vt[3] * t[1];
-      const length = Math.hypot(ax, ay), size = Math.hypot(t[2], t[3]) || Math.hypot(t[0], t[1]);
-      if (!length || !size) continue;
-      const along: [number, number] = [ax / length, ay / length];
-      const [x, y] = apply(vt, t[4], t[5]);
-      yield {
-        item, x: x * SCENE, y: y * SCENE, along, up: [along[1], -along[0]],
-        angle: Math.atan2(along[1], along[0]) * 180 / Math.PI,
-        width: (item.width ?? 0) * SCENE, size, font: () => itemFont(item, textContent),
-      };
-    }
-  }
-
-  function itemFont(item: any, textContent: any): TextFont {
-    // OCR-detected item — use visually matched font + OCR style flags
-    if (item._ocrBold !== undefined) return { family: item._ocrFontFamily || "Arial", weight: item._ocrBold ? 700 : 400, italic: !!item._ocrItalic };
-    const face: PdfFace | undefined = textContent._faces?.get(item.fontName);
-    if (!face) return { family: "Arial", weight: 400, italic: false };
-    const font = useFace(face);
-    return PdfFaces.has(face, item.str) ? font : { ...font, own: undefined };
-  }
-
-  /** The page's pixels that text and background colors are read from. */
-  let offscreen: { image: ImageData; zoom: number } | null = null;
-  function pagePixels() {
-    if (offscreen) return offscreen;
-    _bgImageData ??= bgCanvas.getContext("2d")!.getImageData(0, 0, bgCanvas.width, bgCanvas.height);
-    return { image: _bgImageData, zoom: pixels };
-  }
-
-  /** The darkest pixel in a grid over the start of the text, most likely the text itself. */
-  function sampleTextColor({ x, y, along, up, size }: PageText): string {
-    const { image, zoom: scale } = pagePixels();
-    const glyphH = size * SCENE;
-    let darkest = 200; // anything lighter is probably background
-    let color = "#000000";
-    for (let dy = 0.1; dy <= 0.6; dy += 0.12) {
-      for (let dx = 0.2; dx <= 0.8; dx += 0.15) {
-        const sx = Math.round((x + (along[0] * dx + up[0] * dy) * glyphH) * scale);
-        const sy = Math.round((y + (along[1] * dx + up[1] * dy) * glyphH) * scale);
-        if (sx < 0 || sy < 0 || sx >= image.width || sy >= image.height) continue;
-        const [r, g, b] = image.data.subarray((sy * image.width + sx) * 4);
-        const brightness = r * 0.299 + g * 0.587 + b * 0.114;
-        if (brightness < darkest) { darkest = brightness; color = toHex(r, g, b); }
-      }
-    }
-    return color;
-  }
-
-  const toHex = (...rgb: number[]) => "#" + rgb.map(c => Math.round(c).toString(16).padStart(2, "0")).join("");
-
-  /** Average color just outside a box in the scene. */
-  function sampleBgColor(x: number, y: number, w: number, h: number): string {
-    const { image, zoom: scale } = pagePixels();
-    const total = [0, 0, 0];
-    let count = 0;
-    for (const sx of [x - 3, x + w / 2, x + w + 3]) for (const sy of [y - 3, y + h / 2, y + h + 3]) {
-      if (sx === x + w / 2 && sy === y + h / 2) continue; // the text itself
-      const px = Math.round(sx * scale), py = Math.round(sy * scale);
-      if (px < 0 || py < 0 || px >= image.width || py >= image.height) continue;
-      const at = (py * image.width + px) * 4;
-      for (let c = 0; c < 3; c++) total[c] += image.data[at + c];
-      count++;
-    }
-    return count ? toHex(...total.map(c => c / count)) : "#ffffff";
-  }
-
-  function detectNearestFont(x: number, y: number) {
-    let best: PageText | null = null, distance = 500;
-    for (const text of pageTexts(pageTextContent.get(currentId))) {
-      const d = Math.hypot(text.x - x, text.y - y);
-      if (d < distance) { distance = d; best = text; }
-    }
-    if (!best) return null;
-    return { font: best.font(), fontSize: Math.max(8, best.size * SCENE), color: sampleTextColor(best) };
-  }
-
-  function findTextItemAtPoint(px: number, py: number): PageText | null {
-    for (const text of pageTexts(pageTextContent.get(currentId))) {
-      const dx = px - text.x, dy = py - text.y, glyphH = text.size * SCENE;
-      const across = dx * text.along[0] + dy * text.along[1], above = dx * text.up[0] + dy * text.up[1];
-      if (across >= -2 && across <= text.width + 2 && above >= -glyphH * 0.3 - 2 && above <= glyphH + 2) return text;
-    }
-    return null;
-  }
-
-  const editFor = ({ item }: PageText, objects: any[]) => objects.find(o => o._pdeEdit
-    && Math.abs(o._pdeEdit.x - item.transform[4]) < 1 && Math.abs(o._pdeEdit.y - item.transform[5]) < 1);
-  const hasEdit = (text: PageText) => !!editFor(text, fabricCanvas.getObjects());
-
-  /** A cover in the background color, and an editable copy of the text to go on top. */
-  function createTextEdit(text: PageText): [any, any] {
-    const { item, x, y, along, up, angle, size } = text, font = text.font(), { own } = font;
-    const { IText, Rect } = fabricModule.IText ? fabricModule : fabricModule.default;
-    const glyphH = size * SCENE;
-    const ocr = item._ocrLineTop !== undefined;
-    let left = x - along[0] + up[0] * glyphH, top = y - along[1] + up[1] * glyphH;
-    const width = Math.max(text.width, 20) + 2;
-    let height = glyphH * 1.3;
-    if (ocr) {
-      // Use the line's ink to fully hide the original; it was measured in canvas pixels
-      const scale = pageTextContent.get(currentId)._zoom;
-      top = item._ocrLineTop / scale - 1;
-      height = (item._ocrLineBot - item._ocrLineTop) / scale + 1;
-    }
-    const far = [left + along[0] * width - up[0] * height, top + along[1] * width - up[1] * height];
-    const background = item._ocrBgColor
-      || sampleBgColor(Math.min(left, far[0]), Math.min(top, far[1]), Math.abs(far[0] - left), Math.abs(far[1] - top));
-    const color = sampleTextColor(text);
-
-    const id = `textedit-${Date.now().toString(36)}-${++textEditCounter}`;
-    const cover = new Rect({
-      left, top, width, height, angle, fill: background, strokeWidth: 0, selectable: false, evented: false,
-      originX: "left", originY: "top",
-    });
-    if (!ocr) {
-      left = x + up[0] * glyphH * BASELINE;
-      top = y + up[1] * glyphH * BASELINE;
-    }
-    const look = own ? { family: own.css, weight: 400, bold: false, italic: false }
-      : { family: font.family, weight: font.weight, bold: font.weight >= 600, italic: font.italic };
-    const copy = new IText(item.str, {
-      left, top, angle, fontSize: glyphH, fill: color, fontFamily: look.family,
-      fontWeight: cssWeight(look.weight), fontStyle: look.italic ? "italic" : "normal", editable: true,
-      originX: "left", originY: "top",
-    });
-    // Justified lines keep their length: a little space between the letters evens it out
-    const pairs = item.str.length - 1, spacing = own && pairs > 5 ? Math.round((text.width - copy.width) / pairs / glyphH * 1000) : 0;
-    if (Math.abs(spacing) <= 30 && spacing) { copy.set("charSpacing", spacing); Object.assign(look, { spacing }); }
-    const t = item.transform, length = Math.hypot(t[0], t[1]);
-    const edit: TextEdit = {
-      str: item.str, x: t[4], y: t[5], direction: [t[0] / length, t[1] / length], width: item.width ?? 0, ocr,
-      look: { ...look, size, color, at: apply(invert(scene), left, top) },
-    };
-    Object.assign(cover, { _pdeTextEditId: id, _pdeCoverRect: true, _pdeEdit: edit });
-    copy._pdeTextEditId = id;
-    if (own) copy._pdeFont = own;
-    return [cover, copy];
-  }
-
   function keepMarks(id: number, json: string) {
     const marks = new Map(state.marks);
     if (json) marks.set(id, json); else marks.delete(id);
     state = { ...state, marks };
   }
 
-  /* ── Replacing the document's fonts ── */
-  /** Shows the page on the canvas with the fonts being tried out. */
-  let fontPreview: ((page: Page) => Promise<any | null>) | null = null;
-  /** Whether the canvas shows such a preview now. */
-  let shownPreview = false;
-  /** Pages stay as they are while their fonts are being replaced. */
-  let replacingFonts = false;
+  /** Go one step back or forward, and to the page where it happened. */
+  function restore(from: Step[], to: Step[]) {
+    if (replacing || !from.length && !comments.isOpen()) return;
+    comments.close();
+    leaveFonts(true);
+    doc.commitAll();
+    const next = from.pop();
+    if (!next) return;
+    unselect();
+    const { at, ...restored } = next;
+    to.push({ ...state, at });
+    state = restored;
+    stampedAt = 0;
+    if (pageById(at)) currentId = at;
+    else if (!pageById(currentId)) currentId = state.pages[0].id;
+    say("");
+    refresh();
+    const sheet = doc.sheet(currentId)?.el.getBoundingClientRect(), view = docEl.getBoundingClientRect();
+    if (sheet && (sheet.bottom < view.top + 60 || sheet.top > view.bottom - 60)) doc.show(currentId);
+  }
+  const undo = () => { doc.commitAll(); restore(undoStack, redoStack); };
+  const redo = () => { doc.commitAll(); restore(redoStack, undoStack); };
 
-  const fontPanel = initFontPanel({
-    panel: document.getElementById("pde-fonts-panel")!,
-    opener: document.getElementById("pde-fonts-open")!,
-    sources: () => sources,
-    pages: () => state.pages,
-    currentId: () => currentId,
-    openSource,
-    preview: draw => {
-      fontPreview = draw;
-      if (state.pages.length && (draw || shownPreview)) void renderPage();
+  /** Show the state after pages or several things at once have changed. */
+  function refresh() {
+    doc.sync();
+    panel.refresh();
+    swap.pagesChanged();
+    comments.redrawAll();
+    showSteps();
+    showPosition();
+    drawSide();
+  }
+
+  function changePages(pages: Page[], message: string, show?: number) {
+    comments.close();
+    doc.commitAll();
+    unselect();
+    remember();
+    const at = position(currentId), was = currentId;
+    state = { ...state, pages };
+    if (show) currentId = show;
+    else if (!pageById(currentId)) currentId = pages[Math.min(at, pages.length - 1)].id;
+    say(message);
+    refresh();
+    if (show) panel.showCurrent();
+    if (currentId !== was || position(currentId) !== at) doc.show(currentId);
+  }
+
+  // ── The pages ──
+  const doc = initDoc({
+    root: docEl, get fabric() { return fabric; },
+    pages: () => state.pages, sources: () => sources, marks: id => state.marks.get(id),
+    openSource, preview: page => swap.preview(page), previewKey: page => swap.previewKey(page),
+    stamp: () => state.stamp, stamped,
+    setUp, ready,
+    commit(sheet, json) {
+      if (freshStep && undoStack.at(-1) === freshStep && dropping) { undoStack.pop(); showSteps(); } else remember(sheet.id);
+      keepMarks(sheet.id, json);
+      panel.refresh();
     },
+    overlay(sheet) { comments.overlay(sheet); drawLines(sheet); },
+    scrolled: id => setCurrent(id),
+    zoomed() { $("pde-zoom-label").textContent = `${Math.round(doc.zoom() * 100)}%`; comments.place(); },
+    fail,
+  });
+  docEl.addEventListener("scroll", () => comments.place(), { passive: true });
+
+  function setCurrent(id: number) {
+    if (id === currentId || !pageById(id)) return;
+    currentId = id;
+    panel.showCurrent();
+    showPosition();
+    if (tool === "text") void readScan();
+  }
+  function showPage(id: number) { setCurrent(id); doc.show(id); }
+
+  function showPosition() {
+    const at = position(currentId), total = state.pages.length;
+    $("pde-page-info").textContent = `${at + 1} / ${total}`;
+    editor.querySelector<HTMLButtonElement>("[data-do=prev]")!.disabled = at <= 0;
+    editor.querySelector<HTMLButtonElement>("[data-do=next]")!.disabled = at >= total - 1;
+  }
+
+  /** A page is drawn: read its text if it will be needed. */
+  function ready(sheet: Sheet) {
+    const page = pageById(sheet.id);
+    if (!page || !sheet.view) return;
+    if (tool === "text" || swap.isOpen()) void text.read(sheet.view, page).then(() => {
+      drawLines(sheet);
+      if (page.id === currentId && tool === "text") void readScan();
+    });
+  }
+
+  // ── The page list ──
+  const panel = initPagePanel({
+    sources: () => sources, pages: () => state.pages, currentId: () => currentId,
+    stamp: () => state.stamp, stamped, show: showPage, change: changePages,
+    copy(pages) {
+      comments.close();
+      doc.commitAll();
+      const marks = new Map(state.marks), notes = new Map(state.notes), made = pages.map(page => {
+        const copy = { ...page, id: nextId++ }, json = marks.get(page.id), own = notes.get(page.id);
+        if (json) marks.set(copy.id, json);
+        if (own) notes.set(copy.id, own.map(n => ({ ...n, id: nextId++ })));
+        return copy;
+      });
+      state = { ...state, marks, notes };
+      return made;
+    },
+    addFiles(kind, place) { addPlace = place; (kind === "pdf" ? addInput : pageInput).click(); },
+    drop: (files, place) => void addFiles(files, place),
+    addBlank: at => void addBlank(at),
+    extract: () => void save("some"),
+    menu: what => ({ fonts: () => openSwap(), pictures: () => void save("pictures"), keys: () => void showKeys(), close: () => void askToClose() } as Record<string, () => void>)[what]?.(),
+    chosen: () => drawSide(),
+    fail,
+    look: page => `${page.source}|${page.rotate}|${lookOf(state.marks.get(page.id))}|${lookOf(state.notes.get(page.id)?.map(n => `${n.x},${n.y}`).join())}`,
+    draw: drawThumb,
+  });
+  let addPlace: Place = "end";
+  for (const input of [addInput, pageInput]) input.addEventListener("change", () => {
+    const files = [...input.files ?? []];
+    input.value = "";
+    if (files.length) void addFiles(files, addPlace);
+  });
+
+  /** Short stand-ins for marks, so thumbnails can tell when they changed. */
+  const looks = new Map<string, number>();
+  let nextLook = 1;
+  function lookOf(marks = "") {
+    if (!marks) return 0;
+    if (looks.size > 500) looks.clear();
+    if (!looks.has(marks)) looks.set(marks, nextLook++);
+    return looks.get(marks)!;
+  }
+
+  const inUse = (view: any) => [...doc.sheets.values()].some(s => s.view === view);
+  async function drawThumb(page: Page, canvas: HTMLCanvasElement, width: number) {
+    const marks = state.marks.get(page.id), notes = state.notes.get(page.id);
+    const view = await (await openSource(page.source)).getPage(page.index + 1), rotation = (view.rotate + page.rotate) % 360;
+    const base = view.getViewport({ scale: 1, rotation }), scale = width * Math.min(window.devicePixelRatio || 1, 2) / base.width;
+    canvas.width = Math.max(1, Math.round(base.width * scale));
+    canvas.height = Math.max(1, Math.round(base.height * scale));
+    const ctx = canvas.getContext("2d")!;
+    await view.render({ canvas, canvasContext: ctx, viewport: view.getViewport({ scale, rotation }) }).promise;
+    if (!inUse(view)) view.cleanup();
+    const toScene = scale / SCENE;
+    if (marks) {
+      ctx.setTransform(toScene, 0, 0, toScene, 0, 0);
+      paintMarks(ctx, await loadMarks(fabric, marks, view, page.rotate));
+      ctx.resetTransform();
+    }
+    if (notes) paintNotes(ctx, notes, sceneMatrix(view, page.rotate).map(n => n * toScene) as Matrix);
+  }
+
+  // ── Watermark ──
+  let stampedAt = 0;
+  function stampProblem() { try { stampedPages(state.stamp, state.pages.length); return ""; } catch (err: any) { return err.message as string; } }
+  function stamped(): Set<number> { try { return stampedPages(state.stamp, state.pages.length); } catch { return new Set(); } }
+  function setStamp(stamp: Stamp | null) {
+    doc.commitAll();
+    // A drag of a slider or a typed word is one undo step.
+    if (!stamp || !state.stamp || Date.now() - stampedAt > 1500) remember();
+    stampedAt = stamp ? Date.now() : 0;
+    state = { ...state, stamp };
+    doc.stampChanged();
+    panel.refresh();
+    const wrong = document.getElementById("pde-mark-error");
+    if (wrong) { wrong.textContent = stampProblem(); wrong.hidden = !wrong.textContent; $("pde-mark-pages").setAttribute("aria-invalid", String(!wrong.hidden)); }
+  }
+  const changeStamp = (change: Partial<Stamp>) => setStamp({ ...state.stamp ?? { text: "", pages: "", color: "#b3261e", size: 70, opacity: 0.25, diagonal: true }, ...change });
+
+  // ── Comments ──
+  const comments = initComments({
+    middle: editor.querySelector<HTMLElement>(".mid")!,
+    pages: () => state.pages, notes: () => state.notes, sheet: id => doc.sheet(id), unit: doc.unit, nextId: () => nextId++,
+    change(page, own) {
+      doc.commitAll();
+      remember(page);
+      const notes = new Map(state.notes);
+      if (own.length) notes.set(page, own); else notes.delete(page);
+      state = { ...state, notes };
+      panel.refresh();
+    },
+    show(page, scene) { setCurrent(page); if (doc.sheet(page)?.view) doc.show(page, scene); else doc.show(page); },
+    changed() { if (phone.matches && comments.isOpen()) sheetOn = true; drawSide(); if (phone.matches && comments.isOpen()) options.querySelector("textarea")?.focus({ preventScroll: true }); },
+    canEdit: () => !replacing,
+  });
+  const pinAt = (e: Event) => (e.target as HTMLElement).closest<HTMLElement>(".cm");
+  const sheetAt = (e: Event) => doc.sheet(Number((e.target as HTMLElement).closest<HTMLElement>(".pw")?.dataset.id));
+  docEl.addEventListener("pointerdown", e => {
+    const sheet = sheetAt(e), pin = pinAt(e);
+    if (!sheet) { if (e.target === docEl && e.offsetX < docEl.clientWidth) { unselect(); comments.close(); } return; }
+    if (panel.several()) panel.clear();
+    setCurrent(sheet.id);
+    if (pin) { unselect(); comments.pressed(e, sheet, pin); }
+  }, true);
+  docEl.addEventListener("click", e => { const sheet = sheetAt(e), pin = pinAt(e); if (sheet && pin) comments.pinClicked(sheet, pin); });
+
+  // ── Text that is already there ──
+  const text = initPageText({ fabric: () => fabric, faces, sources: () => sources, page: pageById, openSource });
+
+  /** Outlines around the lines that were recognised on a scan */
+  function drawLines(sheet: Sheet) {
+    sheet.el.querySelector(".lines")?.remove();
+    const page = pageById(sheet.id), lines = page && tool === "text" ? text.lines(page) : [];
+    if (!lines.length) return;
+    const unit = doc.unit(), box = document.createElement("div");
+    box.className = "lines";
+    box.innerHTML = lines.map(l => `<i class="line all" style="left:${l.x * unit}px;top:${l.y * unit}px;width:${l.width * unit}px;height:${l.height * unit}px"></i>`).join("");
+    sheet.stamps.before(box);
+  }
+
+  let scanning = 0;
+  /** Find the text of the current page if it is a scan, so that it can be edited. */
+  async function readScan() {
+    const page = pageById(currentId), sheet = doc.sheet(currentId);
+    if (!page || !sheet?.view || scanning || tool !== "text") return;
+    if (await text.read(sheet.view, page) || !text.needsReading(page) || scanning || tool !== "text" || !sheet.view) return;
+    scanning = page.id;
+    const box = document.createElement("div"), bar = progressBar("Reading the text on this scan");
+    box.className = "read";
+    box.setAttribute("role", "status");
+    box.innerHTML = "<div><span>Reading the text on this scan</span><span></span></div>";
+    box.append(bar.el);
+    sheet.el.append(box);
+    try {
+      const view = await (await openSource(page.source)).getPage(page.index + 1);
+      const count = await text.recognise(view, page, percent => { bar.set(percent / 100); box.querySelector("span + span")!.textContent = `${percent}%`; });
+      if (pageById(page.id)) say(count ? "Done. Click a line to change it." : "No text was found on this page.");
+      drawLines(sheet);
+    } catch (err: any) {
+      console.warn("[PDF Editor] Text recognition failed:", err);
+      if (pageById(page.id)) fail(`The text on this scan couldn’t be read: ${err?.message || "unknown error"}`);
+    } finally {
+      box.remove();
+      scanning = 0;
+    }
+    if (currentId !== page.id) void readScan();
+  }
+
+  // ── What is chosen on the pages ──
+  function chosen(): { sheet: Sheet; obj: any } | null {
+    for (const sheet of doc.sheets.values()) { const obj = sheet.fabric?.getActiveObject(); if (obj) return { sheet, obj }; }
+    return null;
+  }
+  const chosenText = () => { const it = chosen(); return it && isText(it.obj) ? it : null; };
+  function unselect() {
+    for (const sheet of doc.sheets.values()) if (sheet.fabric?.getActiveObject()) { sheet.fabric.discardActiveObject(); sheet.fabric.requestRenderAll(); }
+  }
+  function removeChosen() {
+    const it = chosen();
+    if (!it) return;
+    const all = it.sheet.fabric.getActiveObjects();
+    it.obj.exitEditing?.();
+    doc.together(() => { it.sheet.fabric.discardActiveObject(); it.sheet.fabric.remove(...all); }, it.sheet);
+    it.sheet.fabric.requestRenderAll();
+  }
+  /** Change the chosen thing; it becomes an undo step with `keepChange`. */
+  function restyle(change: (obj: any, sheet: Sheet) => void) {
+    const it = chosen();
+    if (!it) return;
+    change(it.obj, it.sheet);
+    it.obj.set("dirty", true);
+    it.obj.setCoords();
+    it.sheet.fabric.requestRenderAll();
+  }
+  const keepChange = () => { const it = chosen(); if (it && !fontList) doc.commit(it.sheet); };
+
+  // ── The canvas of a page ──
+  let press: { sheet: Sheet; x: number; y: number; at: { x: number; y: number }; target: boolean; editing: boolean } | null = null;
+  let drag: { sheet: Sheet; from: { x: number; y: number }; obj: any } | null = null;
+  /** The undo step before new text that nothing was written in yet */
+  let freshStep: Step | null = null, dropping = false;
+
+  function setUp(sheet: Sheet) {
+    const canvas = sheet.fabric;
+    canvas.targetFindTolerance = 8;
+    canvas.freeDrawingBrush = new fabric.PencilBrush(canvas);
+    equip(sheet);
+    canvas.on("object:added", ({ target }: any) => { if (!target._pdeCoverRect) dress(fabric, target); if (!drag) doc.commit(sheet); });
+    for (const change of ["object:modified", "object:removed"]) canvas.on(change, () => { if (!drag) doc.commit(sheet); });
+    canvas.on("object:scaling", ({ target }: any) => keepOutline(target));
+    canvas.on("before:path:created", ({ path }: any) => { if (tool === "highlight") path._pdeHighlight = true; });
+
+    const selected = () => {
+      const kind = kindOf(canvas.getActiveObject());
+      canvas.uniformScaling = !(kind === "shape" || kind === "redact" || kind === "highlight");
+      for (const other of doc.sheets.values()) if (other !== sheet && other.fabric?.getActiveObject()) { other.fabric.discardActiveObject(); other.fabric.requestRenderAll(); }
+      if (kind === "several") dress(fabric, canvas.getActiveObject());
+      comments.close();
+      leaveFonts(true);
+      if (kind !== "text") fontNote = { text: "" };
+      if (phone.matches && !drag) sheetOn = true;
+      drawSide();
+    };
+    canvas.on("selection:created", selected);
+    canvas.on("selection:updated", selected);
+    canvas.on("selection:cleared", () => {
+      if (!fontList || !fontList.fresh) leaveFonts(true);
+      closeMenu();
+      fontNote = { text: "" };
+      setTimeout(() => { doc.tidy(); if (!chosen() && state.pages.length) { if (phone.matches && tool === "select") sheetOn = false; drawSide(); } });
+    });
+
+    canvas.on("text:editing:entered", ({ target }: any) => { target._bullets = bulleted(target.text); });
+    canvas.on("text:changed", ({ target }: any) => {
+      if (!target) return;
+      if (target._bullets) addBullets(target);
+      const own: PdfFontUse | undefined = target._pdeFont;
+      // Letters the font lacks, or hasn't loaded yet
+      if (own && (target.fontFamily === own.css) !== PdfFaces.has(faces.byCss.get(own.css), target.text)) { setTextFont(sheet, target, { ...own, own }); drawSide(); }
+      else if (!own || target.fontFamily !== own.css) void showText(sheet, target);
+    });
+    canvas.on("text:editing:exited", ({ target }: any) => {
+      // New text that nothing was written in leaves no trace; emptied text of the page stays removed
+      const empty = !target.text.replace(/[•\s]/g, "") || target._fresh && target.text === PLACEHOLDER;
+      delete target._fresh;
+      if (empty) setTimeout(() => {
+        if (!canvas.getObjects().includes(target)) return;
+        dropping = true;
+        canvas.discardActiveObject();
+        canvas.remove(target);
+        dropping = false;
+        canvas.requestRenderAll();
+        freshStep = null;
+      }); else freshStep = null;
+    });
+
+    canvas.on("mouse:down:before", () => { press = null; pressEditing = !!canvas.getActiveObject()?.isEditing; });
+    canvas.on("mouse:down", ({ e, target }: any) => {
+      const at = canvas.getScenePoint(e), { clientX: x, clientY: y } = e.touches?.[0] ?? e;
+      press = { sheet, x, y, at, target: !!target, editing: pressEditing };
+      if (target || e.button || replacing) return;
+      if (tool === "redact" || tool === "shape") drag = { sheet, from: at, obj: null };
+    });
+    canvas.on("mouse:move", ({ e }: any) => {
+      if (drag?.sheet !== sheet) return;
+      const { from, obj } = drag, to = canvas.getScenePoint(e);
+      if (obj) canvas.remove(obj);
+      if (Math.abs(to.x - from.x) < 3 && Math.abs(to.y - from.y) < 3) { drag.obj = null; return; }
+      if (tool === "shape") drag.obj = makeShape(fabric, O.shape.kind, from, to, O.shape);
+      else {
+        drag.obj = new fabric.Rect({
+          left: Math.min(from.x, to.x), top: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y),
+          fill: O.redact.colour, strokeWidth: 0, originX: "left", originY: "top",
+        });
+        drag.obj._pdeRedact = true;
+      }
+      canvas.add(drag.obj);
+      canvas.requestRenderAll();
+    });
+    canvas.on("mouse:up", ({ e }: any) => {
+      const was = press, { clientX: x, clientY: y } = e.changedTouches?.[0] ?? e;
+      press = null;
+      if (drag) {
+        const { obj } = drag;
+        drag = null;
+        if (obj) { doc.commit(sheet); canvas.setActiveObject(obj); canvas.requestRenderAll(); }
+        return;
+      }
+      if (!was || was.sheet !== sheet || e.button || replacing || canvas.isDrawingMode || Math.hypot(x - was.x, y - was.y) > 8) return;
+      if (!was.target) void clicked(sheet, was.at, was.editing);
+    });
+    // The browser took over a touch to scroll: Fabric would wait for its end forever
+    canvas.upperCanvasEl.addEventListener("touchcancel", () => {
+      press = drag = null;
+      const page = canvas.upperCanvasEl.ownerDocument;
+      page.removeEventListener("touchend", canvas._onTouchEnd);
+      page.removeEventListener("touchmove", canvas._onMouseMove);
+      canvas._currentTransform = canvas._groupSelector = null;
+      delete canvas.mainTouchId;
+      canvas.clearContext(canvas.contextTop);
+      canvas._onMouseDown && canvas.upperCanvasEl.addEventListener("mousedown", canvas._onMouseDown);
+    });
+  }
+  let pressEditing = false;
+
+  /** A click on an empty part of a page */
+  async function clicked(sheet: Sheet, at: { x: number; y: number }, wasEditing: boolean) {
+    const canvas = sheet.fabric, page = pageById(sheet.id);
+    if (!canvas || !page) return;
+    if (tool === "comment") { comments.add(sheet, at.x, at.y); return; }
+    comments.close();
+    if (tool === "text") {
+      if (scanning === page.id) return;
+      await text.read(sheet.view, page);
+      const hit = text.at(page, at.x, at.y);
+      if (hit && !text.hasEdit(hit, sheet.objects)) {
+        const [cover, copy] = await text.edit(sheet, page, hit);
+        if (sheet.fabric !== canvas || pageById(page.id) !== page) return;
+        doc.together(() => canvas.add(cover, copy), sheet);
+        void showText(sheet, copy);
+        canvas.setActiveObject(copy);
+        copy.enterEditing();
+        copy.selectAll();
+        return;
+      }
+      if (wasEditing) return; // it ended the writing
+      const { size, colour, lines, letters, align, opacity, underline, strike, bullets } = O.text;
+      const made = new fabric.IText(bullets ? "• " : PLACEHOLDER, {
+        left: at.x, top: at.y, originX: "left", originY: "top", fontSize: size, fill: colour, lineHeight: lines, charSpacing: letters * 10, textAlign: align, opacity: opacity / 100,
+        underline, linethrough: strike, editable: true,
+      });
+      made._fresh = true;
+      setTextFont(sheet, made, current);
+      canvas.add(made);
+      freshStep = undoStack.at(-1) ?? null;
+      canvas.setActiveObject(made);
+      made.enterEditing();
+      if (bullets) made.setSelectionStart(made.setSelectionEnd(2) ?? 2); else made.selectAll();
+    } else if (tool === "highlight" && O.highlight.mode === "box") {
+      const { colour, strength } = O.highlight, box = new fabric.Rect({
+        left: at.x, top: at.y, width: 200, height: 30, originX: "left", originY: "top",
+        fill: seeThrough(colour, strength), stroke: seeThrough(colour, Math.min(100, strength + 15)), strokeWidth: 1,
+      });
+      box._pdeHighlight = true;
+      canvas.add(box);
+      canvas.setActiveObject(box);
+      canvas.requestRenderAll();
+    } else if (tool === "sign") {
+      const signature = readSignature();
+      if (!signature) { void makeSignature(); return; }
+      const obj = await placeSignature(fabric, signature, at, SCENE, pictureUrl);
+      if (sheet.fabric !== canvas) return;
+      canvas.add(obj);
+      canvas.setActiveObject(obj);
+      canvas.requestRenderAll();
+    }
+  }
+
+  /** The marks refer to this address, so it stays valid until the document is closed. */
+  async function pictureUrl(dataUrl: string): Promise<string> {
+    if (!signatureUrls.has(dataUrl)) {
+      const url = URL.createObjectURL(await (await fetch(dataUrl)).blob());
+      imageUrls.push(url);
+      signatureUrls.set(dataUrl, url);
+    }
+    return signatureUrls.get(dataUrl)!;
+  }
+
+  async function makeSignature() {
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    const made = await askSignature();
+    if (!made) return;
+    unselect();
+    let kept = false;
+    try { kept = !!localStorage.getItem("convert-pde-signature"); } catch { /* storage blocked */ }
+    if (!kept) say("Your browser has no room to keep this signature, so it is gone once you close this tab.");
+    drawSide();
+  }
+
+  pictureInput.addEventListener("change", async () => {
+    const file = pictureInput.files?.[0];
+    pictureInput.value = "";
+    if (!file || !state.pages.length) return;
+    const url = URL.createObjectURL(file);
+    imageUrls.push(url);
+    const image = await fabric.FabricImage.fromURL(url).catch(() => null);
+    if (!image?.width) { fail(`“${file.name}” couldn’t be read as a picture.`); return; }
+    let sheet = doc.sheet(currentId);
+    if (!sheet?.fabric) { doc.show(currentId); await doc.work(); sheet = doc.sheet(currentId); }
+    if (!sheet?.fabric) return;
+    // At most half the page, in the middle of what can be seen of it
+    const width = sheet.width * SCENE, height = sheet.height * SCENE, unit = doc.unit(), box = sheet.el.getBoundingClientRect(), view = docEl.getBoundingClientRect();
+    image.scale(Math.min(1, Math.min(width, height) / 2 / Math.max(image.width, image.height)));
+    const h = image.getScaledHeight() / 2 + 10, middle = (Math.max(box.top, view.top) + Math.min(box.bottom, view.bottom)) / 2 - box.top;
+    image.setPositionByOrigin(new fabric.Point(width / 2, Math.max(h, Math.min(height - h, middle / unit))), "center", "center");
+    sheet.fabric.add(image);
+    sheet.fabric.setActiveObject(image);
+    sheet.fabric.requestRenderAll();
+  });
+
+  // ── Tools ──
+  /** Set a page's canvas up for the tool. */
+  function equip({ fabric: canvas }: Sheet) {
+    if (!canvas) return;
+    const { draw, highlight } = O, brush = canvas.freeDrawingBrush;
+    canvas.isDrawingMode = tool === "draw" || tool === "highlight" && highlight.mode === "pen";
+    if (tool === "draw") Object.assign(brush, { width: draw.width, color: draw.colour });
+    else Object.assign(brush, { width: highlight.width, color: seeThrough(highlight.colour, highlight.strength) });
+    canvas.selection = tool === "select" || tool === "picture" || tool === "watermark";
+    canvas.defaultCursor = { redact: "crosshair", shape: "crosshair", highlight: "crosshair", text: "text", comment: "copy", sign: "copy" }[tool as string] ?? "default";
+    // A finger scrolls the document unless the tool needs the drag
+    canvas.allowTouchScrolling = !(canvas.isDrawingMode || tool === "redact" || tool === "shape");
+    canvas.upperCanvasEl.style.touchAction = canvas.allowTouchScrolling ? "manipulation" : "none";
+  }
+  const equipAll = () => { for (const sheet of doc.sheets.values()) equip(sheet); };
+
+  function setTool(next: Tool) {
+    const same = next === tool;
+    sheetOn = phone.matches && same && next !== "picture" ? !sheetOn : true;
+    closeMenu();
+    comments.close();
+    doc.commitAll();
+    if (!same || next === "text") { tool = next; unselect(); }
+    if (panel.several()) panel.clear();
+    fontNote = { text: "" };
+    equipAll();
+    drawSide();
+    for (const sheet of doc.sheets.values()) if (sheet.near) { if (next === "text") ready(sheet); drawLines(sheet); }
+    if (next === "picture") pictureInput.click();
+    if (next === "text") void loadLibrary().catch(() => { /* said where a font is needed */ });
+  }
+
+  // ── Fonts of added and edited text ──
+  let fontNote: { text: string; retry?: () => void } = { text: "" };
+  function note(message: string, retry?: () => void) {
+    if (fontNote.text === message && !retry && !fontNote.retry) return;
+    fontNote = { text: message, retry };
+    if (tool === "text" || chosenText()) drawSide();
+  }
+
+  function fontOf(obj: any): TextFont {
+    const own: PdfFontUse | undefined = obj._pdeFont;
+    if (own && obj.fontFamily === own.css) return { family: own.family, weight: own.weight, italic: own.italic, own };
+    return { family: obj.fontFamily || "Arial", weight: weightOf(obj), italic: obj.fontStyle === "italic" };
+  }
+  const labelOf = ({ family, own }: TextFont) => (own && faces.byCss.get(own.css)?.label) || family;
+  const fontNow = () => { const it = chosenText(); return it ? fontOf(it.obj) : current; };
+
+  /** Give text a font. One of the PDF gives way to its stand-in when it lacks a letter. */
+  function setTextFont(sheet: Sheet, obj: any, font: TextFont, hint = "") {
+    const own = font.own && PdfFaces.has(faces.byCss.get(font.own.css), obj.text) ? font.own : undefined;
+    if (font.own) obj._pdeFont = font.own; else delete obj._pdeFont;
+    obj.set(own ? { fontFamily: own.css, fontWeight: "normal", fontStyle: "normal" }
+      : { fontFamily: font.family, fontWeight: cssWeight(font.weight), fontStyle: font.italic ? "italic" : "normal" });
+    obj.setCoords();
+    sheet.fabric?.requestRenderAll();
+    void showText(sheet, obj, hint);
+  }
+
+  /** Load what a piece of text needs, lay it out again, and say what its font can't do. */
+  async function showText(sheet: Sheet, obj: any, hint = "") {
+    const { family, weight, italic, own } = fontOf(obj), shown: string = obj.text;
+    const isCurrent = () => obj.fontFamily === (own?.css ?? family) && obj.text === shown && chosen()?.obj === obj;
+    if (own) { note(hint); return; }
+    if (obj._pdeFont) {
+      const face = faces.byCss.get(obj._pdeFont.css), lacks = [...new Set(shown.replace(/\s/g, ""))].filter(c => !PdfFaces.has(face, c));
+      hint = `The font in this PDF has no ${lacks.slice(0, 8).join(" ") || "such letters"}, so this text is in ${family} instead.`;
+    }
+    try {
+      let font = findFont(family);
+      if (!font || (font.system && !obj._pdeFont)) { await loadLibrary().catch(() => {}); font = findFont(family); }
+      if (font && !font.system) {
+        const style = nearestStyle(font, weight, italic);
+        await showFont(font, style.weight, style.italic, shown);
+        const lacks = await lackingLetters(font, style.weight, style.italic, shown);
+        if (lacks.length) hint = `${family} has no ${lacks.slice(0, 8).join(" ")}, so another font is used for ${lacks.length === 1 ? "it" : "them"}.`;
+        relayout(sheet, obj, family);
+      }
+    } catch (err: any) {
+      if (isCurrent()) note(`${family} couldn’t be loaded. ${err.message}`, () => void showText(sheet, obj, hint));
+      return;
+    }
+    if (isCurrent()) note(hint);
+  }
+
+  /** Measure text again once its font has arrived. That is no change of its own to undo. */
+  function relayout(sheet: Sheet, obj: any, family: string) {
+    if (obj.fontFamily !== family || !sheet.objects.includes(obj)) return;
+    const clean = sheet.serialise() === sheet.saved;
+    fabric.cache?.clearFontCache(family);
+    obj.initDimensions();
+    obj.set("dirty", true);
+    obj.setCoords();
+    if (clean) doc.settle(sheet, json => keepMarks(sheet.id, json));
+    sheet.fabric.requestRenderAll();
+  }
+
+  /** Use a font for the chosen text and the next one. */
+  function chooseFont(font: TextFont, hint = "") {
+    const it = chosenText();
+    current = font;
+    if (it) setTextFont(it.sheet, it.obj, font, hint); else note(hint);
+    if (!fontList) { keepChange(); drawSide(); }
+  }
+
+  function chooseStyle(weight: number, italic: boolean) {
+    const now = fontNow(), face = now.own && faces.byCss.get(now.own.css), sibling = face && faces.sibling(face, weight, italic, chosenText()?.obj.text ?? "");
+    if (sibling) { chooseFont(useFace(sibling)); return; }
+    const font = findFont(now.family), style = font ? nearestStyle(font, weight, italic) : { weight, italic };
+    const lacks = style.italic !== italic || (style.weight >= 600) !== (weight >= 600);
+    chooseFont({ family: now.family, ...style }, lacks ? `${now.family} has no ${styleName({ weight, italic }).toLowerCase()} style.` : "");
+  }
+
+  /** The fonts of the PDF seen so far, those of this page first. */
+  function facesNow(): FontChoice[] {
+    const here = text.facesOf(pageById(currentId)).filter(f => f.css);
+    return [...here, ...faces.byCss.values()].filter((f, i, all) => all.findIndex(o => o.label === f.label) === i)
+      .map(f => ({ id: `pdf:${f.css}`, family: f.label, category: f.kind, weights: [f.style.weight], italic: f.style.italic, subsets: [] }));
+  }
+
+  let fontList: (FontList & { fresh: boolean; done: (keep: boolean) => void }) | null = null;
+  function openFonts() {
+    const it = chosenText(), was = { font: fontNow(), note: fontNote, current };
+    if (it?.obj.isEditing) it.obj.exitEditing();
+    closeMenu();
+    if (swap.isOpen()) swap.shut();
+    const done = (keep: boolean) => {
+      const list = fontList;
+      if (!list) return;
+      fontList = null;
+      list.close();
+      if (!keep) { current = was.current; if (it) setTextFont(it.sheet, it.obj, was.font); fontNote = was.note; }
+      if (it && it.sheet.fabric) doc.commit(it.sheet);
+      step.replaceChildren();
+      layout();
+      drawSide();
+      options.querySelector<HTMLElement>("[data-do=font]")?.focus({ preventScroll: true });
+    };
+    const list = openFontList(step, {
+      title: "Font", current: () => labelOf(fontNow()), text: () => it?.obj.text ?? "", inPdf: facesNow,
+      style: () => fontNow(), setStyle: chooseStyle,
+      use(font) {
+        if (!font) return;
+        const face = font.id.startsWith("pdf:") && faces.byCss.get(font.id.slice(4)), now = fontNow();
+        chooseFont(face ? useFace(face) : { family: font.family, ...nearestStyle(font, now.weight, now.italic) });
+      },
+      done, save: () => void save("all"),
+    });
+    fontList = { ...list, done, fresh: !it };
+    layout();
+  }
+  function leaveFonts(keep: boolean) { fontList?.done(keep); }
+
+  // ── Replacing the fonts of the whole PDF ──
+  const swap = initFontSwap({
+    place: step, compare: $("pde-compare"),
+    sources: () => sources, pages: () => state.pages, currentId: () => currentId, openSource,
+    redraw: () => { if (state.pages.length) void doc.work(); },
     replace: replaceSources,
-    busy: on => {
+    busy(on) {
       if (on && (saving || opening)) return false;
-      if (on) commitMarks();
-      saving = replacingFonts = on;
-      for (const part of editorSection.querySelectorAll<HTMLElement>(".pde-toolbar, .pde-sidebar-left, .pde-main, .pde-mark")) part.inert = on;
+      if (on) { comments.close(); doc.commitAll(); unselect(); }
+      saving = replacing = on;
+      for (const part of editor.querySelectorAll<HTMLElement>(".mrow, .shelf, .mid")) part.inert = on;
       if (!on) trimDocs();
       return true;
     },
+    cssOf: family => [...faces.byCss.values()].find(f => f.label === family || f.base === family)?.css || family,
+    point: (families, pages) => void point(families, pages),
+    save: () => void save("all"),
+    undo,
+    changed: () => layout(),
   });
+  function openSwap() {
+    leaveFonts(true);
+    closeMenu();
+    comments.close();
+    unselect();
+    panel.toggleSheet(false);
+    if (panel.several()) panel.clear();
+    swap.show();
+    layout();
+    for (const sheet of doc.sheets.values()) if (sheet.near) ready(sheet);
+  }
+
+  /** The wide column for fonts */
+  function layout() {
+    const on = !!fontList || swap.isOpen(), before = editor.classList.contains("step");
+    step.hidden = !on;
+    editor.classList.toggle("step", on);
+    editor.classList.toggle("rep", !fontList && swap.isOpen() && !swap.choosing());
+    editor.classList.toggle("pend", swap.pending());
+    if (on !== before) doc.applyZoom();
+    if (!on && before && state.pages.length) drawSide();
+  }
+
+  /** Outline the text in one of these families: on this page, or the next that has it. */
+  async function point(families: string[], pages: number[]) {
+    const here = position(currentId) + 1, page = state.pages[(pages.find(p => p >= here) ?? pages[0]) - 1];
+    if (!page) return;
+    if (page.id !== currentId) { showPage(page.id); await doc.work(); }
+    const sheet = doc.sheet(page.id);
+    if (!sheet?.view) return;
+    const content = await text.read(sheet.view, page);
+    docEl.querySelectorAll(".points").forEach(el => el.remove());
+    if (!content?._faces) return;
+    const matrix = sceneMatrix(sheet.view, page.rotate), unit = doc.unit(), box = document.createElement("div");
+    let first: { x: number; y: number } | null = null;
+    box.className = "points";
+    for (const item of content.items) {
+      const face = item.str?.trim() && content._faces.get(item.fontName);
+      if (!face || !families.some(f => face.base === f || face.label === f)) continue;
+      const [a, b, c, d, x, y] = item.transform, size = Math.hypot(c, d) || Math.hypot(a, b), [x0, y0] = apply(matrix, x, y), [x1, y1] = apply(matrix, x + a, y + b);
+      const angle = Math.atan2(y1 - y0, x1 - x0), high = size * SCENE;
+      first ??= { x: x0, y: y0 };
+      box.insertAdjacentHTML("beforeend", `<i class="line" style="left:${(x0 + Math.sin(angle) * high * 0.8) * unit}px;top:${(y0 - Math.cos(angle) * high * 0.8) * unit}px;width:${item.width * SCENE * unit}px;height:${high * unit}px;transform:rotate(${angle}rad)"></i>`);
+    }
+    sheet.stamps.before(box);
+    if (first) doc.show(page.id, first);
+    setTimeout(() => box.remove(), 4000);
+  }
 
   /** Swap whole documents under the pages, as one undo step. Edited text on them follows. */
   async function replaceSources(changed: Map<number, Source | number>, message: string) {
@@ -1090,36 +1059,19 @@ export function initPdfEditorTool() {
       if (page === state.pages[i] || !json?.includes('"_pdeEdit"')) continue;
       const view = await (await openSource(page.source)).getPage(page.index + 1);
       await view.getOperatorList(); // brings its fonts
-      const text = await readText(view, page, false);
-      marks.set(page.id, restyleEdits(json, (edit, shown) => textUnder(edit, shown, text, needed)));
+      const content = await text.read(view, page, false);
+      marks.set(page.id, restyleEdits(json, (edit, shown) => text.under(edit, shown, content, needed)));
     }
     await Promise.all(needed.map(({ family, weight, italic }) => {
       const font = findFont(family);
-      return font && showFont(font, weight, italic).catch(() => { /* said when the text is selected */ });
+      return font && showFont(font, weight, italic).catch(() => { /* said when the text is chosen */ });
     }));
     remember();
     state = { ...state, pages, marks };
     dropUnusedSources();
     say(message);
+    doc.sync();
     panel.refresh();
-    fontPreview = null;
-    await renderPage();
-  }
-
-  /** The text that is now where an edit was made. */
-  function textUnder(edit: TextEdit, shown: string, text: any, needed: TextFont[]) {
-    let best: any = null, distance = edit.look.size * 0.6;
-    for (const item of text?.items ?? []) {
-      const d = item.str?.trim() ? Math.hypot(item.transform[4] - edit.x, item.transform[5] - edit.y) : Infinity;
-      if (d < distance) { distance = d; best = item; }
-    }
-    if (!best) return null;
-    const [a, b, c, d, x, y] = best.transform, { own, ...font } = itemFont(best, text), css = own && PdfFaces.has(faces.byCss.get(own.css), shown) ? own.css : "";
-    if (!css) needed.push(font);
-    return {
-      ...font, x, y, width: best.str === edit.str ? best.width : edit.width, size: Math.hypot(c, d) || Math.hypot(a, b),
-      css,
-    };
   }
 
   /** Documents with replaced fonts that no undo step leads to are let go. */
@@ -1132,913 +1084,250 @@ export function initPdfEditorTool() {
     });
   }
 
-  /* ── Width-calibrated font detection via pixel comparison ── */
-  const FONT_CANDIDATES = [
-    // Sans-serif
-    "Arial", "Helvetica", "Verdana", "Tahoma", "Trebuchet MS", "Segoe UI",
-    "Calibri", "Lucida Sans Unicode",
-    // Serif
-    "Times New Roman", "Georgia", "Palatino Linotype", "Garamond",
-    "Book Antiqua", "Cambria",
-    // Monospace
-    "Courier New", "Consolas", "Lucida Console",
-  ];
-
-  /** Binary-search the fontSize where measureText(text).width ≈ targetW */
-  function calibrateFontSize(
-    ctx: CanvasRenderingContext2D, text: string, targetW: number,
-    font: string, bold: boolean, italic: boolean,
-  ): number {
-    const weight = bold ? "bold" : "normal";
-    const style = italic ? "italic" : "normal";
-    let lo = 4, hi = targetW; // fontSize can't exceed targetW for any reasonable text
-    for (let i = 0; i < 16; i++) {
-      const mid = (lo + hi) / 2;
-      ctx.font = `${style} ${weight} ${mid}px "${font}"`;
-      if (ctx.measureText(text).width < targetW) lo = mid; else hi = mid;
-    }
-    return (lo + hi) / 2;
-  }
-
-  /**
-   * Detect font + correct fontSize for an OCR line by:
-   * 1. For each candidate font, calibrate fontSize so rendered width matches source width
-   * 2. Render at calibrated size, compare pixel luminance against source
-   * 3. Return the best-matching font and its calibrated pixel size
-   */
-  // Reusable canvases for font detection — avoids creating DOM elements per line
-  let _fontDetectTmpCanvas: HTMLCanvasElement | null = null;
-  let _fontDetectTmpCtx: CanvasRenderingContext2D | null = null;
-  let _fontDetectCalCanvas: HTMLCanvasElement | null = null;
-  let _fontDetectCalCtx: CanvasRenderingContext2D | null = null;
-
-  function detectFontForLine(
-    srcCanvas: HTMLCanvasElement, text: string,
-    bbox: { x0: number; y0: number; x1: number; y1: number },
-    bold: boolean, italic: boolean, candidates: string[],
-  ): { font: string; fontSizePx: number } {
-    const bw = Math.round(bbox.x1 - bbox.x0);
-    const bh = Math.round(bbox.y1 - bbox.y0);
-    const fallback = { font: "Arial", fontSizePx: bh * 0.92 };
-    if (bw < 10 || bh < 8 || text.length < 2) return fallback;
-
-    // Crop source luminance — use cached _bgImageData when srcCanvas is bgCanvas
-    const srcLum = new Float32Array(bw * bh);
-    const bx = Math.round(bbox.x0);
-    const by = Math.round(bbox.y0);
-    if (srcCanvas === bgCanvas && _bgImageData) {
-      const fullData = _bgImageData.data;
-      const fullW = _bgImageData.width;
-      for (let row = 0; row < bh; row++) {
-        for (let col = 0; col < bw; col++) {
-          const srcIdx = ((by + row) * fullW + (bx + col)) * 4;
-          srcLum[row * bw + col] = fullData[srcIdx] * 0.299 + fullData[srcIdx + 1] * 0.587 + fullData[srcIdx + 2] * 0.114;
-        }
-      }
-    } else {
-      const srcCtx = srcCanvas.getContext("2d")!;
-      const srcData = srcCtx.getImageData(bx, by, bw, bh).data;
-      for (let i = 0; i < bw * bh; i++) {
-        srcLum[i] = srcData[i * 4] * 0.299 + srcData[i * 4 + 1] * 0.587 + srcData[i * 4 + 2] * 0.114;
-      }
-    }
-    let srcMin = 255, srcMax = 0;
-    for (let i = 0; i < srcLum.length; i++) {
-      if (srcLum[i] < srcMin) srcMin = srcLum[i];
-      if (srcLum[i] > srcMax) srcMax = srcLum[i];
-    }
-    const srcRange = srcMax - srcMin || 1;
-
-    // Reuse persistent canvases, resizing only when needed
-    if (!_fontDetectTmpCanvas || !_fontDetectTmpCtx) {
-      _fontDetectTmpCanvas = document.createElement("canvas");
-      _fontDetectTmpCtx = _fontDetectTmpCanvas.getContext("2d")!;
-    }
-    if (_fontDetectTmpCanvas.width !== bw || _fontDetectTmpCanvas.height !== bh) {
-      _fontDetectTmpCanvas.width = bw;
-      _fontDetectTmpCanvas.height = bh;
-    }
-    if (!_fontDetectCalCanvas || !_fontDetectCalCtx) {
-      _fontDetectCalCanvas = document.createElement("canvas");
-      _fontDetectCalCtx = _fontDetectCalCanvas.getContext("2d")!;
-    }
-    const tmpCtx = _fontDetectTmpCtx;
-    const calCtx = _fontDetectCalCtx;
-
-    let bestFont = "Arial";
-    let bestSize = bh * 0.92;
-    let bestScore = Infinity;
-    const weight = bold ? "bold" : "normal";
-    const style = italic ? "italic" : "normal";
-
-    for (const font of candidates) {
-      // Step 1: calibrate fontSize so rendered width matches source width
-      const fontSize = calibrateFontSize(calCtx, text, bw, font, bold, italic);
-
-      // Step 2: render at calibrated size, compare pixels
-      tmpCtx.clearRect(0, 0, bw, bh);
-      tmpCtx.fillStyle = "#ffffff";
-      tmpCtx.fillRect(0, 0, bw, bh);
-      tmpCtx.font = `${style} ${weight} ${fontSize}px "${font}"`;
-      tmpCtx.fillStyle = "#000000";
-      tmpCtx.textBaseline = "top";
-      tmpCtx.fillText(text, 0, 0);
-
-      const tmpData = tmpCtx.getImageData(0, 0, bw, bh).data;
-      let diff = 0;
-      for (let i = 0; i < bw * bh; i++) {
-        const tLum = tmpData[i * 4] * 0.299 + tmpData[i * 4 + 1] * 0.587 + tmpData[i * 4 + 2] * 0.114;
-        const s = (srcLum[i] - srcMin) / srcRange;
-        const t = tLum / 255;
-        diff += (s - t) * (s - t);
-      }
-      if (diff < bestScore) {
-        bestScore = diff;
-        bestFont = font;
-        bestSize = fontSize;
-      }
-    }
-    return { font: bestFont, fontSizePx: bestSize };
-  }
-
-  /** Sample background color for an OCR line by reading pixels around it and from page margins */
-  function sampleOcrBgColor(srcCanvas: HTMLCanvasElement, bbox: { x0: number; y0: number; x1: number; y1: number }): string {
-    const samples: [number, number, number][] = [];
-    const w = bbox.x1 - bbox.x0;
-    const midY = Math.round((bbox.y0 + bbox.y1) / 2);
-
-    // Use cached image data when srcCanvas is bgCanvas, otherwise fall back to getImageData
-    let cachedData: Uint8ClampedArray | null = null;
-    let imgW = srcCanvas.width;
-    let imgH = srcCanvas.height;
-    if (srcCanvas === bgCanvas && _bgImageData) {
-      cachedData = _bgImageData.data;
-      imgW = _bgImageData.width;
-      imgH = _bgImageData.height;
-    } else if (srcCanvas === bgCanvas) {
-      const ctx = srcCanvas.getContext("2d")!;
-      _bgImageData = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height);
-      cachedData = _bgImageData.data;
-      imgW = _bgImageData.width;
-      imgH = _bgImageData.height;
-    }
-
-    const readPixel = cachedData
-      ? (px: number, py: number) => {
-          const idx = (py * imgW + px) * 4;
-          return [cachedData![idx], cachedData![idx + 1], cachedData![idx + 2]] as [number, number, number];
-        }
-      : (px: number, py: number) => {
-          const ctx = srcCanvas.getContext("2d")!;
-          const pd = ctx.getImageData(px, py, 1, 1).data;
-          return [pd[0], pd[1], pd[2]] as [number, number, number];
-        };
-
-    // Sample from 15px above and below the line (far enough to avoid anti-aliased text)
-    for (const sy of [bbox.y0 - 15, bbox.y1 + 15]) {
-      if (sy < 0 || sy >= imgH) continue;
-      for (let i = 0; i < 10; i++) {
-        const sx = Math.round(bbox.x0 + (w * i) / 9);
-        if (sx < 0 || sx >= imgW) continue;
-        const [r, g, b] = readPixel(sx, Math.round(sy));
-        const brightness = r * 0.299 + g * 0.587 + b * 0.114;
-        if (brightness > 200) samples.push([r, g, b]);
-      }
-    }
-    // Sample from left/right page margins at the same Y level as the text
-    for (const sx of [5, 15, srcCanvas.width - 15, srcCanvas.width - 5]) {
-      if (sx < 0 || sx >= imgW) continue;
-      const [r, g, b] = readPixel(sx, midY);
-      const brightness = r * 0.299 + g * 0.587 + b * 0.114;
-      if (brightness > 200) samples.push([r, g, b]);
-    }
-
-    if (samples.length > 0) {
-      // Use the brightest samples (top half) to avoid any residual text influence
-      samples.sort((a, b) => (b[0] + b[1] + b[2]) - (a[0] + a[1] + a[2]));
-      const top = samples.slice(0, Math.max(1, Math.ceil(samples.length / 2)));
-      let tR = 0, tG = 0, tB = 0;
-      for (const [r, g, b] of top) { tR += r; tG += g; tB += b; }
-      const r = Math.round(tR / top.length);
-      const g = Math.round(tG / top.length);
-      const b = Math.round(tB / top.length);
-      return "#" + [r, g, b].map(c => c.toString(16).padStart(2, "0")).join("");
-    }
-    return "#ffffff";
-  }
-
-  /** Scan an OCR line's bbox to find the actual ink boundaries (dark pixel extents) */
-  function findInkBounds(
-    srcCanvas: HTMLCanvasElement,
-    bbox: { x0: number; y0: number; x1: number; y1: number },
-  ): { top: number; bottom: number; left: number; right: number } {
-    const x = Math.max(0, Math.round(bbox.x0));
-    const y = Math.max(0, Math.round(bbox.y0));
-    const w = Math.min(Math.round(bbox.x1 - bbox.x0), srcCanvas.width - x);
-    const h = Math.min(Math.round(bbox.y1 - bbox.y0), srcCanvas.height - y);
-    if (w < 1 || h < 1) return { top: bbox.y0, bottom: bbox.y1, left: bbox.x0, right: bbox.x1 };
-
-    let firstRow = h, lastRow = -1, firstCol = w, lastCol = -1;
-
-    // Use cached image data when srcCanvas is bgCanvas to avoid per-line getImageData
-    if (srcCanvas === bgCanvas && _bgImageData) {
-      const fullData = _bgImageData.data;
-      const fullW = _bgImageData.width;
-      for (let row = 0; row < h; row++) {
-        for (let col = 0; col < w; col++) {
-          const srcIdx = ((y + row) * fullW + (x + col)) * 4;
-          const brightness = fullData[srcIdx] * 0.299 + fullData[srcIdx + 1] * 0.587 + fullData[srcIdx + 2] * 0.114;
-          if (brightness < 128) {
-            if (row < firstRow) firstRow = row;
-            if (row > lastRow) lastRow = row;
-            if (col < firstCol) firstCol = col;
-            if (col > lastCol) lastCol = col;
-          }
-        }
-      }
-    } else {
-      const ctx = srcCanvas.getContext("2d")!;
-      const data = ctx.getImageData(x, y, w, h).data;
-      for (let row = 0; row < h; row++) {
-        for (let col = 0; col < w; col++) {
-          const i = (row * w + col) * 4;
-          const brightness = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
-          if (brightness < 128) {
-            if (row < firstRow) firstRow = row;
-            if (row > lastRow) lastRow = row;
-            if (col < firstCol) firstCol = col;
-            if (col > lastCol) lastCol = col;
-          }
-        }
-      }
-    }
-
-    if (lastRow < 0) return { top: bbox.y0, bottom: bbox.y1, left: bbox.x0, right: bbox.x1 };
+  // ── The tools column ──
+  function textLook(): TextLook {
+    const it = chosenText(), font = fontNow(), shown = { label: labelOf(font), css: font.own?.css ?? font.family, family: font.family, weight: font.weight, italic: font.italic, own: !!font.own };
+    if (!it) return { ...shown, ...O.text };
+    const { obj } = it;
     return {
-      top: y + firstRow,
-      bottom: y + lastRow + 1,
-      left: x + firstCol,
-      right: x + lastCol + 1,
+      ...shown, size: Math.round(obj.fontSize * obj.scaleY), colour: typeof obj.fill === "string" ? obj.fill : "#161618", align: obj.textAlign || "left", opacity: Math.round(obj.opacity * 100),
+      underline: !!obj.underline, strike: !!obj.linethrough, bullets: bulleted(obj.text), lines: Math.round(obj.lineHeight * 100) / 100, letters: Math.round(obj.charSpacing / 10),
+    };
+  }
+  const shapeLook = (obj: any): ShapeLook & { kind: ShapeKind } => ({ kind: obj._pdeShape, colour: obj.stroke, width: obj.strokeWidth, fill: obj.fill || "none" });
+
+  function sideState(): SideState {
+    const obj = chosen()?.obj, kind = kindOf(obj), signature = readSignature();
+    return {
+      tool, kind, opacity: Math.round((obj?.opacity ?? 1) * 100),
+      draw: kind === "draw" ? { ...O.draw, colour: obj.stroke } : O.draw,
+      highlight: kind === "highlight" ? { ...O.highlight, ...readColour(obj.type === "path" ? obj.stroke : obj.fill), mode: obj.type === "path" ? "pen" : "box", width: obj.type === "path" ? obj.strokeWidth : O.highlight.width } : O.highlight,
+      redact: kind === "redact" ? { colour: obj.fill } : O.redact,
+      shape: kind === "shape" ? shapeLook(obj) : O.shape,
+      text: textLook(), note: fontNote.text, retry: !!fontNote.retry,
+      signature: signature ? signatureHtml(signature) : "",
+      stamp: state.stamp, stampProblem: stampProblem(),
+      comments: { title: comments.title(), list: comments.listHtml(), box: comments.boxHtml(), open: comments.isOpen() },
+      undo: undoStack.length > 0, redo: redoStack.length > 0,
     };
   }
 
-  /* ── OCR fallback for image-only pages ── */
-  async function runOcrForPage(pageNum: number, canvas: HTMLCanvasElement, currentZoom: number, pageCount: number) {
-    try {
-      showOcrOverlay(true);
-      updateOcrProgress(0, "Loading OCR engine");
-      const { chooseEngine, recognizeText } = await import("./ocr/index.ts");
-      let lang = "eng";
-      try { lang = localStorage.getItem("convert-ocr-lang") ?? lang; } catch {}
-      const { lines } = await recognizeText(canvas, lang, await chooseEngine(lang, pageCount), (pct, msg) => updateOcrProgress(Math.round(pct / 2), msg));
-      if (lines.length === 0) { showOcrOverlay(false); return; }
-
-      const scale = currentZoom * 1.5; // must match renderPage scale
-      const items: any[] = [];
-      // Pre-cache full page image data to avoid per-line getImageData calls
-      if (!_bgImageData && canvas === bgCanvas) {
-        const ctx = canvas.getContext("2d")!;
-        _bgImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      }
-      updateOcrProgress(50, "Detecting fonts");
-      for (let li = 0; li < lines.length; li++) {
-        const line = lines[li];
-        const lineText = line.text?.trim();
-        if (!lineText) continue;
-        const { x0, y0, x1, y1 } = line.bbox;
-        const lineH = y1 - y0;
-        const lineW = x1 - x0;
-        if (lineH < 4 || lineW < 4) continue;
-
-        // Detect bold/italic from majority vote across words
-        const lineWords: any[] = line.words || [];
-        const boldCount = lineWords.filter((w: any) => w.is_bold).length;
-        const italicCount = lineWords.filter((w: any) => w.is_italic).length;
-        const lineBold = boldCount > lineWords.length / 2;
-        const lineItalic = italicCount > lineWords.length / 2;
-
-        // Find actual ink boundaries for precise cover rect and font matching
-        const inkBounds = findInkBounds(canvas, line.bbox);
-        const inkBbox = { x0: inkBounds.left, y0: inkBounds.top, x1: inkBounds.right, y1: inkBounds.bottom };
-        const inkH = inkBounds.bottom - inkBounds.top;
-        const inkW = inkBounds.right - inkBounds.left;
-
-        // Width-calibrated font detection using tight ink bounds
-        const { font: lineFont, fontSizePx } = lineText.length >= 2 && inkW >= 10 && inkH >= 8
-          ? detectFontForLine(canvas, lineText, inkBbox, lineBold, lineItalic, FONT_CANDIDATES)
-          : { font: "Arial", fontSizePx: inkH * 0.92 };
-        const lineFontPt = fontSizePx / scale;
-
-        // Pre-compute background color from above/below the line (avoids sampling text)
-        const bgColor = sampleOcrBgColor(canvas, line.bbox);
-
-        // Baseline: ink bottom minus ~20% of ink height (descender allowance)
-        const baselinePx = inkBounds.bottom - inkH * 0.2;
-        items.push({
-          str: lineText,
-          transform: [lineFontPt, 0, 0, lineFontPt, inkBounds.left / scale, baselinePx / scale],
-          width: inkW / scale,
-          fontName: "",
-          _ocrBold: lineBold,
-          _ocrItalic: lineItalic,
-          _ocrFontFamily: lineFont,
-          _ocrLineTop: inkBounds.top,
-          _ocrLineBot: inkBounds.bottom,
-          _ocrBgColor: bgColor,
-        });
-        if (li % 5 === 0) updateOcrProgress(50 + Math.round((li / lines.length) * 45), "Detecting fonts");
-      }
-
-      // Identity viewport transform — pdfX * scale = canvasX directly
-      const syntheticTc = { items, styles: {}, _vpTransform: [1, 0, 0, 1, 0, 0] };
-      pageTextContent.set(pageNum, syntheticTc);
-      updateOcrProgress(100, "Done");
-    } catch (err) {
-      console.warn("[PDF Editor] OCR fallback failed:", err);
-    } finally {
-      showOcrOverlay(false);
+  /** A slider that is being dragged stays the same element. */
+  let sliding = false;
+  function drawSide() {
+    if (!state.pages.length || sliding) return;
+    const several = panel.several() && !phone.matches, scroll = toolList.scrollLeft, top = options.scrollTop, was = options.dataset.for;
+    $("pde-tools-title").textContent = several ? `${panel.picked().length} pages chosen` : "Tools";
+    toolList.classList.toggle("two", !several);
+    keepFocus(toolList, () => {
+      toolList.innerHTML = several ? PAGE_ACTS.map(([act, i, name]) => `<li><button type="button" data-act="${act}"${panel.cant(act) ? " disabled" : ""}><span class="ic">${icon(i)}</span>${name}</button></li>`).join("") : toolsHtml(tool);
+    });
+    toolList.scrollLeft = scroll;
+    const on = toolList.querySelector<HTMLElement>(".on");
+    if (on && phone.matches) {
+      const left = on.parentElement!.offsetLeft, right = left + on.offsetWidth;
+      if (right > scroll + toolList.clientWidth - 20 || left < scroll + 76) toolList.scrollLeft = left - toolList.clientWidth / 2 + 34;
     }
+    const side = sideState(), about = several ? "pages" : `${tool}|${side.kind}|${side.comments.open}`;
+    keepFocus(options, () => {
+      options.innerHTML = several ? `<header><h2>Which pages</h2></header><form class="st-key" data-range><input type="text" id="pde-chosen" value="${formatRange(panel.picked().map(p => position(p.id)))}" aria-label="Chosen pages" autocomplete="off"><button type="submit">Choose</button></form>` +
+        '<p class="wrong" role="alert" hidden></p><div class="two-links"><button type="button" class="lk" data-do="every">All pages</button><button type="button" class="lk" data-do="none">Back to the tools</button></div>' : optionsHtml(side);
+    });
+    options.dataset.for = about;
+    options.scrollTop = about === was ? top : 0;
+    options.hidden = phone.matches && (!sheetOn || panel.sheetOpen());
+    editor.classList.toggle("sheetopen", phone.matches && !options.hidden);
+    editor.dataset.tool = tool;
   }
+  phone.addEventListener("change", () => { closeMenu(); comments.close(); if (state.pages.length) { drawSide(); doc.applyZoom(); } });
 
-  /* ── Showing a page ── */
-  /** Counts page changes, so an outdated one can stop early. */
-  let turn = 0;
-  let renderTask: any = null;
-  let renderQueue: Promise<void> = Promise.resolve();
-
-  /** Draw the current page. Calls run one at a time, and only the last one counts. */
-  function renderPage(): Promise<void> {
-    commitMarks();
-    loadedId = 0;
-    const mine = ++turn;
-    renderTask?.cancel();
-    return renderQueue = renderQueue.then(async () => {
-      if (mine === turn) await drawPage(mine);
-    }).catch(err => {
-      if (mine !== turn) return;
-      console.error("[PDF Editor] Page failed:", err);
-      fail(`This page couldn't be shown: ${err?.message || "unknown error"}`);
+  // ── The controls of the options ──
+  /** Another colour. `done` when it is not just passing by in the colour picker */
+  function setColour(name: string, colour: string, done: boolean) {
+    const kind = kindOf(chosen()?.obj);
+    if (name === "stamp") changeStamp({ color: colour });
+    else if (name === "text") { O.text.colour = colour; restyle(obj => obj.set("fill", colour)); }
+    else if (name === "drawn") restyle(obj => obj.set("stroke", colour));
+    else if (name === "shape" || name === "fill") setShape(name === "fill" ? { fill: colour } : { colour });
+    else if (name === "redact") { O.redact.colour = colour; if (kind === "redact") restyle(obj => obj.set("fill", colour)); }
+    else if (name === "highlight") { O.highlight.colour = colour; setHighlight(); }
+    else if (name === "draw") O.draw.colour = colour;
+    equipAll();
+    if (!done) return;
+    keepChange();
+    const menu = editor.querySelector<HTMLElement>(`.mn [data-dots="${name}"]`);
+    if (menu) { menu.outerHTML = dots(name, colour); editor.querySelector<HTMLElement>(`.mn [data-dots="${name}"] [aria-checked=true]`)?.focus(); }
+    drawSide();
+  }
+  function setShape(change: Partial<ShapeLook>) {
+    Object.assign(O.shape, change);
+    restyle(obj => { if (obj._pdeShape) restyleShape(fabric, obj, { ...shapeLook(obj), ...change }); });
+  }
+  function setHighlight() {
+    const { colour, strength } = O.highlight;
+    restyle(obj => {
+      if (!obj._pdeHighlight) return;
+      if (obj.type === "path") obj.set("stroke", seeThrough(colour, strength));
+      else obj.set({ fill: seeThrough(colour, strength), stroke: seeThrough(colour, Math.min(100, strength + 15)) });
     });
   }
 
-  function showPage(id: number) {
-    if (!pageById(id)) return;
-    commitMarks();
-    currentId = id;
-    void renderPage();
-    panel.showCurrent();
+  const slides: Record<string, (value: number) => void> = {
+    draw: value => { O.draw.width = value; settings.pdfBrush = value; },
+    shape: width => setShape({ width }),
+    strength: value => { O.highlight.strength = value; const it = chosen(); if (it?.obj._pdeHighlight) O.highlight.colour = readColour(it.obj.type === "path" ? it.obj.stroke : it.obj.fill).colour; setHighlight(); },
+    marker: value => { O.highlight.width = value; restyle(obj => { if (obj._pdeHighlight && obj.type === "path") { const middle = obj.getCenterPoint(); obj.set("strokeWidth", value); obj.setPositionByOrigin(middle, "center", "center"); } }); },
+    opacity: value => { if (chosen()) restyle(obj => { if (!obj._pdeRedact) obj.set("opacity", value / 100); }); else O.text.opacity = value; },
+    lines: value => { O.text.lines = value; restyle(obj => { if (isText(obj)) obj.set("lineHeight", value); }); },
+    letters: value => { O.text.letters = value; restyle(obj => { if (isText(obj)) obj.set("charSpacing", value * 10); }); },
+    "stamp-size": size => changeStamp({ size }),
+    "stamp-opacity": value => changeStamp({ opacity: value / 100 }),
+  };
+
+  function setSize(size: number) {
+    if (!(size > 0)) return;
+    size = Math.min(400, Math.max(4, Math.round(size)));
+    O.text.size = size;
+    if (chosenText()) restyle(obj => obj.set("fontSize", size / obj.scaleY)); else settings.pdfFont = size;
   }
 
-  function step(by: number) {
-    const next = state.pages[state.pages.findIndex(p => p.id === currentId) + by];
-    if (next) showPage(next.id);
+  function addBullets(obj: any) {
+    const lines: string[] = obj.text.split("\n"), cursor = obj.selectionStart;
+    let at = 0, moved = 0;
+    const next = lines.map(line => {
+      const has = line.startsWith("•");
+      if (!has && at <= cursor) moved += 2;
+      at += line.length + 1;
+      return has ? line : `• ${line}`;
+    }).join("\n");
+    if (next === obj.text) return;
+    obj.set("text", next);
+    if (!obj.isEditing) return;
+    obj.hiddenTextarea.value = next;
+    obj.selectionStart = obj.selectionEnd = cursor + moved;
+    obj._updateTextarea();
   }
 
-  async function drawPage(mine: number) {
-    const page = pageById(currentId);
-    if (!page || !fabricCanvas) return;
-    updatePageInfo();
-    const view = await (await openSource(page.source)).getPage(page.index + 1);
-    if (mine !== turn) return;
-    if (currentView && currentView !== view) currentView.cleanup();
-    currentView = view;
-    scene = sceneMatrix(view, page.rotate);
-    const base = view.getViewport({ scale: SCENE, rotation: (view.rotate + page.rotate) % 360 }); // 1.5 base for quality
-    if (fitWidth) {
-      const { paddingLeft, paddingRight } = getComputedStyle(canvasWrap);
-      zoom = Math.min(1, Math.max(50, canvasWrap.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight)) / base.width);
-    }
-    pixels = phone.matches ? Math.max(1, zoom, Math.min(2, zoom * devicePixelRatio)) : zoom;
-    const vp = base.clone({ scale: pixels * SCENE });
-    updatePageInfo();
-
-    // Size canvases
-    const w = Math.round(base.width * zoom);
-    const h = Math.round(base.height * zoom);
-    _bgImageData = null;
-    fabricCanvas.clear();
-    bgCanvas.width = Math.round(vp.width);
-    bgCanvas.height = Math.round(vp.height);
-    bgCanvas.style.width = `${w}px`;
-    bgCanvas.style.height = `${h}px`;
-    fabricCanvas.setDimensions({ width: w, height: h });
-    // Marks keep the same coordinates at every zoom level
-    fabricCanvas.setZoom(zoom);
-    updateStamp();
-
-    // Render PDF page to background canvas
-    const ctx = bgCanvas.getContext("2d")!;
-    const preview = fontPreview && await fontPreview(page);
-    if (mine !== turn) return;
-    shownPreview = !!preview;
-    renderTask = (preview || view).render({ canvas: bgCanvas, canvasContext: ctx, viewport: vp });
-    await renderTask.promise;
-    renderTask = null;
-    if (mine !== turn) return;
-
-    await showMarks(mine);
-    if (mine !== turn) return;
-    const known = pageTextContent.get(page.id);
-    if (known && (known._rotate !== page.rotate || known._source !== page.source)) pageTextContent.delete(page.id);
-    await readText(view, page);
-    if (mine !== turn) return;
-    if (activePdeTool === "text") await recognizeText(page);
+  function textButton(what: string) {
+    const it = chosenText(), now = textLook();
+    if (what === "bigger" || what === "smaller") setSize(now.size + (what === "bigger" ? 1 : -1));
+    else if (what === "bold") return chooseStyle(now.weight >= 600 ? 400 : 700, now.italic);
+    else if (what === "italic") return chooseStyle(now.weight, !now.italic);
+    else if (what === "underline" || what === "strike") {
+      O.text[what] = !now[what];
+      restyle(obj => obj.set(what === "strike" ? "linethrough" : what, !now[what]));
+    } else if (what === "bullets") {
+      if (!it) O.text.bullets = !now.bullets;
+      else restyle(obj => {
+        obj._bullets = !now.bullets;
+        if (obj._bullets) addBullets(obj);
+        else { obj.set("text", obj.text.split("\n").map((l: string) => l.replace(/^• ?/, "")).join("\n")); if (obj.isEditing) { obj.hiddenTextarea.value = obj.text; obj.selectionStart = obj.selectionEnd = obj.text.length; obj._updateTextarea(); } }
+      });
+    } else { O.text.align = what; restyle(obj => obj.set("textAlign", what)); }
+    keepChange();
+    drawSide();
   }
 
-  /** Put the current page's marks on the canvas. */
-  async function showMarks(mine: number) {
-    const page = pageById(currentId)!, json = state.marks.get(page.id);
-    const objects = await loadMarks(fabricModule, json, currentView, page.rotate);
-    if (mine !== turn) return;
-    fabricCanvas.clear();
-    if (objects.length) fabricCanvas.add(...objects);
-    fabricCanvas.renderAll();
-    loadedId = page.id;
-    savedMarks = serializeFabricState();
+  async function matchText() {
+    const it = chosenText(), page = it && pageById(it.sheet.id);
+    if (!it || !page) return;
+    await text.read(it.sheet.view, page);
+    const found = await text.nearest(it.sheet, page, it.obj.left, it.obj.top);
+    if (!found) { note("There is no text on this page to match."); return; }
+    restyle(obj => obj.set({ fontSize: found.fontSize / obj.scaleY, fill: found.color }));
+    O.text.size = Math.round(found.fontSize);
+    O.text.colour = found.color;
+    chooseFont(found.font);
   }
 
-  function updatePageInfo() {
-    const at = state.pages.findIndex(p => p.id === currentId), total = state.pages.length;
-    pageInfo.textContent = `Page ${at + 1} / ${total}`;
-    prevBtn.disabled = at <= 0;
-    nextBtn.disabled = at >= total - 1;
-    zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-    updateStamp();
+  function popMenu(button: HTMLElement, html: string, className: string, onClick?: (what: string) => boolean | void) {
+    const top = button.getBoundingClientRect().bottom - editor.getBoundingClientRect().top + 8;
+    openMenu(editor, html, { className, opener: button, style: phone.matches ? "" : `top:${top}px`, onClick });
   }
 
-  /** The page's own text, if it has any. */
-  async function readText(view: any, page: Page, keep = true) {
-    let text = keep && pageTextContent.get(page.id);
-    if (text) return text;
-    try {
-      text = await view.getTextContent();
-    } catch { return undefined; /* non-critical */ }
-    if (!text.items?.some((it: any) => it.str?.trim())) return undefined;
-    text._faces = await faces.of(view, text);
-    text._vpTransform = view.getViewport({ scale: 1, rotation: (view.rotate + page.rotate) % 360 }).transform;
-    text._rotate = page.rotate;
-    text._source = page.source;
-    if (keep) pageTextContent.set(page.id, text);
-    return text;
-  }
+  // ── Clicks and keys ──
+  const DO: Record<string, (button: HTMLElement) => void> = {
+    undo, redo, hush: () => fail(""),
+    in: () => doc.setZoom(Math.min(3, (Math.floor(doc.zoom() * 4 + 0.001) + 1) / 4)),
+    out: () => doc.setZoom(Math.max(Math.min(doc.zoom(), 0.25), (Math.ceil(doc.zoom() * 4 - 0.001) - 1) / 4)),
+    prev: () => showPage(state.pages[position(currentId) - 1]?.id), next: () => showPage(state.pages[position(currentId) + 1]?.id),
+    full: () => void (document.fullscreenElement ? document.exitFullscreen() : root.requestFullscreen()),
+    save: () => void save("all"),
+    file: button => panel.fileMenu(button), "add-menu": button => panel.addMenu(button), "add-pdf": () => { addPlace = "end"; addInput.click(); },
+    pages: () => { closeMenu(); comments.close(); panel.toggleSheet(true); drawSide(); }, shut: () => { panel.toggleSheet(false); drawSide(); },
+    every: () => panel.chooseAll(), none: () => { panel.clear(); docEl.focus({ preventScroll: true }); },
+    sheet: () => { comments.close(); sheetOn = false; drawSide(); },
+    delete: () => { removeChosen(); docEl.focus({ preventScroll: true }); },
+    signature: () => void makeSignature(),
+    forget: () => { settings.pdfSignature = ""; say("Your signature is deleted from this browser."); drawSide(); },
+    picture: () => pictureInput.click(),
+    font: openFonts, fonts: openSwap, match: () => void matchText(), retry: () => { const { retry } = fontNote; note(""); retry?.(); },
+    unstamp: () => { setStamp(null); drawSide(); }, slant: () => { changeStamp({ diagonal: !(state.stamp?.diagonal ?? true) }); drawSide(); },
+    weight: button => popMenu(button, weightMenuHtml(textLook()), "weights", what => { const now = fontNow(); if (what === "italic") chooseStyle(now.weight, !now.italic); else chooseStyle(Number(what), now.italic); }),
+    colour: button => popMenu(button, colourMenuHtml(textLook()), "small", () => false),
+    spacing: button => popMenu(button, spacingMenuHtml(textLook()), "small", () => false),
+  };
+  root.addEventListener("click", e => {
+    const target = (e.target as HTMLElement).closest<HTMLElement>("button");
+    if (!target || (target as HTMLButtonElement).disabled) return;
+    const { do: act, tool: next, act: pageAct, colour, shape, marker, text: style, goto, uncomment, page } = target.dataset;
+    if (act) DO[act]?.(target);
+    else if (next) setTool(next as Tool);
+    else if (pageAct && toolList.contains(target)) panel.act(pageAct as PageAct);
+    else if (colour) setColour(target.closest<HTMLElement>("[data-dots]")!.dataset.dots!, colour, true);
+    else if (shape) { O.shape.kind = shape as ShapeKind; unselect(); drawSide(); }
+    else if (marker) { O.highlight.mode = marker as "pen"; unselect(); equipAll(); drawSide(); }
+    else if (style) textButton(style);
+    else if (goto) comments.openNote(Number(page), Number(goto), true);
+    else if (uncomment) comments.remove(Number(page), Number(uncomment));
+    else if (target.dataset.comment) { if (options.contains(target)) comments.clicked(e); }
+  });
 
-  /** Pages (and rotations) that OCR has already looked at. */
-  const recognized = new Set<string>();
+  editor.addEventListener("input", e => {
+    const input = e.target as HTMLInputElement, { slide, stamp } = input.dataset;
+    if (slide) { sliding = true; showSlide(input); slides[slide]?.(Number(input.value)); equipAll(); }
+    else if (input.type === "color") setColour(input.closest<HTMLElement>("[data-dots]")!.dataset.dots!, input.value, false);
+    else if (stamp) { changeStamp({ [stamp]: input.value }); }
+    else if (input.dataset.size !== undefined) { if (Number(input.value) >= 4) setSize(Number(input.value)); }
+    else if (options.contains(input)) comments.typed(e);
+  });
+  editor.addEventListener("change", e => {
+    const input = e.target as HTMLInputElement;
+    if (input.dataset.slide) { sliding = false; keepChange(); drawSide(); }
+    else if (input.type === "color") setColour(input.closest<HTMLElement>("[data-dots]")!.dataset.dots!, input.value, true);
+    else if (input.dataset.size !== undefined) { setSize(Number(input.value)); keepChange(); drawSide(); }
+    else if (input.dataset.stamp) drawSide();
+  });
+  options.addEventListener("submit", e => {
+    e.preventDefault();
+    const wrong = options.querySelector<HTMLElement>(".wrong")!, problem = panel.chooseRange(options.querySelector("input")!.value);
+    if (problem) { wrong.textContent = problem; wrong.hidden = false; }
+  });
+  radioKeys(editor);
 
-  /** Read the text of a scanned page, so it can be edited. */
-  async function recognizeText(page: Page) {
-    const key = `${page.id}|${page.rotate}`;
-    if (pageTextContent.has(page.id) || recognized.has(key) || sources[page.source].blank) return;
-    recognized.add(key);
-    await runOcrForPage(page.id, bgCanvas, pixels, sources[page.source].pages.length);
-    const text = pageTextContent.get(page.id);
-    if (text) Object.assign(text, { _zoom: pixels, _rotate: page.rotate, _source: page.source });
-  }
-
-  /** The text tool needs to know where the page's text is. */
-  function findText() {
-    renderQueue = renderQueue.then(async () => {
-      const page = pageById(currentId);
-      if (page && loadedId === page.id) await recognizeText(page);
-    }).catch(err => console.warn("[PDF Editor] Text recognition failed:", err));
-    return renderQueue;
-  }
-
-  /* ── Undo/Redo ── */
-  function serializeFabricState(): string {
-    const objects = fabricCanvas.getObjects();
-    return marksToJson(objects, objects.length ? fabricCanvas.toObject().objects : [], pageById(loadedId)?.rotate ?? 0);
-  }
-
-  /** Remember the state as it is, before something changes. */
-  function remember() {
-    undoStack.push({ ...state, at: currentId });
-    if (undoStack.length > 50) undoStack.shift();
-    redoStack = [];
-    updateUndoRedoButtons();
-  }
-
-  /** Save the canvas to the state. A difference becomes an undo step. */
-  function commitMarks() {
-    if (!loadedId || holdHistory || redactDragRect) return;
-    const json = serializeFabricState();
-    if (json === savedMarks) return;
-    remember();
-    keepMarks(loadedId, json);
-    savedMarks = json;
-    panel.refresh();
-  }
-
-  function updateUndoRedoButtons() {
-    undoBtn.disabled = undoStack.length <= 0;
-    redoBtn.disabled = redoStack.length <= 0;
-  }
-
-  /** Go one step back or forward, and to the page where it happened. */
-  async function restore(from: typeof undoStack, to: typeof undoStack) {
-    const next = from.pop();
-    if (!next || replacingFonts) { if (next) from.push(next); return; }
-    const { at, ...restored } = next;
-    to.push({ ...state, at });
-    const before = pageById(currentId);
-    loadedId = 0;
-    state = restored;
-    stampedAt = 0;
-    if (pageById(at)) currentId = at;
-    else if (!pageById(currentId)) currentId = state.pages[0].id;
-    updateUndoRedoButtons();
-    panel.refresh();
-    panel.showCurrent();
-    const page = pageById(currentId)!;
-    fontPanel.pagesChanged();
-    if (before?.id === page.id && before.source === page.source && before.rotate === page.rotate && !renderTask) {
-      const mine = ++turn;
-      renderQueue = renderQueue.then(() => mine === turn ? showMarks(mine) : undefined).catch(err => console.error("[PDF Editor] Undo failed:", err));
-      updatePageInfo();
-      await renderQueue;
-    } else await renderPage();
-  }
-
-  undoBtn.addEventListener("click", () => { commitMarks(); void restore(undoStack, redoStack); });
-  redoBtn.addEventListener("click", () => { commitMarks(); void restore(redoStack, undoStack); });
-
-  // Color, font, size and similar changes to the selected object
-  const commitSoon = () => setTimeout(commitMarks);
-  document.querySelector(".pde-sidebar-right")!.addEventListener("change", commitSoon);
-  document.querySelector(".pde-sidebar-right")!.addEventListener("click", commitSoon);
-
-  /* ── Delete selected ── */
-  deleteBtn.addEventListener("click", () => {
-    const active = fabricCanvas?.getActiveObjects();
-    if (active?.length) {
-      active.forEach((obj: any) => fabricCanvas.remove(obj));
-      fabricCanvas.discardActiveObject();
-      fabricCanvas.renderAll();
+  const typing = (target: EventTarget | null) => (target as HTMLElement | null)?.closest?.("input:not([type=range]):not([type=color]), textarea:not([data-fabric]), select, [contenteditable]");
+  window.addEventListener("keydown", e => {
+    if (root.classList.contains("hidden") || !state.pages.length || opening || e.defaultPrevented || document.querySelector(".pop")) return;
+    const target = e.target as HTMLElement, key = e.key.toLowerCase();
+    if (target !== document.body && !root.contains(target) && !target.matches("[data-fabric]")) return; // settings and the menu of the site
+    if ((e.ctrlKey || e.metaKey) && key === "s") { e.preventDefault(); void save("all"); return; }
+    if (typing(target) || replacing) return;
+    if ((e.ctrlKey || e.metaKey) && (key === "z" || key === "y")) {
+      e.preventDefault();
+      if (key === "y" || e.shiftKey) redo(); else undo();
+    } else if (key === "delete" || key === "backspace") {
+      const it = chosen();
+      if (!it || it.obj.isEditing) return;
+      e.preventDefault();
+      removeChosen();
+    } else if (target === docEl && !e.ctrlKey && (key === "pagedown" || key === "pageup")) {
+      e.preventDefault();
+      DO[key === "pagedown" ? "next" : "prev"](docEl);
     }
   });
 
-  // Keyboard delete
-  window.addEventListener("keydown", (e) => {
-    if (!fabricCanvas || opening || replacingFonts || pdfEditorPage.classList.contains("hidden")) return;
-    // Typing in a field; Fabric's own hidden one is not in the editor's markup
-    if ((e.target as HTMLElement).closest?.("#pdf-editor-page input:not([type=range]):not([type=color]):not([type=checkbox])")) return;
-    if (e.key === "Delete" || e.key === "Backspace") {
-      // Don't delete while editing text
-      const active = fabricCanvas.getActiveObject();
-      if (active?.isEditing) return;
-      const objs = fabricCanvas.getActiveObjects();
-      if (objs?.length) {
-        e.preventDefault();
-        objs.forEach((obj: any) => fabricCanvas.remove(obj));
-        fabricCanvas.discardActiveObject();
-        fabricCanvas.renderAll();
-      }
-    }
-    // Ctrl+Z / Ctrl+Y
-    if (e.ctrlKey && e.key === "z") { e.preventDefault(); undoBtn.click(); }
-    if (e.ctrlKey && e.key === "y") { e.preventDefault(); redoBtn.click(); }
-  });
-
-  /* ── Highlight pen brush helper ── */
-  function applyHighlightPenBrush() {
-    if (!fabricCanvas) return;
-    if (!fabricCanvas.freeDrawingBrush && fabricModule) {
-      const PencilBrush = fabricModule.PencilBrush || (fabricModule as any).default?.PencilBrush;
-      if (PencilBrush) fabricCanvas.freeDrawingBrush = new PencilBrush(fabricCanvas);
-    }
-    if (fabricCanvas.freeDrawingBrush) {
-      const hex = hlColorInput.value;
-      const rr = parseInt(hex.slice(1, 3), 16);
-      const gg = parseInt(hex.slice(3, 5), 16);
-      const bb = parseInt(hex.slice(5, 7), 16);
-      const alpha = parseInt(hlStrengthInput.value) / 100;
-      fabricCanvas.freeDrawingBrush.width = parseInt(hlPenSizeInput.value) || 16;
-      fabricCanvas.freeDrawingBrush.color = `rgba(${rr}, ${gg}, ${bb}, ${alpha})`;
-    }
-  }
-
-  /* ── Tool switching ── */
-  /** Set the canvas up for the active tool. */
-  function applyTool() {
-    const tool = activePdeTool;
-    if (!fabricCanvas) return;
-    if (tool === "draw") {
-      // Ensure brush exists before enabling drawing mode
-      if (!fabricCanvas.freeDrawingBrush && fabricModule) {
-        const PencilBrush = fabricModule.PencilBrush || (fabricModule as any).default?.PencilBrush;
-        if (PencilBrush) fabricCanvas.freeDrawingBrush = new PencilBrush(fabricCanvas);
-      }
-      if (fabricCanvas.freeDrawingBrush) {
-        fabricCanvas.freeDrawingBrush.width = parseInt(brushInput.value) || 3;
-        fabricCanvas.freeDrawingBrush.color = colorInput.value;
-      }
-      fabricCanvas.isDrawingMode = true;
-    } else if (tool === "highlight" && hlMode === "pen") {
-      applyHighlightPenBrush();
-      fabricCanvas.isDrawingMode = true;
-    } else {
-      fabricCanvas.isDrawingMode = false;
-    }
-    if (tool === "select") {
-      fabricCanvas.selection = true;
-    }
-    if (tool === "redact") {
-      fabricCanvas.defaultCursor = "crosshair";
-      fabricCanvas.selection = false;
-    } else {
-      fabricCanvas.defaultCursor = "default";
-    }
-  }
-
-  const toolBtns = document.querySelectorAll<HTMLButtonElement>(".pde-tool-btn[data-pde-tool]");
-  for (const btn of toolBtns) {
-    btn.addEventListener("click", () => {
-      const tool = btn.dataset.pdeTool as PdeTool;
-      activePdeTool = tool;
-      toolBtns.forEach(b => b.classList.toggle("active", b === btn));
-
-      // Update properties panel visibility
-      updatePropsPanel();
-
-      applyTool();
-
-      if (tool === "image") {
-        imgInput.click();
-      }
-      if (tool === "text") {
-        void findText();
-        void loadLibrary().catch(() => { /* said where a font is needed */ });
-      }
-    });
-  }
-
-  /* ── Highlight mode toggle (Pen / Box) ── */
-  function setHlMode(mode: HlMode) {
-    hlMode = mode;
-    hlModePenBtn.classList.toggle("active", mode === "pen");
-    hlModeBoxBtn.classList.toggle("active", mode === "box");
-    updatePropsPanel();
-    if (fabricCanvas && activePdeTool === "highlight") {
-      if (mode === "pen") {
-        applyHighlightPenBrush();
-        fabricCanvas.isDrawingMode = true;
-      } else {
-        fabricCanvas.isDrawingMode = false;
-      }
-    }
-  }
-  hlModePenBtn.addEventListener("click", () => setHlMode("pen"));
-  hlModeBoxBtn.addEventListener("click", () => setHlMode("box"));
-
-  /* ── Tool options ── */
-  colorInput.addEventListener("input", () => {
-    colorHex.textContent = colorInput.value;
-    if (fabricCanvas?.freeDrawingBrush && fabricCanvas.isDrawingMode) {
-      fabricCanvas.freeDrawingBrush.color = colorInput.value;
-    }
-    const obj = fabricCanvas?.getActiveObject();
-    if (!obj) return;
-    if (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text") {
-      obj.set("fill", colorInput.value);
-      fabricCanvas.renderAll();
-    } else if (obj.type === "rect") {
-      obj.set("fill", colorInput.value);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  brushInput.addEventListener("input", () => {
-    brushLabel.textContent = `${brushInput.value}px`;
-    if (fabricCanvas?.freeDrawingBrush && fabricCanvas.isDrawingMode) {
-      fabricCanvas.freeDrawingBrush.width = parseInt(brushInput.value) || 3;
-    }
-  });
-
-  // Font size
-  fontInput.addEventListener("input", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      obj.set("fontSize", parseInt(fontInput.value) || 16);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  boldBtn.addEventListener("click", () => chooseStyle(current.weight >= 600 ? 400 : 700, current.italic));
-  italicBtn.addEventListener("click", () => chooseStyle(current.weight, !current.italic));
-  weightSelect.addEventListener("change", () => chooseStyle(Number(weightSelect.value), current.italic));
-
-  // Spacing
-  for (const [input, set] of [
-    [lineSpacingInput, (value: number) => ({ lineHeight: Math.min(4, Math.max(0.5, value || 1.16)) })],
-    [letterSpacingInput, (value: number) => ({ charSpacing: Math.min(100, Math.max(-20, value || 0)) * 10 })],
-  ] as const) input.addEventListener("input", () => {
-    const obj = activeText();
-    if (!obj) return;
-    obj.set(set(Number(input.value)));
-    obj.setCoords();
-    fabricCanvas.requestRenderAll();
-  });
-
-  // Underline
-  underlineBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      obj.set("underline", !obj.underline);
-      underlineBtn.classList.toggle("active", !!obj.underline);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  // Strikethrough
-  strikeBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      obj.set("linethrough", !obj.linethrough);
-      strikeBtn.classList.toggle("active", !!obj.linethrough);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  // Bullet toggle
-  bulletBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-      // Toggle bullets on existing selected text
-      if (bulletedObjects.has(obj)) {
-        // Remove bullets
-        bulletedObjects.delete(obj);
-        const lines = (obj.text as string).split("\n");
-        const cleaned = lines.map((l: string) => l.startsWith("• ") ? l.slice(2) : l === "•" ? "" : l);
-        obj.set("text", cleaned.join("\n"));
-        bulletBtn.classList.remove("active");
-      } else {
-        // Add bullets
-        bulletedObjects.add(obj);
-        const lines = (obj.text as string).split("\n");
-        const bulleted = lines.map((l: string) => l.startsWith("• ") ? l : "• " + l);
-        obj.set("text", bulleted.join("\n"));
-        bulletBtn.classList.add("active");
-      }
-      fabricCanvas.renderAll();
-    } else {
-      // No text selected — toggle bullet mode for next new text
-      bulletModeActive = !bulletModeActive;
-      bulletBtn.classList.toggle("active", bulletModeActive);
-    }
-  });
-
-  // Alignment
-  for (const btn of alignBtns) {
-    btn.addEventListener("click", () => {
-      const obj = fabricCanvas?.getActiveObject();
-      if (obj && (obj.type === "i-text" || obj.type === "textbox" || obj.type === "text")) {
-        obj.set("textAlign", btn.dataset.pdeAlign!);
-        alignBtns.forEach(b => b.classList.toggle("active", b === btn));
-        fabricCanvas.renderAll();
-      }
-    });
-  }
-
-  // Match surrounding text
-  matchTextBtn.addEventListener("click", () => {
-    const obj = fabricCanvas?.getActiveObject();
-    if (!obj || (obj.type !== "i-text" && obj.type !== "textbox" && obj.type !== "text")) return;
-
-    // Use the object's position to find the nearest PDF text
-    const detected = detectNearestFont(obj.left ?? 0, obj.top ?? 0);
-    if (!detected) return;
-
-    obj.set({ fontSize: detected.fontSize, fill: detected.color });
-    fontInput.value = String(Math.round(detected.fontSize));
-    colorInput.value = detected.color;
-    colorHex.textContent = detected.color;
-    chooseFont(detected.font);
-
-    fabricCanvas.renderAll();
-    commitMarks();
-  });
-
-  // Redact color
-  redactColorInput.addEventListener("input", () => {
-    redactColorHex.textContent = redactColorInput.value;
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && obj._pdeRedact) {
-      obj.set("fill", redactColorInput.value);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  // Highlight color
-  hlColorInput.addEventListener("input", () => {
-    hlColorHex.textContent = hlColorInput.value;
-    // Update highlighter pen brush color if active
-    if (activePdeTool === "highlight" && hlMode === "pen" && fabricCanvas?.freeDrawingBrush) {
-      const hex = hlColorInput.value;
-      const rr = parseInt(hex.slice(1, 3), 16);
-      const gg = parseInt(hex.slice(3, 5), 16);
-      const bb = parseInt(hex.slice(5, 7), 16);
-      const alpha = parseInt(hlStrengthInput.value) / 100;
-      fabricCanvas.freeDrawingBrush.color = `rgba(${rr}, ${gg}, ${bb}, ${alpha})`;
-    }
-    // Update selected highlight rect fill
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && obj.type === "rect" && !obj._pdeRedact && activePdeTool === "highlight") {
-      const hex = hlColorInput.value;
-      const rr = parseInt(hex.slice(1, 3), 16);
-      const gg = parseInt(hex.slice(3, 5), 16);
-      const bb = parseInt(hex.slice(5, 7), 16);
-      const alpha = parseInt(hlStrengthInput.value) / 100;
-      obj.set("fill", `rgba(${rr}, ${gg}, ${bb}, ${alpha})`);
-      obj.set("stroke", `rgba(${rr}, ${gg}, ${bb}, ${Math.min(alpha + 0.15, 1)})`);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  // Highlight strength
-  hlStrengthInput.addEventListener("input", () => {
-    hlStrengthLabel.textContent = `${hlStrengthInput.value}%`;
-    // Update highlighter pen brush opacity if active
-    if (activePdeTool === "highlight" && hlMode === "pen" && fabricCanvas?.freeDrawingBrush) {
-      const hex = hlColorInput.value;
-      const rr = parseInt(hex.slice(1, 3), 16);
-      const gg = parseInt(hex.slice(3, 5), 16);
-      const bb = parseInt(hex.slice(5, 7), 16);
-      const alpha = parseInt(hlStrengthInput.value) / 100;
-      fabricCanvas.freeDrawingBrush.color = `rgba(${rr}, ${gg}, ${bb}, ${alpha})`;
-    }
-    // Update selected highlight rect
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && obj.type === "rect" && !obj._pdeRedact && activePdeTool === "highlight") {
-      const hex = hlColorInput.value;
-      const rr = parseInt(hex.slice(1, 3), 16);
-      const gg = parseInt(hex.slice(3, 5), 16);
-      const bb = parseInt(hex.slice(5, 7), 16);
-      const alpha = parseInt(hlStrengthInput.value) / 100;
-      obj.set("fill", `rgba(${rr}, ${gg}, ${bb}, ${alpha})`);
-      obj.set("stroke", `rgba(${rr}, ${gg}, ${bb}, ${Math.min(alpha + 0.15, 1)})`);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  // Highlight pen size
-  hlPenSizeInput.addEventListener("input", () => {
-    hlPenSizeLabel.textContent = `${hlPenSizeInput.value}px`;
-    if (activePdeTool === "highlight" && hlMode === "pen" && fabricCanvas?.freeDrawingBrush) {
-      fabricCanvas.freeDrawingBrush.width = parseInt(hlPenSizeInput.value) || 16;
-    }
-  });
-
-  // Opacity
-  opacityInput.addEventListener("input", () => {
-    opacityLabel.textContent = `${opacityInput.value}%`;
-    const obj = fabricCanvas?.getActiveObject();
-    if (obj && !obj._pdeRedact) {
-      obj.set("opacity", parseInt(opacityInput.value) / 100);
-      fabricCanvas.renderAll();
-    }
-  });
-
-  /* ── Page navigation ── */
-  prevBtn.addEventListener("click", () => {
-    step(-1);
-  });
-  nextBtn.addEventListener("click", () => {
-    step(1);
-  });
-
-  /* ── Zoom ── */
-  zoomInBtn.addEventListener("click", () => {
-    fitWidth = false;
-    zoom = Math.min(3, (Math.floor(zoom * 4) + 1) / 4);
-    void renderPage();
-  });
-  zoomOutBtn.addEventListener("click", () => {
-    fitWidth = false;
-    zoom = Math.max(Math.min(zoom, 0.25), (Math.ceil(zoom * 4) - 1) / 4);
-    void renderPage();
-  });
-
-  /* ── Fullscreen ── */
-  fullscreenBtn.addEventListener("click", () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen();
-    } else {
-      pdfEditorPage.requestFullscreen();
-    }
-  });
-  document.addEventListener("fullscreenchange", () => {
-    if (!state.pages.length) return;
-    const isFs = document.fullscreenElement === pdfEditorPage;
-    fsEnterIcon.classList.toggle("hidden", isFs);
-    fsExitIcon.classList.toggle("hidden", !isFs);
-    fullscreenBtn.title = isFs ? "Exit Fullscreen" : "Fullscreen";
-    // Re-render after layout change so canvas resizes correctly
-    setTimeout(() => renderPage(), 50);
-  });
-
-  /* ── Saving ── */
+  // ── Saving ──
   const baseName = () => sources[state.pages[0]?.source ?? 0].name.replace(/\.[^.]+$/, "");
-
   function download(blob: Blob, name: string) {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -2046,158 +1335,109 @@ export function initPdfEditorTool() {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
   }
+  function busySaving(on: boolean) {
+    saving = on;
+    for (const b of editor.querySelectorAll<HTMLButtonElement>(".tools > .go, .mrow .go")) { b.disabled = on; b.textContent = on ? "Saving…" : "Save PDF"; }
+    if (!on) trimDocs();
+  }
 
-  async function save(which: Page[], fileName: string) {
-    if (!which.length || saving || opening) return;
-    commitMarks();
+  async function save(what: SaveWhat) {
+    if (!state.pages.length || saving || opening || document.querySelector(".pop")) return;
+    comments.close();
+    closeMenu();
+    leaveFonts(true);
+    // Fonts that are only shown so far are put in first
+    if (!await swap.settle()) return;
+    doc.commitAll();
     fail("");
-    let privacy = false;
-    try { privacy = localStorage.getItem("convert-privacy") === "true"; } catch { /* storage blocked */ }
-    const [{ source }] = which, original = sources[source];
-    const untouched = which.length === original.pages.length && which.every((p, i) => p.source === source && p.index === i && !p.rotate && !state.marks.has(p.id));
-    if (untouched && !state.stamp && !original.fonts && !privacy) {
-      // Nothing changed — just download the original
-      download(new Blob([original.bytes as BlobPart], { type: "application/pdf" }), fileName);
-      return;
-    }
+    const base = baseName(), names = { all: `${base}-edited.pdf`, some: `${base}-pages.pdf`, pictures: `${base}-images.zip` };
+    const picked = panel.picked(), some = picked.length ? picked : [pageById(currentId)!];
+    const choice = await askSave({
+      names, total: state.pages.length, chosen: some.map(p => position(p.id)), what, clean: settings.privacy,
+      redacted: state.pages.flatMap((p, i) => hasRedaction(state.marks.get(p.id)) ? [i] : []),
+      notes: state.pages.flatMap((p, i) => (state.notes.get(p.id) ?? []).map(() => i)),
+    });
+    if (!choice || saving || opening) return;
+    if (choice.what === "pictures") { await savePictures(names.pictures); return; }
+    await write(choice.what === "all" ? state.pages : some, names[choice.what], choice.clean, choice.notes);
+  }
+
+  async function write(which: Page[], fileName: string, clean: boolean, withNotes: boolean) {
+    const now = state, [{ source }] = which, original = sources[source], notesOf = (p: Page) => withNotes ? now.notes.get(p.id) : undefined;
+    const done = (bytes: Uint8Array) => {
+      download(new Blob([bytes as BlobPart], { type: "application/pdf" }), fileName);
+      if (which.length === now.pages.length) saved = now;
+      say(`Saved ${fileName}: ${plural(which.length)}, ${fileSize(bytes.length)}.`);
+    };
+    const untouched = which.length === original.pages.length && which.every((p, i) => p.source === source && p.index === i && !p.rotate && !now.marks.has(p.id) && !notesOf(p)?.length);
+    // Nothing changed: the original as it is
+    if (untouched && !now.stamp && !original.fonts && !clean) { done(original.bytes); return; }
     const problem = which.map(p => sources[p.source].problem).find(Boolean);
     if (problem) { fail(problem); return; }
-
-    saving = true;
-    downloadBtn.classList.add("disabled");
-    const label = downloadBtn.querySelector("span");
-    if (label) label.textContent = "Exporting...";
+    busySaving(true);
     try {
       let watermark;
-      if (state.stamp) {
+      if (now.stamp) {
         let marked: Set<number>;
-        try { marked = stampedPages(state.stamp, state.pages.length); } catch (err: any) { throw new PdfFileError(`Watermark pages: ${err.message}`); }
-        const order = new Map(state.pages.map((p, i) => [p.id, i]));
-        watermark = { ...state.stamp, marked: new Set([...which.keys()].filter(i => marked.has(order.get(which[i].id)!))) };
+        try { marked = stampedPages(now.stamp, now.pages.length); } catch (err: any) { throw new PdfFileError(`Watermark pages: ${err.message}`); }
+        const order = new Map(now.pages.map((p, i) => [p.id, i]));
+        watermark = { ...now.stamp, marked: new Set([...which.keys()].filter(i => marked.has(order.get(which[i].id)!))) };
       }
       const { savePdf } = await import("./pdf-editor-save.ts");
       const bytes = await savePdf({
-        sources, pages: which.map(p => ({ ...p, marks: state.marks.get(p.id) })), watermark, privacy,
-        fabric: fabricModule, pdfFonts: new Map([...faces.byCss].map(([css, face]) => [css, face.name])), openSource, onProgress: say,
-        confirmSigned: () => confirm("This PDF has a digital signature. Changing the file makes the signature invalid, so it will be removed. Save anyway?"),
+        sources, pages: which.map(p => ({ ...p, marks: now.marks.get(p.id), notes: notesOf(p) })), watermark, privacy: clean,
+        fabric, pdfFonts: new Map([...faces.byCss].map(([css, face]) => [css, face.name])), openSource, onProgress: message => say(message, true),
+        confirmSigned: askSigned,
       });
-      if (!bytes) { say("Not saved: the signed file is unchanged."); return; }
-      download(new Blob([bytes as BlobPart], { type: "application/pdf" }), fileName);
-      say(`Saved ${fileName}: ${plural(which.length)}, ${bytes.length < 1e6 ? `${Math.max(1, Math.round(bytes.length / 1000))} KB` : `${(bytes.length / 1e6).toFixed(1)} MB`}.`);
+      if (bytes) done(bytes); else say("Not saved: the signed file is unchanged.");
     } catch (err: any) {
       console.error("[PDF Editor] Export error:", err);
       say("");
-      fail(err instanceof PdfFileError ? err.message : `The PDF couldn't be saved: ${err?.message || "unknown error"}`);
-    } finally {
-      saving = false;
-      trimDocs();
-      downloadBtn.classList.remove("disabled");
-      if (label) label.textContent = "Download";
-    }
+      fail(err instanceof PdfFileError ? err.message : `The PDF couldn’t be saved: ${err?.message || "unknown error"}`);
+    } finally { busySaving(false); }
   }
-  downloadBtn.addEventListener("click", () => void save(state.pages, `${baseName()}-edited.pdf`));
 
-  /* ── Export Images ── */
-  exportImagesBtn.addEventListener("click", async () => {
-    if (!state.pages.length || saving) return;
-    saving = true; // keeps the source files open
-    exportImagesBtn.classList.add("disabled");
-    const label = exportImagesBtn.querySelector("span");
-    if (label) label.textContent = "Exporting...";
-
+  async function savePictures(fileName: string) {
+    busySaving(true);
     try {
-      const { OPS } = await loadPdfjs();
-      const A = OPS as any;
-      // All image-painting operators (some missing from TS types)
-      const namedOps = new Set([OPS.paintImageXObject, A.paintJpegImageXObject, A.paintImageMaskXObject].filter(Boolean));
-      const inlineOps = new Set([A.paintInlineImageXObject, A.paintInlineImageXObjectGroup].filter(Boolean));
-      const JSZip = (await import("jszip")).default;
-      const zip = new JSZip();
-      let imgCount = 0;
-      const seen = new Set<string>(); // deduplicate by image object name within a file
-
-      async function imgToBlob(imgObj: any): Promise<Blob | null> {
-        const c = document.createElement("canvas");
-        const ctx = c.getContext("2d")!;
-        if (imgObj instanceof ImageBitmap) {
-          c.width = imgObj.width; c.height = imgObj.height;
-          ctx.drawImage(imgObj, 0, 0);
-        } else if (imgObj instanceof HTMLImageElement) {
-          c.width = imgObj.naturalWidth || imgObj.width;
-          c.height = imgObj.naturalHeight || imgObj.height;
-          ctx.drawImage(imgObj, 0, 0);
-        } else if (imgObj.bitmap instanceof ImageBitmap) {
-          c.width = imgObj.bitmap.width; c.height = imgObj.bitmap.height;
-          ctx.drawImage(imgObj.bitmap, 0, 0);
-        } else if (imgObj.data && imgObj.width && imgObj.height) {
-          c.width = imgObj.width; c.height = imgObj.height;
-          ctx.putImageData(new ImageData(new Uint8ClampedArray(imgObj.data), imgObj.width, imgObj.height), 0, 0);
-        } else {
-          return null;
-        }
-        if (c.width < 2 || c.height < 2) return null; // skip tiny masks/spacers
-        return new Promise<Blob | null>(r => c.toBlob(r, "image/png"));
-      }
-
-      for (const [at, { source, index }] of state.pages.entries()) {
-        const p = at + 1;
-        const page = await (await openSource(source)).getPage(index + 1);
-        const ops = await page.getOperatorList();
-
-        for (let i = 0; i < ops.fnArray.length; i++) {
-          const fn = ops.fnArray[i];
-
-          try {
-            if (namedOps.has(fn)) {
-              // Named image object — look up from page.objs or page.commonObjs
-              const imgName = ops.argsArray[i][0];
-              if (seen.has(`${source} ${imgName}`)) continue;
-              seen.add(`${source} ${imgName}`);
-
-              const imgObj: any = await new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => reject(new Error("timeout")), 5000);
-                // Try page.objs first, fall back to page.commonObjs
-                try {
-                  page.objs.get(imgName, (obj: any) => { clearTimeout(timeout); resolve(obj); });
-                } catch {
-                  page.commonObjs.get(imgName, (obj: any) => { clearTimeout(timeout); resolve(obj); });
-                }
-              });
-              if (!imgObj) continue;
-
-              const blob = await imgToBlob(imgObj);
-              if (blob) { imgCount++; zip.file(`page${p}-img${imgCount}.png`, blob); }
-
-            } else if (inlineOps.has(fn)) {
-              // Inline image — data is directly in argsArray
-              const imgObj: any = ops.argsArray[i][0];
-              if (!imgObj) continue;
-
-              const blob = await imgToBlob(imgObj);
-              if (blob) { imgCount++; zip.file(`page${p}-img${imgCount}.png`, blob); }
-            }
-          } catch (_) {
-            // Skip images that can't be extracted
-          }
-        }
-        if (page !== currentView) page.cleanup();
-      }
-
-      if (imgCount === 0) {
-        alert("No images found in this PDF.");
-        return;
-      }
-
-      const blob = await zip.generateAsync({ type: "blob" });
-      download(blob, `${baseName()}-images.zip`);
+      const total = state.pages.length, made = await zipPictures(state.pages, openSource, inUse, page => say(`Looking for pictures… page ${page} of ${total}`, true));
+      if (!made) { say("There are no pictures in this PDF."); return; }
+      download(made.zip, fileName);
+      say(`Saved ${fileName}: ${made.count} picture${made.count === 1 ? "" : "s"}.`);
     } catch (err: any) {
       console.error("[PDF Editor] Export images error:", err);
-      alert(`Export images failed: ${err?.message || "Unknown error"}`);
-    } finally {
-      saving = false;
-      trimDocs();
-      exportImagesBtn.classList.remove("disabled");
-      if (label) label.textContent = "Export Images";
-    }
+      say("");
+      fail(`The pictures couldn’t be saved: ${err?.message || "unknown error"}`);
+    } finally { busySaving(false); }
+  }
+
+  // ── The shell ──
+  initStart($("pde-start"), { input: $<HTMLInputElement>("pde-file-input"), onFiles: files => void addFiles(files, "end") });
+  look.onChange(() => {
+    setAccent(getComputedStyle(root).getPropertyValue("--ink-acc").trim());
+    for (const sheet of doc.sheets.values()) { for (const obj of sheet.objects) if (!obj._pdeCoverRect) dress(fabric, obj); sheet.fabric?.requestRenderAll(); }
   });
+
+  return {
+    show() { if (state.pages.length) doc.applyZoom(); },
+    hide() {
+      closeMenu();
+      comments.close();
+      leaveFonts(true);
+      doc.commitAll();
+      unselect();
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    },
+    addFiles: files => void addFiles(files, "end"),
+    escape() {
+      if (closeMenu(true)) return true;
+      if (fontList) { leaveFonts(false); return true; }
+      if (swap.isOpen()) { swap.escape(); return true; }
+      if (panel.sheetOpen()) { panel.toggleSheet(false); drawSide(); return true; }
+      if (comments.close()) return true;
+      if (chosen()) { unselect(); return true; }
+      if (panel.several()) { panel.clear(); return true; }
+      return false;
+    },
+  };
 }
