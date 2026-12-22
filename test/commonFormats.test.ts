@@ -158,7 +158,7 @@ test("mp3 → png → gif", async () => {
 
 }, { timeout: 60000 });
 
-test("docx → html → typst → pdf", async () => {
+test("docx → typst → pdf", async () => {
 
   const conversion = await attemptConversion(
     ["word.docx"],
@@ -169,7 +169,7 @@ test("docx → html → typst → pdf", async () => {
   expect(conversion).toBeTruthy();
   expect(conversion!.path.map(c => c.format.mime)).toEqual([
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "text/html", "text/typst", "application/pdf"
+    "text/typst", "application/pdf"
   ]);
   const fileSize = Object.values(conversion!.files[0].bytes).length;
   // Typst 0.14 (typst.ts 0.7) tags PDFs for screen readers, which adds about 15 KB
