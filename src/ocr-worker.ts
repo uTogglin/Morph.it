@@ -14,11 +14,19 @@ export function setOcrProgress(fn: ((pct: number, msg: string) => void) | null) 
   _ocrProgress = fn;
 }
 
-export async function getOcrWorker(lang: string, onProgress?: (pct: number, msg: string) => void): Promise<any> {
-  if (ocrWorker && loadedLang === lang) return ocrWorker;
-  if (ocrWorker) { await ocrWorker.terminate(); ocrWorker = null; ocrWorkerLoading = null; }
+/** Ends the worker and frees its memory. Work it had is never answered. */
+export async function stopOcrWorker(): Promise<void> {
+  const worker = ocrWorker;
+  ocrWorker = null;
+  loadedLang = null;
+  await worker?.terminate();
+}
 
-  if (ocrWorkerLoading) { await ocrWorkerLoading; return ocrWorker; }
+export async function getOcrWorker(lang: string, onProgress?: (pct: number, msg: string) => void): Promise<any> {
+  // One that is on its way may be for another language
+  while (ocrWorkerLoading) await ocrWorkerLoading.catch(() => {});
+  if (ocrWorker && loadedLang === lang) return ocrWorker;
+  await stopOcrWorker();
 
   _ocrProgress = onProgress ?? null;
 
@@ -44,9 +52,8 @@ export async function getOcrWorker(lang: string, onProgress?: (pct: number, msg:
 
   try {
     await ocrWorkerLoading;
-  } catch (err) {
+  } finally {
     ocrWorkerLoading = null;
-    throw err;
   }
   return ocrWorker;
 }

@@ -1,9 +1,8 @@
 // Turns the text detector's probability map into boxes (DBNet post-processing),
 // following PaddleOCR's DBPostProcess with the values from the model's config.
 
-export type Point = [number, number];
-/** Corners clockwise from the top left, as the text is read. */
-export type Quad = [Point, Point, Point, Point];
+import type { OcrPoint as Point, OcrQuad as Quad } from "./types.ts";
+export type { Point, Quad };
 
 const THRESH = 0.2, BOX_THRESH = 0.45, UNCLIP = 1.4, MAX_BOXES = 3000, MIN_SIDE = 3;
 

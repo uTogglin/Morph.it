@@ -1,8 +1,8 @@
 // Main-thread client for the PP-OCRv6 worker.
 
 import { getCachePref } from "../cached-fetch.ts";
-import type { PpOcrRequest, PpOcrResponse } from "./ppocr-worker.ts";
-import type { OcrResult } from "./types.ts";
+import type { PpOcrCancel, PpOcrRequest, PpOcrResponse } from "./ppocr-worker.ts";
+import type { OcrResult, OcrWatch } from "./types.ts";
 
 /** A GPU step normally takes well under a second; past this the device is lost or hung. */
 const GPU_TIMEOUT_MS = 60_000;
@@ -33,22 +33,29 @@ function stopWorker() {
 }
 
 export class PpOcrError extends Error {
-  stage: "decode" | "download" | "inference";
+  stage: "decode" | "download" | "inference" | "cancelled";
   constructor(message: string, stage: PpOcrError["stage"]) {
     super(message);
     this.stage = stage;
   }
 }
 
-function runOnce(req: PpOcrRequest, onProgress?: (pct: number, msg: string) => void): Promise<OcrResult> {
+function runOnce(req: PpOcrRequest, onProgress?: (pct: number, msg: string) => void, watch: OcrWatch = {}): Promise<OcrResult> {
   worker ??= new Worker(new URL("./ppocr-worker.ts", import.meta.url), { type: "module" });
   const w = worker;
   return new Promise((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | undefined, onGpu = false;
+    let timer: ReturnType<typeof setTimeout> | undefined, onGpu = false, running = false;
     const settle = () => {
       clearTimeout(timer);
       w.onmessage = w.onerror = null;
+      watch.signal?.removeEventListener("abort", cancel);
     };
+    // While it reads, the worker stops at the next step and keeps the model. A download is cut off.
+    const cancel = () => {
+      if (running) w.postMessage({ cancel: req.id } satisfies PpOcrCancel);
+      else { stopWorker(); fail("Cancelled.", "cancelled"); }
+    };
+    watch.signal?.addEventListener("abort", cancel);
     const fail = (message: string, stage: PpOcrError["stage"]) => {
       settle();
       reject(new PpOcrError(message, stage));
@@ -63,7 +70,9 @@ function runOnce(req: PpOcrRequest, onProgress?: (pct: number, msg: string) => v
         fail(msg.message, msg.stage);
       } else {
         if (msg.type === "progress") onProgress?.(Math.round(msg.pct), msg.msg);
-        else onGpu = msg.device === "webgpu";
+        else if (msg.type === "found") watch.onFound?.(msg.boxes);
+        else if (msg.type === "read") watch.onRead?.(msg.numbers);
+        else { onGpu = msg.device === "webgpu"; running = true; }
         // Every sign of life restarts the clock.
         clearTimeout(timer);
         if (onGpu) timer = setTimeout(() => fail("The GPU stopped responding.", "inference"), GPU_TIMEOUT_MS);
@@ -75,8 +84,10 @@ function runOnce(req: PpOcrRequest, onProgress?: (pct: number, msg: string) => v
 }
 
 /** Read the text in an image with PP-OCRv6, on the GPU if there is one. */
-export function readWithPpOcr(source: Blob | HTMLCanvasElement, onProgress?: (pct: number, msg: string) => void): Promise<OcrResult> {
+export function readWithPpOcr(source: Blob | HTMLCanvasElement, onProgress?: (pct: number, msg: string) => void, watch: OcrWatch = {}): Promise<OcrResult> {
+  const { signal } = watch;
   const job = queue.then(async () => {
+    signal?.throwIfAborted();
     clearTimeout(idleTimer);
     const cacheModels = getCachePref() === "yes";
     try {
@@ -84,8 +95,9 @@ export function readWithPpOcr(source: Blob | HTMLCanvasElement, onProgress?: (pc
         const forceWasm = forcedCpu() || gpuBroken;
         const image = source instanceof Blob ? source : await createImageBitmap(source);
         try {
-          return await runOnce({ id: ++nextId, image, forceWasm, cacheModels }, onProgress);
+          return await runOnce({ id: ++nextId, image, forceWasm, cacheModels }, onProgress, watch);
         } catch (err) {
+          signal?.throwIfAborted();
           const { stage, message } = err as PpOcrError;
           if (stage === "decode") throw err;
           // A failed session leaves the runtime in an unknown state; start clean.

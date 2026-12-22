@@ -18,13 +18,18 @@ export interface PpOcrRequest {
   cacheModels: boolean;
 }
 
+/** Stop reading the image with this id. What was loaded stays. */
+export interface PpOcrCancel { cancel: number }
+
 export type PpOcrResponse =
+  | { type: "found"; id: number; boxes: Quad[] }
+  | { type: "read"; id: number; numbers: number[] }
   | { type: "progress"; id: number; pct: number; msg: string }
   | { type: "running"; id: number; device: OcrDevice }
   | { type: "result"; id: number; result: OcrResult; device: OcrDevice }
   | { type: "error"; id: number; message: string; stage: Stage; device: OcrDevice };
 
-type Stage = "decode" | "download" | "inference";
+type Stage = "decode" | "download" | "inference" | "cancelled";
 
 const ctx = self as unknown as Worker;
 
@@ -92,6 +97,9 @@ async function getSessions(device: OcrDevice, req: PpOcrRequest) {
   const recognizer = await ort.InferenceSession.create(models[1], options);
   return sessions = { device, detector, recognizer };
 }
+
+let cancelled = 0;
+const checkCancelled = (id: number) => { if (cancelled === id) throw new StageError("cancelled", "Cancelled."); };
 
 async function run(session: ort.InferenceSession, data: Float32Array, dims: number[]) {
   const input = new ort.Tensor("float32", data, dims);
@@ -201,7 +209,7 @@ function decode(values: Float32Array, start: number, steps: number, classes: num
   return { text: text.trim(), score: count ? total / count : 0 };
 }
 
-async function recognize(session: ort.InferenceSession, image: ImageData, quads: Quad[], onDone?: (count: number) => void): Promise<Read[]> {
+async function recognize(session: ort.InferenceSession, image: ImageData, quads: Quad[], onDone: (count: number, batch: number[]) => void): Promise<Read[]> {
   const widths = quads.map(q => Math.max(1, Math.min(MAX_LINE_WIDTH, Math.ceil((LINE_HEIGHT * widthOf(q)) / Math.max(1, heightOf(q))))));
   const order = quads.map((_, i) => i).sort((a, b) => widths[a] - widths[b]);
   const reads: Read[] = [];
@@ -221,7 +229,7 @@ async function recognize(session: ort.InferenceSession, image: ImageData, quads:
     if (classes !== CLASSES.length) throw new Error("The OCR model does not match its dictionary.");
     batch.forEach((q, i) => { reads[q] = decode(values, i * steps * classes, steps, classes); });
     at += count;
-    onDone?.(at);
+    onDone(at, batch);
   }
   return reads;
 }
@@ -242,32 +250,43 @@ async function readImage(req: PpOcrRequest, device: OcrDevice): Promise<OcrResul
     const shrink = Math.min(1, Math.sqrt(MAX_PIXELS / (bitmap.width * bitmap.height)));
     const image = pixelsOf(bitmap, Math.max(1, Math.round(bitmap.width * shrink)), Math.max(1, Math.round(bitmap.height * shrink)));
     let quads = orient(await detect(detector, bitmap, image));
+    checkCancelled(req.id);
+    const onPage = (quad: Quad) => quad.map(([x, y]) => [x / shrink, y / shrink]) as Quad;
+    post({ type: "found", id: req.id, boxes: quads.map(onPage) });
 
     // Start with a few long lines. If they don't read well, the page may be upside down.
     const order = quads.map((_, i) => i).sort((a, b) => widthOf(quads[b]) - widthOf(quads[a]));
     const sample = order.slice(0, 5), rest = order.slice(5);
-    let reads = await recognize(recognizer, image, sample.map(i => quads[i]));
+    const isRead = (list: number[]) => (_: number, batch: number[]) => {
+      checkCancelled(req.id);
+      post({ type: "read", id: req.id, numbers: batch.map(i => list[i]) });
+    };
+    let reads = await recognize(recognizer, image, sample.map(i => quads[i]), isRead(sample));
     if (reads.length && average(reads) < 0.9) {
       const turned = quads.map(([a, b, c, d]): Quad => [c, d, a, b]);
-      const other = await recognize(recognizer, image, sample.map(i => turned[i]));
+      const other = await recognize(recognizer, image, sample.map(i => turned[i]), isRead(sample));
       if (average(other) > average(reads)) { quads = turned; reads = other; }
     }
-    reads.push(...await recognize(recognizer, image, rest.map(i => quads[i]), done =>
-      post({ type: "progress", id: req.id, pct: 30 + (done / rest.length) * 70, msg: "Recognizing text..." })));
+    reads.push(...await recognize(recognizer, image, rest.map(i => quads[i]), (done, batch) => {
+      isRead(rest)(done, batch);
+      post({ type: "progress", id: req.id, pct: 30 + (done / rest.length) * 70, msg: "Recognizing text..." });
+    }));
 
     const items: Item[] = [];
     reads.forEach(({ text, score }, i) => { if (text && score >= MIN_SCORE) items.push({ text, quad: quads[order[i]] }); });
     const lines = items.map(({ text, quad }): OcrLine => {
-      const xs = quad.map(p => p[0] / shrink), ys = quad.map(p => p[1] / shrink);
+      const xs = onPage(quad).map(p => p[0]), ys = onPage(quad).map(p => p[1]);
       return { text, bbox: { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) } };
     });
-    return { text: toText(items), lines };
+    const { text, places } = toText(items);
+    return { text, lines, places: places.map(row => row.map(onPage)) };
   } finally {
     bitmap.close();
   }
 }
 
-ctx.onmessage = async (e: MessageEvent<PpOcrRequest>) => {
+ctx.onmessage = async (e: MessageEvent<PpOcrRequest | PpOcrCancel>) => {
+  if ("cancel" in e.data) { cancelled = e.data.cancel; return; }
   const req = e.data;
   let device: OcrDevice = "wasm";
   try {
