@@ -5,14 +5,7 @@
 import * as ort from "onnxruntime-web/webgpu";
 import { fetchModel } from "./utils/fetch-model.ts";
 import { compositeCutout } from "./utils/cutout.ts";
-
-export type BgModel = "fast" | "detail";
-export type BgDevice = "webgpu" | "wasm";
-/**
- * Which network runs, largest first: 2 = BiRefNet, 1 = BiRefNet-lite,
- * 0 = RMBG-1.4. The client steps down when a GPU can't manage one.
- */
-export type BgTier = 0 | 1 | 2;
+import { NO_GPU, pickModel, probeGpu, type BgDevice, type BgModel, type BgTier, type ModelSpec } from "./bg-removal-models.ts";
 
 export interface BgRequest {
   id: number;
@@ -28,8 +21,8 @@ export interface BgRequest {
 }
 
 export type BgResponse =
-  | { type: "progress"; id: number; msg: string }
-  | { type: "running"; id: number; device: BgDevice; tier: BgTier }
+  | { type: "progress"; id: number; msg: string; loaded?: number; total?: number }
+  | { type: "running"; id: number; device: BgDevice; tier: BgTier; url: string }
   | { type: "result"; id: number; png: Uint8Array; device: BgDevice; model: BgModel; tier: BgTier }
   | { type: "error"; id: number; message: string; stage: "decode" | "download" | "inference"; device: BgDevice; tier: BgTier };
 
@@ -39,56 +32,6 @@ const ctx = self as unknown as Worker;
 ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ort.env.versions.web}/dist/`;
 
 const SIZE = 1024;
-
-// Revisions are pinned: a re-upload must not silently change results.
-const RMBG = "https://huggingface.co/briaai/RMBG-1.4/resolve/da1d078376e6691105a5530a374a010627fc60b5/onnx";
-const BIREFNET = "https://huggingface.co/wonfy/BiRefNet-ONNX-webgpu/resolve/041c6b25157431ac09634955246726ea2614fd0f/onnx/model_fp16.onnx";
-const BIREFNET_LITE = "https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu/resolve/c40eaa22fb1af9edcf75c7b79d25ed8a8e901140/onnx/model_fp16.onnx";
-
-interface ModelSpec {
-  tier: BgTier;
-  url: string;
-  mean: number[];
-  std: number[];
-  /** Raw model output: logits, or a 0..1 map that needs stretching to full range. */
-  output: "logits" | "minmax";
-}
-
-const RMBG_SPEC = { tier: 0 as const, mean: [0.5, 0.5, 0.5], std: [1, 1, 1], output: "minmax" as const };
-const BIREFNET_SPEC = { mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], output: "logits" as const };
-
-interface Gpu { ok: boolean; f16: boolean; maxBuffer: number }
-
-/**
- * BiRefNet needs a GPU with 16-bit shaders and room for its largest buffer.
- * Anything else runs RMBG-1.4, the only one that is practical on CPU.
- */
-function pickModel(model: BgModel, device: BgDevice, gpu: Gpu, maxTier: BgTier): ModelSpec {
-  if (device === "webgpu" && gpu.f16) {
-    const fits = (mb: number) => gpu.maxBuffer >= mb * 2 ** 20;
-    if (model === "detail" && maxTier >= 2 && fits(512)) return { ...BIREFNET_SPEC, tier: 2, url: BIREFNET };
-    if (maxTier >= 1 && fits(256)) return { ...BIREFNET_SPEC, tier: 1, url: BIREFNET_LITE };
-    return { ...RMBG_SPEC, url: `${RMBG}/model_fp16.onnx` };
-  }
-  // 8-bit is both the smallest download and the fastest option on CPU.
-  return { ...RMBG_SPEC, url: `${RMBG}/${device === "webgpu" ? "model.onnx" : "model_quantized.onnx"}` };
-}
-
-const NO_GPU: Gpu = { ok: false, f16: false, maxBuffer: 0 };
-let gpuProbe: Promise<Gpu> | null = null;
-function probeGpu() {
-  gpuProbe ??= (async () => {
-    try {
-      const adapter = await (navigator as any).gpu?.requestAdapter();
-      if (!adapter) return NO_GPU;
-      const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
-      return { ok: true, f16: adapter.features.has("shader-f16"), maxBuffer: Math.min(maxBufferSize, maxStorageBufferBindingSize) };
-    } catch {
-      return NO_GPU;
-    }
-  })();
-  return gpuProbe;
-}
 
 let session: ort.InferenceSession | null = null;
 let sessionKey = "";
@@ -113,7 +56,7 @@ async function getSession(spec: ModelSpec, device: BgDevice, req: BgRequest): Pr
   try {
     bytes = await fetchModel(spec.url, req.cacheModels, (loaded, total) => {
       const mb = (n: number) => (n / 1048576).toFixed(0);
-      post({ type: "progress", id: req.id, msg: `Downloading model: ${mb(loaded)}${total ? ` / ${mb(total)}` : ""} MB` });
+      post({ type: "progress", id: req.id, msg: `Downloading model: ${mb(loaded)}${total ? ` / ${mb(total)}` : ""} MB`, loaded, total });
     });
   } catch (err: any) {
     throw new StageError("download", `Could not download the background removal model (${err?.message || err}).`);
@@ -185,7 +128,7 @@ async function removeBackground(req: BgRequest, device: BgDevice, spec: ModelSpe
 
   try {
     const sess = await getSession(spec, device, req);
-    post({ type: "running", id: req.id, device, tier: spec.tier });
+    post({ type: "running", id: req.id, device, tier: spec.tier, url: spec.url });
 
     const input = toInputTensor(bitmap, spec);
     const results = await sess.run({ [sess.inputNames[0]]: input });

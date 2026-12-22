@@ -1,8 +1,10 @@
 // Main-thread client for the background removal worker.
 
-import { getCachePref } from "./cached-fetch.ts";
+import { ASSET_CACHE_NAME, getCachePref } from "./cached-fetch.ts";
 import { isSmallDevice } from "./utils/small-device.ts";
-import type { BgModel, BgRequest, BgResponse, BgTier } from "./bg-removal-worker.ts";
+import { settings } from "./settings/store.ts";
+import { pickModel, probeGpu, NO_GPU, type BgModel, type BgTier } from "./bg-removal-models.ts";
+import type { BgRequest, BgResponse } from "./bg-removal-worker.ts";
 
 export type { BgModel };
 
@@ -21,10 +23,25 @@ let maxTier: BgTier = isSmallDevice() ? 0 : 2;
 /** Requests run one at a time; parallel sessions would only multiply memory use. */
 let queue: Promise<unknown> = Promise.resolve();
 
+/** The network the worker has in memory */
+let inMemory = "";
+
 function stopWorker() {
   worker?.terminate();
   worker = null;
+  inMemory = "";
 }
+
+/** What `model` has to download on this device, and whether it is already here */
+export async function backgroundDownload(model: BgModel): Promise<{ url: string; bytes: number; ready: boolean }> {
+  const gpu = settings.aiDevice === "wasm" || gpuBroken ? NO_GPU : await probeGpu();
+  const { url, bytes } = pickModel(model, gpu.ok ? "webgpu" : "wasm", gpu, maxTier);
+  const kept = getCachePref() === "yes" && await caches.open(ASSET_CACHE_NAME).then(c => c.match(url)).catch(() => undefined);
+  return { url, bytes, ready: inMemory === url || !!kept };
+}
+
+/** `fraction` and `bytes` are only there during the download */
+type OnProgress = (msg: string, fraction?: number, bytes?: { loaded: number; total: number }) => void;
 
 class WorkerError extends Error {
   canRetry: boolean;
@@ -40,7 +57,7 @@ class WorkerError extends Error {
   }
 }
 
-function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Uint8Array> {
+function runOnce(req: BgRequest, onProgress?: OnProgress, signal?: AbortSignal): Promise<Uint8Array> {
   worker ??= new Worker(new URL("./bg-removal-worker.ts", import.meta.url), { type: "module" });
   const w = worker;
   return new Promise<Uint8Array>((resolve, reject) => {
@@ -48,7 +65,10 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
     const settle = () => {
       clearTimeout(timer);
       w.onmessage = w.onerror = null;
+      signal?.removeEventListener("abort", stop);
     };
+    const stop = () => { settle(); reject(signal!.reason); };
+    signal?.addEventListener("abort", stop);
     const fail = (message: string, canRetry: boolean, keepWorker = false, nextTier = -1) => {
       settle();
       reject(new WorkerError(message, canRetry, keepWorker, nextTier));
@@ -58,9 +78,10 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
       if (msg.id !== req.id) return;
       switch (msg.type) {
         case "progress":
-          onProgress?.(msg.msg);
+          onProgress?.(msg.msg, msg.total ? msg.loaded! / msg.total : undefined, msg.total ? { loaded: msg.loaded!, total: msg.total } : undefined);
           break;
         case "running":
+          inMemory = msg.url;
           onProgress?.(msg.device === "webgpu" ? "Removing background…" : "Removing background on CPU…");
           if (msg.device === "webgpu") {
             timer = setTimeout(() => fail("The GPU stopped responding.", true, false, msg.tier > 0 ? 0 : -1), GPU_TIMEOUT_MS);
@@ -89,19 +110,21 @@ function runOnce(req: BgRequest, onProgress?: (msg: string) => void): Promise<Ui
 export interface RemoveBackgroundOptions {
   model: BgModel;
   keepGraphics: boolean;
-  onProgress?: (msg: string) => void;
+  onProgress?: OnProgress;
+  /** Stops the work, also in the middle of a download */
+  signal?: AbortSignal;
 }
 
 /** Remove an image's background on this device. Always resolves to PNG bytes. */
 export function removeBackgroundLocally(
   bytes: Uint8Array,
   mime: string,
-  { model, keepGraphics, onProgress }: RemoveBackgroundOptions,
+  { model, keepGraphics, onProgress, signal }: RemoveBackgroundOptions,
 ): Promise<Uint8Array> {
   const job = queue.then(async () => {
+    signal?.throwIfAborted();
     clearTimeout(idleTimer);
-    let forcedCpu = false;
-    try { forcedCpu = localStorage.getItem("convert-ai-device") === "wasm"; } catch {}
+    const forcedCpu = settings.aiDevice === "wasm";
     const cacheModels = getCachePref() === "yes";
     const request = (forceWasm: boolean): BgRequest =>
       ({ id: ++nextId, bytes, mime, model, keepGraphics, forceWasm, maxTier, cacheModels });
@@ -110,11 +133,12 @@ export function removeBackgroundLocally(
       for (;;) {
         const onCpu = forcedCpu || gpuBroken;
         try {
-          return await runOnce(request(onCpu), onProgress);
+          return await runOnce(request(onCpu), onProgress, signal);
         } catch (err) {
           if (err instanceof WorkerError && err.keepWorker) throw err;
           // A failed session leaves the runtime in an unknown state; start clean.
           stopWorker();
+          if (signal?.aborted) throw err;
           if (onCpu || !(err instanceof WorkerError) || !err.canRetry) throw err;
           if (err.nextTier >= 0) {
             console.warn("[Background removal] Trying a smaller model:", err.message);
