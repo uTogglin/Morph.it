@@ -1,19 +1,19 @@
 /**
- * Text-to-speech voices beyond the Kokoro ones, and the language + voice
- * pickers. The Kokoro voices (English) are listed in index.html, the Kitten
- * TTS 2 ones here: Mini voices have ids like "kitten:de:lena", Pico ones "pico:de:anna".
+ * The text-to-speech voices, and the language + voice pickers. Kokoro voices
+ * (English) have ids like "af_heart". Of the Kitten TTS 2 ones, Mini voices have ids like "kitten:de:lena", Pico ones "pico:de:anna".
  *
  * Pico is a smaller model that is about 12x faster on the CPU. It is offered on
  * slow devices, for the languages where it was as accurate as Mini. A voice
  * always keeps its own model, so a picked voice never turns into another one.
  */
+import { onSetting, settings } from "./settings/store.ts";
 import { isSmallDevice } from "./utils/small-device.ts";
 
 /** The voice until the user picks one, e.g. "af_heart" (Kokoro) or "kitten:en:eleanor". */
 const DEFAULT_VOICE = "kitten:en:iris";
 
 export function savedVoice(): string {
-  try { return localStorage.getItem("convert-tts-voice") ?? DEFAULT_VOICE; } catch { return DEFAULT_VOICE; }
+  return settings.ttsVoice;
 }
 
 interface Names { female: string; male: string }
@@ -40,6 +40,14 @@ const LANGUAGES: Record<string, Language> = {
   tr: { label: "Turkish", espeak: "tr", female: "Elif Zeynep", male: "" },
 };
 
+/** Kokoro voices, by the start of their ids */
+const KOKORO: [label: string, id: string, names: string][] = [
+  ["American (Female)", "af", "Heart Alloy Aoede Bella Jessica Kore Nicole Nova River Sarah Sky"],
+  ["American (Male)", "am", "Adam Echo Eric Fenrir Liam Michael Onyx Puck Santa"],
+  ["British (Female)", "bf", "Alice Emma Isabella Lily"],
+  ["British (Male)", "bm", "Daniel Fable George Lewis"],
+];
+
 export interface KittenVoice { model: "mini" | "pico"; lang: string; label: string; espeak: string; key: string }
 
 /** The Kitten voice behind an id, or null for a Kokoro voice. */
@@ -60,49 +68,70 @@ const updateForGpu = () => { if (!gpuCheck) void checkGpu().then(() => { if (noG
 
 /** Mini runs on the CPU here, where it is slower than playback. */
 function isSlowDevice(): boolean {
-  try { if (localStorage.getItem("convert-ai-device") === "wasm") return true; } catch {}
-  return noGpu || isSmallDevice();
+  return settings.aiDevice === "wasm" || noGpu || isSmallDevice();
 }
 
 const langOf = (id: string) => parseKittenVoice(id)?.lang ?? "en";
 
-const kokoroVoices = new WeakMap<HTMLSelectElement, Node[]>();
+export { langOf as languageOfVoice };
+export const voiceLanguages = () => Object.entries(LANGUAGES).map(([code, l]) => [code, l.label] as const);
 
-function fillVoices(select: HTMLSelectElement, lang: string, current = "") {
-  if (!kokoroVoices.has(select)) kokoroVoices.set(select, [...select.children]);
-  const language = LANGUAGES[lang];
-  const english = lang === "en";
+export interface VoiceGroup { label: string; voices: (readonly [id: string, name: string])[] }
 
-  const group = (label: string, names: string, engine = "kitten") => {
-    const el = document.createElement("optgroup");
+/** The voices of a language. `current` is always among them, also if this device wouldn't be offered it. */
+export function voiceGroups(lang: string, current = ""): VoiceGroup[] {
+  const language = LANGUAGES[lang], english = lang === "en";
+  const group = (label: string, names: string, engine = "kitten"): VoiceGroup[] => {
     // English has two engines, so there the names say which one it is.
-    el.label = english ? `Kitten: ${label}` : label;
     const suffix = !english ? "" : engine === "pico" ? " (Kitten, fast)" : " (Kitten)";
-    el.append(...names.split(" ").map((n) => new Option(n + suffix, `${engine}:${lang}:${n.toLowerCase()}`)));
-    return names ? [el] : [];
+    const voices = names.split(" ").map(n => [`${engine}:${lang}:${n.toLowerCase()}`, n + suffix] as const);
+    return names ? [{ label: english ? `Kitten: ${label}` : label, voices }] : [];
   };
   const pico = isSlowDevice() || current.startsWith("pico:") ? language.pico : undefined;
-  select.replaceChildren(
-    ...(english ? kokoroVoices.get(select)! : []),
+  return [
+    ...(english ? KOKORO.map(([label, id, names]) => ({ label: `Kokoro: ${label}`, voices: names.split(" ").map(n => [`${id}_${n.toLowerCase()}`, n] as const) })) : []),
     ...(pico ? [...group("Fast (Female)", pico.female, "pico"), ...group("Fast (Male)", pico.male, "pico")] : []),
     ...group("Female", language.female), ...group("Male", language.male),
     ...(language.shared ? [...group("English speakers (Female)", SHARED.female), ...group("English speakers (Male)", SHARED.male)] : []),
-  );
+  ];
+}
+
+/** The voice to start with after another language was picked */
+export async function firstVoice(lang: string): Promise<string> {
+  await checkGpu();
+  return lang === langOf(DEFAULT_VOICE) ? DEFAULT_VOICE : voiceGroups(lang)[0].voices[0][0];
+}
+
+/** It speaks slower than it is played here */
+export const isSlowVoice = (id: string) => parseKittenVoice(id)?.model === "mini" && isSlowDevice();
+
+const filled = new WeakSet<HTMLSelectElement>();
+
+function fillVoices(select: HTMLSelectElement, lang: string, current = "") {
+  filled.add(select);
+  select.replaceChildren(...voiceGroups(lang, current).map(({ label, voices }) => {
+    const el = document.createElement("optgroup");
+    el.label = label;
+    el.append(...voices.map(([id, name]) => new Option(name, id)));
+    return el;
+  }));
 }
 
 const languageSelect = (voices: HTMLSelectElement) => document.getElementById(voices.dataset.lang ?? "") as HTMLSelectElement | null;
 
 function updateNote(select: HTMLSelectElement) {
   const note = document.getElementById(select.dataset.note ?? "");
-  if (note) note.hidden = !(parseKittenVoice(select.value)?.model === "mini" && isSlowDevice());
+  if (note) note.hidden = !isSlowVoice(select.value);
 }
 
 /** Rebuild the voice lists after the device changed (GPU check done, CPU chosen). */
 export function refreshVoices() {
   for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang]")) {
-    if (kokoroVoices.has(select)) showVoice(select, select.value);
+    if (filled.has(select)) showVoice(select, select.value);
   }
 }
+
+onSetting("aiDevice", refreshVoices);
 
 /** Select a voice, switching the picker to its language first. */
 export function showVoice(select: HTMLSelectElement, id: string) {
@@ -110,13 +139,12 @@ export function showVoice(select: HTMLSelectElement, id: string) {
   const langSelect = languageSelect(select);
   if (langSelect) {
     if (!langSelect.options.length) {
-      langSelect.append(...Object.entries(LANGUAGES).map(([code, l]) => new Option(l.label, code)));
+      langSelect.append(...voiceLanguages().map(([code, label]) => new Option(label, code)));
       // Announce the new voice as if it had been picked, so it is saved too.
       langSelect.addEventListener("change", async () => {
-        await checkGpu();
+        const voice = await firstVoice(langSelect.value);
         fillVoices(select, langSelect.value);
-        select.selectedIndex = 0;
-        if (langSelect.value === langOf(DEFAULT_VOICE)) select.value = DEFAULT_VOICE;
+        select.value = voice;
         select.dispatchEvent(new Event("change"));
       });
       select.addEventListener("change", () => updateNote(select));

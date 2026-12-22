@@ -1,3 +1,4 @@
+import "./output-tray.css";
 import { settings } from "../settings/store.ts";
 import { copyToClipboard, formatFileSize, triggerDownload } from "./files.ts";
 import { saveRecentFile } from "./recent.ts";

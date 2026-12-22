@@ -34,6 +34,7 @@ import { initPreviewText } from './editor/ui/PreviewText.ts';
 import { SidePanel } from './editor/ui/SidePanel.ts';
 import { Stage } from './editor/ui/Stage.ts';
 import { TilePictures } from './editor/ui/Tiles.ts';
+import { goHome } from './app/shell.ts';
 import { addToAllCuts } from './editor/ui/tools/Library.ts';
 import { turn } from './editor/ui/tools/Picture.ts';
 import { detach } from './editor/ui/tools/Sound.ts';
@@ -615,7 +616,7 @@ export function initEditorPage(): void {
   el('editor-keybinds-close').addEventListener('click', () => showKeybinds(false));
   keybindsModal.addEventListener('click', e => { if (e.target === keybindsModal) showKeybinds(false); });
 
-  el('ve-back-btn').addEventListener('click', () => el('back-to-home').click());
+  el('ve-back-btn').addEventListener('click', () => goHome());
   const hidden = () => page.classList.contains('hidden');
   new MutationObserver(() => {
     if (!hidden()) { timeline.update(); return; }

@@ -1,17 +1,11 @@
 import type { FileData } from "../../FormatHandler.js";
-import { showToolView } from "../../app/shell.ts";
-import { state } from "../../app/state.ts";
+import { openTool } from "../../app/shell.ts";
 import { removeBgLocal, removeBgViaApi } from "../../media/background.ts";
 import { resizeImageBytes, transcodeImage } from "../../media/images.ts";
 import { generateImageViaOpenRouter } from "../../media/openrouter.ts";
-import { updateBgUI } from "../../settings/old-modal.ts";
-import { settings } from "../../settings/store.ts";
-import { imgLoadFiles } from "../image-editor/image-editor.ts";
+import { onSetting, settings } from "../../settings/store.ts";
 
 const ui = {
-  bgModeToggle: document.querySelector("#bg-mode-toggle") as HTMLButtonElement,
-  bgApiKeyInput: document.querySelector("#bg-api-key") as HTMLInputElement,
-  openrouterApiKeyInput: document.querySelector("#openrouter-api-key") as HTMLInputElement,
   qiDropZone: document.querySelector("#qi-drop-zone") as HTMLDivElement,
   qiUrlInput: document.querySelector("#qi-url-input") as HTMLInputElement,
   qiUrlLoad: document.querySelector("#qi-url-load") as HTMLButtonElement,
@@ -61,7 +55,15 @@ export function qiResetState() {
   ui.qiUrlInput && (ui.qiUrlInput.value = "");
 }
 
-function qiShowImage(bytes: Uint8Array) {
+/** The size that the resize fields start with, from the settings */
+function startSize(): [number, number] {
+  let { rescaleWidth: w, rescaleHeight: h } = settings;
+  if (!settings.rescale || !(w || h)) return [qiOrigW, qiOrigH];
+  if (settings.rescaleLock) { if (w) h = Math.round(w / qiAspect); else w = Math.round(h * qiAspect); }
+  return [w || qiOrigW, h || qiOrigH];
+}
+
+function qiShowImage(bytes: Uint8Array, isNew = false) {
   qiImageBytes = bytes;
   const blob = new Blob([bytes as BlobPart]);
   const url = URL.createObjectURL(blob);
@@ -75,8 +77,7 @@ function qiShowImage(bytes: Uint8Array) {
     c.height = qiOrigH;
     c.getContext("2d")!.drawImage(img, 0, 0);
     ui.qiDimensions.textContent = `${qiOrigW} × ${qiOrigH}`;
-    ui.qiResizeW.value = String(qiOrigW);
-    ui.qiResizeH.value = String(qiOrigH);
+    [ui.qiResizeW.value, ui.qiResizeH.value] = (isNew ? startSize() : [qiOrigW, qiOrigH]).map(String);
     URL.revokeObjectURL(url);
   };
   img.onerror = async () => {
@@ -87,7 +88,7 @@ function qiShowImage(bytes: Uint8Array) {
       const png = await transcodeImage(bytes, "png");
       if (qiImageBytes !== bytes) return; // replaced meanwhile
       qiFileName = qiFileName.replace(/\.[^.]+$/, "") + ".png";
-      qiShowImage(png);
+      qiShowImage(png, isNew);
     } catch {
       if (qiImageBytes !== bytes) return;
       qiResetState();
@@ -100,10 +101,10 @@ function qiShowImage(bytes: Uint8Array) {
   ui.qiWorkspace?.classList.remove("hidden");
 }
 
-async function qiLoadFile(file: File) {
+export async function qiLoadFile(file: File) {
   const buf = await file.arrayBuffer();
   qiFileName = file.name;
-  qiShowImage(new Uint8Array(buf));
+  qiShowImage(new Uint8Array(buf), true);
 }
 
 async function qiLoadFromUrl(url: string) {
@@ -115,7 +116,7 @@ async function qiLoadFromUrl(url: string) {
     window.hidePopup();
     const parts = url.split("/");
     qiFileName = parts[parts.length - 1]?.split("?")[0] || "image.png";
-    qiShowImage(new Uint8Array(buf));
+    qiShowImage(new Uint8Array(buf), true);
   } catch (err: any) {
     window.hidePopup();
     window.showPopup(`<p style="text-align:center;padding:24px;color:var(--error)">Failed to load image: ${err.message}</p>`);
@@ -132,7 +133,7 @@ async function qiLoadFromClipboard() {
         const blob = await item.getType(imgType);
         const buf = await blob.arrayBuffer();
         qiFileName = "clipboard.png";
-        qiShowImage(new Uint8Array(buf));
+        qiShowImage(new Uint8Array(buf), true);
         return;
       }
     }
@@ -152,16 +153,6 @@ ui.qiDropZone?.addEventListener("drop", (e) => {
   e.stopPropagation();
   const file = e.dataTransfer?.files?.[0];
   if (file) qiLoadFile(file);
-});
-
-// Global paste when quick-image is active
-window.addEventListener("paste", (e) => {
-  if (state.activeTool !== "quick-image") return;
-  const file = (e as ClipboardEvent).clipboardData?.files?.[0];
-  if (file && file.type.startsWith("image/")) {
-    e.preventDefault();
-    qiLoadFile(file);
-  }
 });
 
 // File input
@@ -245,8 +236,7 @@ ui.qiOpenEditor?.addEventListener("click", async () => {
   const mime = mimeMap[ext] || "image/png";
   // Switching tools clears the picture here, so take it first
   const file = new File([qiImageBytes as BlobPart], qiFileName, { type: mime });
-  showToolView("image");
-  imgLoadFiles([file]);
+  void openTool("image", { files: [file] });
 });
 
 // AI Edit
@@ -306,38 +296,15 @@ ui.qiDownload?.addEventListener("click", () => {
 // Reset / New Image
 ui.qiReset?.addEventListener("click", () => qiResetState());
 
-// BG mode toggle
-function qiUpdateBgModeLabel() {
-  if (ui.qiBgMode) ui.qiBgMode.textContent = settings.bgMode === "local" ? "Local" : "remove.bg";
+// The settings here are the ones of the settings panel
+onSetting("bgMode", mode => { ui.qiBgMode.textContent = mode === "local" ? "Local" : "remove.bg"; }, { now: true });
+ui.qiBgMode.addEventListener("click", () => { settings.bgMode = settings.bgMode === "local" ? "api" : "local"; });
+
+ui.qiSettingsToggle.addEventListener("click", () => ui.qiSettingsPanel.classList.toggle("hidden"));
+
+for (const [name, field] of [["bgApiKey", ui.qiBgApiKey], ["openrouterKey", ui.qiOpenrouterKey]] as const) {
+  onSetting(name, key => { if (field.value.trim() !== key) field.value = key; }, { now: true });
+  field.addEventListener("input", () => { settings[name] = field.value.trim(); });
 }
-qiUpdateBgModeLabel();
-ui.qiBgMode?.addEventListener("click", () => {
-  settings.bgMode = settings.bgMode === "local" ? "api" : "local";
-  qiUpdateBgModeLabel();
-  try { localStorage.setItem("convert-bg-mode", settings.bgMode); } catch {}
-  // Sync the main settings panel too
-  if (ui.bgModeToggle) ui.bgModeToggle.textContent = settings.bgMode === "local" ? "Mode: Local" : "Mode: remove.bg API";
-  updateBgUI();
-});
-
-// Settings panel toggle
-ui.qiSettingsToggle?.addEventListener("click", () => {
-  ui.qiSettingsPanel?.classList.toggle("hidden");
-});
-
-// Sync QI settings inputs from stored values
-if (ui.qiBgApiKey) ui.qiBgApiKey.value = settings.bgApiKey;
-if (ui.qiOpenrouterKey) ui.qiOpenrouterKey.value = settings.openrouterKey;
-
-ui.qiBgApiKey?.addEventListener("input", () => {
-  settings.bgApiKey = ui.qiBgApiKey.value.trim();
-  try { localStorage.setItem("convert-bg-api-key", settings.bgApiKey); } catch {}
-  // Sync the main settings input
-  if (ui.bgApiKeyInput) ui.bgApiKeyInput.value = settings.bgApiKey;
-});
-ui.qiOpenrouterKey?.addEventListener("input", () => {
-  settings.openrouterKey = ui.qiOpenrouterKey.value.trim();
-  try { localStorage.setItem("convert-openrouter-key", settings.openrouterKey); } catch {}
-  // Sync the main settings input
-  if (ui.openrouterApiKeyInput) ui.openrouterApiKeyInput.value = settings.openrouterKey;
-});
+onSetting("rescaleLock", on => { ui.qiLockRatio.checked = on; }, { now: true });
+ui.qiLockRatio.addEventListener("change", () => { settings.rescaleLock = ui.qiLockRatio.checked; });

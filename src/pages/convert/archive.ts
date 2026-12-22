@@ -1,7 +1,6 @@
 import type { FileData } from "../../FormatHandler.js";
 import { downloadFile } from "../../app/output-tray.ts";
-import { updateProcessButton } from "../../app/processing.ts";
-import { state } from "../../app/state.ts";
+import { updateConvertButton } from "./results.ts";
 import { createTar } from "../../handlers/archive.js";
 import { withUniqueNames } from "../../utils/file-utils.ts";
 import { autoSelectInputFormat, presentQueueGroup, renderFilePreviews } from "./files.ts";
@@ -21,17 +20,17 @@ const ui = {
 
 /** Temporarily exit queue mode so archive sees all files */
 function suspendQueueForArchive() {
-  if (!convertState.queueSuspended && state.allUploadedFiles.length > 0) {
+  if (!convertState.queueSuspended && convertState.allUploadedFiles.length > 0) {
     convertState.queueSuspended = true;
-    state.selectedFiles = [...state.allUploadedFiles];
-    renderFilePreviews(state.selectedFiles);
+    convertState.selectedFiles = [...convertState.allUploadedFiles];
+    renderFilePreviews(convertState.selectedFiles);
     // Clear format selections since all-files view doesn't map to one input format
     const prevInput = ui.inputList.querySelector(".selected");
     if (prevInput) prevInput.className = "";
     const prevOutput = ui.outputList.querySelector(".selected");
     if (prevOutput) prevOutput.className = "";
     ui.convertButton.className = "disabled";
-    updateProcessButton();
+    updateConvertButton();
     ui.inputSearch.value = "";
     filterButtonList(ui.inputList, "");
   }
@@ -41,12 +40,12 @@ function suspendQueueForArchive() {
 export function restoreQueueFromArchive() {
   if (!convertState.queueSuspended) return;
   convertState.queueSuspended = false;
-  if (state.conversionQueue.length > 1) {
-    presentQueueGroup(state.currentQueueIndex);
-  } else if (state.allUploadedFiles.length > 0) {
-    state.selectedFiles = [...state.allUploadedFiles];
-    renderFilePreviews(state.selectedFiles);
-    autoSelectInputFormat(state.selectedFiles[0]);
+  if (convertState.conversionQueue.length > 1) {
+    presentQueueGroup(convertState.currentQueueIndex);
+  } else if (convertState.allUploadedFiles.length > 0) {
+    convertState.selectedFiles = [...convertState.allUploadedFiles];
+    renderFilePreviews(convertState.selectedFiles);
+    autoSelectInputFormat(convertState.selectedFiles[0]);
   }
 }
 
@@ -72,7 +71,7 @@ ui.createArchiveBtn.addEventListener("click", async () => {
     .map(b => b.getAttribute("data-format")!);
 
   if (!selectedFormats.length) return;
-  const archiveFiles = state.allUploadedFiles.length ? state.allUploadedFiles : state.selectedFiles;
+  const archiveFiles = convertState.allUploadedFiles.length ? convertState.allUploadedFiles : convertState.selectedFiles;
   if (!archiveFiles.length) return alert("No files uploaded.");
 
   let inputFileData: FileData[] = [];

@@ -1,184 +1,194 @@
-import { compressResetState } from "../pages/compress/compress.ts";
-import { imageEditor, imgResetState } from "../pages/image-editor/image-editor.ts";
-import { qiResetState } from "../pages/image/image.ts";
-import { syncImageSettingsUI } from "../settings/old-modal.ts";
-import { settings } from "../settings/store.ts";
-import { updateProcessButton } from "./processing.ts";
-import { renderRecentFiles } from "./recent.ts";
+/**
+ * Shows one page at a time and loads its code and css when it is opened for the first time.
+ *
+ *   openTool("compress", { files })   open a tool, with files to start with if there are any
+ *   goHome()
+ *   <a href="#compress">              does the same as openTool; every tool has its own address (ui/tools.ts)
+ *
+ * Each src/pages/<page>/index.ts exports `page` (see Page below).
+ */
+import { note } from "../ui/kit.ts";
+import { showInMenu } from "../ui/nav.ts";
+import { infoOf, toolAt, type Tool } from "../ui/tools.ts";
 import { state } from "./state.ts";
 
-const ui = {
-  homePage: document.querySelector("#home-page") as HTMLElement,
-  backToHome: document.querySelector("#back-to-home") as HTMLButtonElement,
-  compressDropZone: document.querySelector("#compress-drop-zone") as HTMLDivElement,
-  compressWorkspace: document.querySelector("#compress-workspace") as HTMLDivElement,
+export interface Page {
+  /** The page is on screen again, or for the first time */
+  show?(): void;
+  /** The page is about to be left: stop sounds, forget what should not stay */
+  hide?(): void;
+  /** False if the person wants to stay, e.g. because of changes that are not saved */
+  mayLeave?(): boolean;
+  /** Files from another tool, dropped beside the page's own drop area, or pasted */
+  addFiles?(files: File[]): void;
+  /** Escape was pressed. True if it closed something; otherwise it goes to the home page. */
+  escape?(): boolean;
+}
+
+const PAGES: Record<Tool, [section: string, load: () => Promise<{ page: Page }>]> = {
+  convert: ["convert-page", () => import("../pages/convert/index.ts")],
+  compress: ["compress-page", () => import("../pages/compress/index.ts")],
+  "quick-image": ["quick-image-page", () => import("../pages/image/index.ts")],
+  image: ["image-page", () => import("../pages/image-editor/index.ts")],
+  speech: ["speech-page", () => import("../pages/speech/index.ts")],
+  summarize: ["summarize-page", () => import("../pages/summarize/index.ts")],
+  ocr: ["ocr-page", () => import("../pages/ocr/index.ts")],
+  "pdf-editor": ["pdf-editor-page", () => import("../pages/pdf/index.ts")],
+  editor: ["editor-page", () => import("../pages/video/index.ts")],
 };
 
-// ── Page transition helper ───────────────────────────────────────────────────
-function animatePageIn(el: HTMLElement) {
-  el.classList.remove("page-enter");
-  void el.offsetWidth; // force reflow so re-adding class restarts animation
-  el.classList.add("page-enter");
-  el.addEventListener("animationend", () => el.classList.remove("page-enter"), { once: true });
+const homePage = document.getElementById("home-page")!;
+const sectionOf = (tool: Tool | null) => tool ? document.getElementById(PAGES[tool][0])! : homePage;
+/** The pages whose code is there */
+const loaded = new Map<Tool, Page>();
+const homeListeners = new Set<(shown: boolean) => void>();
+
+/** For the home page, which has no module of its own here: runs with true when it is shown, false when it is left */
+export function onHome(listener: (shown: boolean) => void) {
+  homeListeners.add(listener);
+  listener(state.activeTool === null);
 }
-export let ocrTool: { stopTts: () => void } | undefined;
-export let speechTool: { stopTts: () => void } | undefined;
 
-const compressPage = document.querySelector("#compress-page") as HTMLElement;
-const imagePage = document.querySelector("#image-page") as HTMLElement;
-const quickImagePage = document.querySelector("#quick-image-page") as HTMLElement;
-const speechPage = document.querySelector("#speech-page") as HTMLElement;
-const summarizePage = document.querySelector("#summarize-page") as HTMLElement;
-const ocrPage = document.querySelector("#ocr-page") as HTMLElement;
-const pdfEditorPage = document.querySelector("#pdf-editor-page") as HTMLElement;
-const editorPage    = document.querySelector("#editor-page")     as HTMLElement;
+const addressOf = (tool: Tool | null) => tool ? `#${infoOf(tool).hash}` : location.pathname + location.search;
+const isAt = (tool: Tool | null) => (toolAt(location.hash)?.tool ?? null) === tool;
 
-// ── Lazy AI-tool initialization ──────────────────────────────────────────────
-// Each tool module (and its heavy deps) is imported and initialized the first
-// time its view is opened, then memoized. This keeps speech/summarize/OCR/PDF/
-// editor code out of the initial bundle for users who never open those tools.
-const toolInitPromises = new Map<string, Promise<void>>();
-function ensureToolInit(tool: string): Promise<void> {
-  const existing = toolInitPromises.get(tool);
-  if (existing) return existing;
-  let p: Promise<void>;
-  switch (tool) {
-    case "speech":
-      p = import("../speech-tool.js").then(m => { speechTool = m.initSpeechTool(); });
-      break;
-    case "summarize":
-      p = import("../summarize-tool.js").then(m => { m.initSummarizeTool(); });
-      break;
-    case "ocr":
-      p = import("../ocr-tool.js").then(m => { ocrTool = m.initOcrTool(); });
-      break;
-    case "pdf-editor":
-      p = import("../pdf-editor-tool.js").then(m => { m.initPdfEditorTool(); });
-      break;
-    case "editor":
-      p = import("../editor-page.js").then(m => { m.initEditorPage(); });
-      break;
-    default:
-      return Promise.resolve();
+/** False if the open page doesn't want to be left */
+function change(tool: Tool | null): boolean {
+  const from = state.activeTool;
+  if (from === tool && !sectionOf(tool).classList.contains("hidden")) return true;
+  const page = from && loaded.get(from);
+  if (page) {
+    if (page.mayLeave?.() === false) return false;
+    page.hide?.();
   }
-  // On failure, drop the memo so a later open can retry.
-  p = p.catch(err => { console.error(`[${tool}] init failed:`, err); toolInitPromises.delete(tool); });
-  toolInitPromises.set(tool, p);
-  return p;
-}
-
-export function showHomePage() {
-  if (state.activeTool === "image" && !imageEditor.mayLeave()) return;
-  // Clean up tool state when navigating away
-  if (state.activeTool === "compress") compressResetState();
-  if (state.activeTool === "image") imgResetState();
-  if (state.activeTool === "quick-image") qiResetState();
-  if (state.activeTool === "ocr") ocrTool?.stopTts();
-  if (state.activeTool === "speech") speechTool?.stopTts();
-  state.activeTool = null;
-  document.body.classList.add("tool-view-hidden");
-  document.body.removeAttribute("data-tool");
-  ui.homePage.classList.remove("hidden");
-  ui.backToHome.classList.add("hidden");
-  compressPage.classList.add("hidden");
-  imagePage.classList.add("hidden");
-  quickImagePage.classList.add("hidden");
-  speechPage.classList.add("hidden");
-  summarizePage.classList.add("hidden");
-  ocrPage.classList.add("hidden");
-  pdfEditorPage.classList.add("hidden");
-  editorPage.classList.add("hidden");
-  animatePageIn(ui.homePage);
-  renderRecentFiles();
-}
-
-export function showToolView(tool: "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor") {
-  if (state.activeTool === "image" && tool !== "image" && !imageEditor.mayLeave()) return;
-  // Clean up tool state when switching away
-  if (state.activeTool === "compress" && tool !== "compress") compressResetState();
-  if (state.activeTool === "image" && tool !== "image") imgResetState();
-  if (state.activeTool === "quick-image" && tool !== "quick-image") qiResetState();
-  if (state.activeTool === "ocr" && tool !== "ocr") ocrTool?.stopTts();
-  if (state.activeTool === "speech" && tool !== "speech") speechTool?.stopTts();
+  sectionOf(from).classList.add("hidden");
+  waiting?.remove();
+  waiting = null;
   state.activeTool = tool;
-  // Lazily load+init the tool module on first open (no-op for non-AI tools).
-  void ensureToolInit(tool);
-  document.body.classList.remove("tool-view-hidden");
-  document.body.setAttribute("data-tool", tool);
-  ui.homePage.classList.add("hidden");
-  ui.backToHome.classList.remove("hidden");
-
-  compressPage.classList.add("hidden");
-  imagePage.classList.add("hidden");
-  quickImagePage.classList.add("hidden");
-  speechPage.classList.add("hidden");
-  summarizePage.classList.add("hidden");
-  ocrPage.classList.add("hidden");
-  pdfEditorPage.classList.add("hidden");
-  editorPage.classList.add("hidden");
-
-  let pageEl: HTMLElement | null = null;
-  if (tool === "compress") {
-    compressPage.classList.remove("hidden");
-    pageEl = compressPage;
-    // Auto-enable compression — always on for compress tool
-    if (!settings.compress) {
-      settings.compress = true;
-      try { localStorage.setItem("convert-compress", "true"); } catch {}
-    }
-    // Show drop zone, hide workspace (fresh state)
-    ui.compressDropZone?.classList.remove("hidden");
-    ui.compressWorkspace?.classList.add("hidden");
-  } else if (tool === "image") {
-    imagePage.classList.remove("hidden");
-    pageEl = imagePage;
-    syncImageSettingsUI();
-  } else if (tool === "quick-image") {
-    quickImagePage.classList.remove("hidden");
-    pageEl = quickImagePage;
-  } else if (tool === "speech") {
-    speechPage.classList.remove("hidden");
-    pageEl = speechPage;
-  } else if (tool === "summarize") {
-    summarizePage.classList.remove("hidden");
-    pageEl = summarizePage;
-  } else if (tool === "ocr") {
-    ocrPage.classList.remove("hidden");
-    pageEl = ocrPage;
-  } else if (tool === "pdf-editor") {
-    pdfEditorPage.classList.remove("hidden");
-    pageEl = pdfEditorPage;
-  } else if (tool === "editor") {
-    editorPage.classList.remove("hidden");
-    pageEl = editorPage;
-  } else if (tool === "convert") {
-    pageEl = document.getElementById("file-area");
-  }
-  if (pageEl) animatePageIn(pageEl);
-  updateProcessButton();
+  if (tool) document.body.dataset.tool = tool;
+  else delete document.body.dataset.tool;
+  document.title = tool ? `${infoOf(tool).name} · Morph.it` : "Morph.it, free file tools";
+  showInMenu(tool);
+  const section = sectionOf(tool);
+  section.classList.remove("hidden");
+  section.classList.remove("enter");
+  void section.offsetWidth; // starts the animation again
+  section.classList.add("enter");
+  window.scrollTo(0, 0);
+  for (const listener of homeListeners) listener(tool === null);
+  return true;
 }
 
-// Start on the home page
-document.body.classList.add("tool-view-hidden");
+/** Shown in place of a page whose code is on its way, or didn't arrive */
+let waiting: HTMLElement | null = null;
 
-// Back button
-ui.backToHome.addEventListener("click", showHomePage);
+async function load(tool: Tool): Promise<Page | null> {
+  const section = sectionOf(tool);
+  const existing = loaded.get(tool);
+  if (existing) return existing;
+  section.classList.add("loading");
+  const isOpen = () => state.activeTool === tool;
+  const wait = (content: string | HTMLElement) => {
+    waiting?.remove();
+    waiting = document.createElement("div");
+    waiting.id = "page-loading";
+    waiting.append(content);
+    section.before(waiting);
+  };
+  const slow = setTimeout(() => { if (isOpen()) wait(`Opening ${infoOf(tool).name}…`); }, 400);
+  try {
+    const { page } = await PAGES[tool][1]();
+    loaded.set(tool, page);
+    section.classList.remove("loading");
+    if (isOpen()) { waiting?.remove(); waiting = null; }
+    return page;
+  } catch (error) {
+    console.error(`[${tool}] could not be opened:`, error);
+    // Vite's notice about files that are gone is in load-errors.ts
+    if (isOpen()) wait(note(`${infoOf(tool).name} could not be loaded.`, { bad: true, action: ["Try again", () => void openTool(tool)] }));
+    return null;
+  } finally {
+    clearTimeout(slow);
+  }
+}
 
-// Home card clicks — sub-buttons get priority, otherwise fall through to card's data-tool
-for (const card of document.querySelectorAll<HTMLButtonElement>(".home-card")) {
-  card.addEventListener("click", (e) => {
-    // Check if a sub-button was clicked
-    const sub = (e.target as HTMLElement).closest(".home-card-sub") as HTMLElement | null;
-    if (sub && sub.dataset.tool) {
-      e.stopPropagation();
-      const tool = sub.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
-      showToolView(tool);
-      return;
-    }
-    const tool = card.dataset.tool as "convert" | "compress" | "image" | "quick-image" | "speech" | "summarize" | "ocr" | "pdf-editor" | "editor";
-    if (tool) showToolView(tool);
+/** Opens a tool. False if the open page was not left. */
+export async function openTool(tool: Tool, { files }: { files?: File[] } = {}): Promise<boolean> {
+  const fresh = state.activeTool !== tool;
+  if (!change(tool)) return false;
+  if (!isAt(tool)) history.pushState(null, "", addressOf(tool));
+  const page = await load(tool);
+  if (!page || state.activeTool !== tool) return true;
+  if (fresh || !shown.has(tool)) { shown.add(tool); page.show?.(); }
+  if (files?.length) page.addFiles?.(files);
+  return true;
+}
+const shown = new Set<Tool>();
+
+export function goHome(): boolean {
+  if (!change(null)) return false;
+  if (location.hash) history.pushState(null, "", addressOf(null));
+  return true;
+}
+
+// ── Addresses ──
+function followAddress() {
+  const tool = toolAt(location.hash)?.tool ?? null;
+  if (tool === state.activeTool && loaded.has(tool!)) return;
+  // The page wants to stay, so its address comes back
+  const refused = () => history.replaceState(null, "", addressOf(state.activeTool));
+  if (tool) void openTool(tool).then(left => { if (!left) refused(); });
+  else if (!change(null)) refused();
+}
+window.addEventListener("hashchange", followAddress);
+// The name of the site leads home without loading everything again
+document.querySelector(".word")!.addEventListener("click", e => {
+  const { ctrlKey, metaKey, shiftKey } = e as MouseEvent;
+  if (ctrlKey || metaKey || shiftKey) return;
+  e.preventDefault();
+  goHome();
+});
+followAddress();
+document.documentElement.classList.remove("at-tool");
+
+// ── Files dropped or pasted anywhere ──
+function takeFiles(files: File[]) {
+  if (!state.activeTool) void openTool("convert", { files });
+  else loaded.get(state.activeTool)?.addFiles?.(files);
+}
+const hasFiles = (e: DragEvent) => e.dataTransfer?.types.includes("Files");
+window.addEventListener("dragover", e => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener("drop", e => {
+  if (!hasFiles(e) || e.defaultPrevented) return;
+  e.preventDefault();
+  const files = [...e.dataTransfer!.files];
+  if (files.length) takeFiles(files);
+});
+
+/** The files in the clipboard. Pictures that are all called "image.png" get the time as their name. */
+export function getClipboardFiles(e: ClipboardEvent): File[] {
+  const files = [...e.clipboardData?.items ?? []].filter(i => i.kind === "file").map(i => i.getAsFile()).filter(f => f !== null);
+  return (files.length ? files : [...e.clipboardData?.files ?? []]).map(f => {
+    const ending = /^image\.(\w+)$/.exec(f.name)?.[1];
+    if (!ending) return f;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    return new File([f], `clipboard-${stamp}.${ending}`, { type: f.type, lastModified: f.lastModified });
   });
 }
+window.addEventListener("paste", e => {
+  if (e.defaultPrevented) return;
+  // Text goes into the field that is being typed in
+  const active = document.activeElement as HTMLElement | null;
+  if (active && (/^(INPUT|TEXTAREA)$/.test(active.tagName) || active.isContentEditable)) return;
+  const files = getClipboardFiles(e);
+  if (!files.length) return;
+  e.preventDefault();
+  takeFiles(files);
+});
 
-// Clicking logo goes home
-document.querySelector("#logo")?.addEventListener("click", showHomePage);
+// ── Escape: what is open on the page first, then back to the home page ──
+window.addEventListener("keydown", e => {
+  if (e.key !== "Escape" || e.defaultPrevented || !state.activeTool) return;
+  if (document.getElementById("popup")!.style.display === "block") return;
+  if (!loaded.get(state.activeTool)?.escape?.()) goHome();
+});

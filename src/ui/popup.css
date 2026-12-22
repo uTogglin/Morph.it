@@ -1,0 +1,39 @@
+/* The message box behind window.showPopup() (app/popup.ts), until every page shows its progress itself. */
+#popup-bg { display: none; position: fixed; inset: 0; z-index: 200; background: #0009; }
+#popup {
+  display: none; position: fixed; left: 50%; top: 50%; z-index: 201; transform: translate(-50%, -50%);
+  width: min(520px, calc(100vw - 32px)); max-height: 85vh; overflow-y: auto; padding: 28px; border-radius: 16px;
+  background: var(--t1); color: var(--ink); box-shadow: 0 0 0 1px var(--btnln), 0 30px 70px -10px #000a;
+  font-size: 15px; line-height: 1.5; overflow-wrap: anywhere;
+}
+#popup h2 { margin-bottom: 12px; font-size: 24px; font-weight: 600; letter-spacing: -.035em; line-height: 1.15; }
+#popup p { margin: 8px 0; }
+#popup button {
+  min-height: 44px; margin-top: 14px; padding: 0 20px; border-radius: 10px; font-weight: 500; background: var(--btn);
+  box-shadow: inset 0 0 0 1px var(--btnln), inset 0 1px 0 var(--btntop), 0 1px 2px var(--sh);
+}
+#popup button:hover { background: var(--btnh); }
+#popup button:disabled { color: var(--q); cursor: default; }
+.popup-actions { display: flex; flex-wrap: wrap-reverse; gap: 10px; }
+#popup .search-status { font-size: 14px; color: var(--q); margin: 4px 0; }
+#popup .search-path { margin: 8px 0 4px; min-height: 1.5em; }
+
+.batch-file-row { display: flex; align-items: center; gap: 10px; padding: 6px 4px; border-radius: 6px; }
+.batch-file-icon { width: 18px; flex: none; text-align: center; font-weight: 600; }
+.batch-file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-file-status { flex: none; font-size: 14px; }
+.batch-file-row :is(.batch-file-icon, .batch-file-status) { color: var(--q); }
+.batch-file-done :is(.batch-file-icon, .batch-file-status) { color: var(--color-success); }
+.batch-file-failed :is(.batch-file-icon, .batch-file-status) { color: var(--bad); }
+.batch-file-converting :is(.batch-file-icon, .batch-file-status) { color: var(--r); }
+#popup .batch-skip-btn { min-height: 32px; margin: 0; padding: 0 12px; font-size: 14px; }
+
+/* A notice at the lower edge: storage question on the first visit, files of the site that are gone */
+.toast {
+  position: fixed; left: 50%; bottom: 20px; z-index: 400; transform: translateX(-50%); width: min(620px, calc(100vw - 24px));
+  display: flex; flex-wrap: wrap; align-items: center; gap: 14px 20px; padding: 18px 20px; border-radius: 14px;
+  background: var(--sheet); color: var(--ink); box-shadow: 0 0 0 1px var(--btnln), 0 24px 60px -8px #000c; font-size: 15px; line-height: 1.45;
+}
+.toast > div:first-child { flex: 1 1 300px; }
+.toast b { font-size: 16px; font-weight: 600; }
+.toast .acts { display: flex; gap: 10px; margin-left: auto; }

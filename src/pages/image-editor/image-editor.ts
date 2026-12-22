@@ -1,11 +1,11 @@
 import type { FileData } from "../../FormatHandler.js";
-import { state } from "../../app/state.ts";
 import { removeBackgroundLocally } from "../../bg-removal.ts";
 import { removeBgLocal, removeBgViaApi } from "../../media/background.ts";
 import { applyGaussianBlur, runInpainting } from "../../media/inpaint.ts";
 import { generateImageViaOpenRouter } from "../../media/openrouter.ts";
 import { createImageEditor } from "../../photocraft-editor.ts";
 import { settings } from "../../settings/store.ts";
+import { look } from "../../ui/look.ts";
 
 const ui = {
   imgDropZone: document.querySelector("#img-drop-zone") as HTMLDivElement,
@@ -22,6 +22,8 @@ let imgOriginalUrls: Map<number, string> = new Map();
 let imgProcessedUrls: Map<number, string> = new Map();
 let imgShowAfter: boolean = false;
 let miniPaintReady: boolean = false;
+
+look.onChange(applyMiniPaintTheme);
 
 const IMAGE_TOOL_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif", "avif", "ico", "heif", "heic"]);
 
@@ -51,7 +53,7 @@ function waitForMiniPaint(): Promise<void> {
 }
 
 /** Sync miniPaint theme with the host page */
-export function applyMiniPaintTheme() {
+function applyMiniPaintTheme() {
   try {
     const frame = ui.imgFrame;
     if (!frame || !miniPaintReady) return;
@@ -203,8 +205,6 @@ export function imgLoadFiles(files: File[]) {
   if (imageFiles.length === 0) return;
 
   imgToolFiles = imageFiles;
-  state.selectedFiles = imgToolFiles;
-  state.allUploadedFiles = imgToolFiles;
   ui.imgDropZone?.classList.add("hidden");
   imageEditor.open(imageFiles);
 }

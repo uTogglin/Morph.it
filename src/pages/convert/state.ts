@@ -1,8 +1,22 @@
 /** What the parts of the Convert page share: the lists and the running conversion. */
 import type { ConvertSettings } from "../../convert-settings/model.ts";
-import type { ConvertPathNode } from "../../FormatHandler.js";
+import type { ConvertPathNode, FileData } from "../../FormatHandler.js";
 
 export const convertState = {
+  /** Files of the group that is converted next */
+  selectedFiles: [] as File[],
+  /** All chosen files, before they are split into groups */
+  allUploadedFiles: [] as File[],
+  /** Groups of files of different kinds, converted one after the other */
+  conversionQueue: [] as File[][],
+  currentQueueIndex: 0,
+  /** All chosen files are of the same kind (pictures, videos...) */
+  isSameCategoryBatch: false,
+  /** Name of the folder picked with "Open folder", or null if files were added one by one */
+  activeFolderName: null as string | null,
+  /** The last results, to go on with them in another tool */
+  lastConvertedFiles: [] as FileData[],
+
   /** Category filters of the input and output lists */
   inputCategory: "all",
   outputCategory: "all",

@@ -2,6 +2,7 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload } from "./cdn.ts";
 import { getCachePref } from "./cached-fetch.ts";
 import { speakKitten, stopKitten } from "./kitten-tts.ts";
+import { onSetting, settings } from "./settings/store.ts";
 import { parseKittenVoice, savedVoice, showVoice } from "./tts-voices.ts";
 
 export { savedVoice };
@@ -389,79 +390,21 @@ export function initSpeechTool() {
   const sttResult = document.getElementById("speech-stt-result") as HTMLTextAreaElement;
   const sttCopy = document.getElementById("speech-stt-copy") as HTMLButtonElement;
 
-  // ── Apply saved defaults from settings panel ───────────────────────────
-  try {
-    showVoice(ttsVoice, savedVoice());
+  // ── The controls here and the settings panel show the same settings ────
+  onSetting("ttsVoice", voice => { if (ttsVoice.value !== voice) showVoice(ttsVoice, voice); }, { now: true });
+  ttsVoice.addEventListener("change", () => { settings.ttsVoice = ttsVoice.value; });
 
-    const savedSpeed = localStorage.getItem("convert-tts-speed");
-    if (savedSpeed) {
-      ttsSpeed.value = savedSpeed;
-      const label = `${parseFloat(savedSpeed).toFixed(1)}x`;
-      ttsSpeedLabel.textContent = label;
-      if (speedDisplay) speedDisplay.textContent = label;
-    }
+  onSetting("ttsSpeed", speed => {
+    if (parseFloat(ttsSpeed.value) !== speed) ttsSpeed.value = String(speed);
+    ttsSpeedLabel.textContent = `${speed.toFixed(1)}x`;
+    if (speedDisplay) speedDisplay.textContent = `${speed.toFixed(1)}x`;
+  }, { now: true });
+  ttsSpeed.addEventListener("input", () => { settings.ttsSpeed = parseFloat(ttsSpeed.value); });
 
-    const savedModel = localStorage.getItem("convert-stt-model");
-    if (savedModel) {
-      sttMicModel.value = savedModel;
-      sttFileModel.value = savedModel;
-    }
-
-    const savedLang = localStorage.getItem("convert-stt-language");
-    if (savedLang !== null) {
-      sttLang.value = savedLang;
-      sttFileLang.value = savedLang;
-    }
-  } catch {}
-
-  // ── Sync speech tool changes back to localStorage (& settings panel) ──
-  ttsVoice.addEventListener("change", () => {
-    try { localStorage.setItem("convert-tts-voice", ttsVoice.value); } catch {}
-    const smVoice = document.getElementById("sm-tts-voice") as HTMLSelectElement | null;
-    if (smVoice) showVoice(smVoice, ttsVoice.value);
-  });
-  ttsSpeed.addEventListener("input", () => {
-    try { localStorage.setItem("convert-tts-speed", ttsSpeed.value); } catch {}
-    const smSpeed = document.getElementById("sm-tts-speed") as HTMLInputElement | null;
-    const smLabel = document.getElementById("sm-tts-speed-label") as HTMLSpanElement | null;
-    if (smSpeed) smSpeed.value = ttsSpeed.value;
-    if (smLabel) smLabel.textContent = `${parseFloat(ttsSpeed.value).toFixed(1)}x`;
-  });
-
-  function syncModelToStorage() {
-    // Both mic and file model selects should stay in sync
-    const val = sttMicModel.value;
-    sttFileModel.value = val;
-    try { localStorage.setItem("convert-stt-model", val); } catch {}
-    const smModel = document.getElementById("sm-stt-model") as HTMLSelectElement | null;
-    if (smModel) smModel.value = val;
-  }
-  function syncFileModelToStorage() {
-    const val = sttFileModel.value;
-    sttMicModel.value = val;
-    try { localStorage.setItem("convert-stt-model", val); } catch {}
-    const smModel = document.getElementById("sm-stt-model") as HTMLSelectElement | null;
-    if (smModel) smModel.value = val;
-  }
-  sttMicModel.addEventListener("change", syncModelToStorage);
-  sttFileModel.addEventListener("change", syncFileModelToStorage);
-
-  function syncLangToStorage() {
-    const val = sttLang.value;
-    sttFileLang.value = val;
-    try { localStorage.setItem("convert-stt-language", val); } catch {}
-    const smLang = document.getElementById("sm-stt-language") as HTMLSelectElement | null;
-    if (smLang) smLang.value = val;
-  }
-  function syncFileLangToStorage() {
-    const val = sttFileLang.value;
-    sttLang.value = val;
-    try { localStorage.setItem("convert-stt-language", val); } catch {}
-    const smLang = document.getElementById("sm-stt-language") as HTMLSelectElement | null;
-    if (smLang) smLang.value = val;
-  }
-  sttLang.addEventListener("change", syncLangToStorage);
-  sttFileLang.addEventListener("change", syncFileLangToStorage);
+  onSetting("sttModel", model => { sttMicModel.value = sttFileModel.value = model; }, { now: true });
+  onSetting("sttLanguage", language => { sttLang.value = sttFileLang.value = language; }, { now: true });
+  for (const select of [sttMicModel, sttFileModel]) select.addEventListener("change", () => { settings.sttModel = select.value; });
+  for (const select of [sttLang, sttFileLang]) select.addEventListener("change", () => { settings.sttLanguage = select.value; });
 
   // State
   let currentWavBlob: Blob | null = null;

@@ -1,7 +1,7 @@
 /* ── Video editor ─────────────────────────────────────────────────────────────
    Only for #editor-page. The editor is always dark, also in the site's light theme. */
 
-body[data-tool="editor"]:not(.tool-view-hidden) { overflow: hidden; }
+body[data-tool="editor"] { overflow: hidden; }
 
 #editor-page {
   /* --accent is the site's. White text stays readable on all three fills, the light one is for lines and icons on dark. */
@@ -35,8 +35,8 @@ body[data-tool="editor"]:not(.tool-view-hidden) { overflow: hidden; }
   --font-body: 'Open Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
 
   position: fixed;
-  inset: 0;
-  z-index: 120;
+  inset: var(--nav) 0 0;
+  z-index: 1;
   display: grid;
   grid-template: 'rail list panel preview' 43.8vh 'tools tools tools tools' 40px 'timeline timeline timeline timeline' minmax(0, 1fr) 'bottom bottom bottom bottom' 32px / 53px 165px minmax(0, 1fr) 41.15%;
   width: auto;
@@ -460,7 +460,7 @@ body[data-tool="editor"]:not(.tool-view-hidden) { overflow: hidden; }
 @media (max-width: 860px) {
   #editor-page {
     grid-template: 'preview' minmax(120px, 36vh) 'tools' 42px 'timeline' minmax(0, 1fr) 'bottom' 34px 'rail' 54px / minmax(0, 1fr);
-    height: 100dvh;
+    height: calc(100dvh - var(--nav));
     bottom: auto;
   }
   #editor-page .ve-preview { border: 0; }

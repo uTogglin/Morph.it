@@ -1,0 +1,179 @@
+/* =========================================
+   9b. IMAGE TOOLS PAGE
+   ========================================= */
+
+
+
+/* img-page-header removed — image page now uses shared .tool-page-header */
+
+/* ── Editor container: drop zone + miniPaint iframe + action bar ── */
+#img-editor-container {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  width: 100%;
+}
+
+/* Drop zone (empty state) */
+#img-drop-zone {
+  width: 100%;
+  min-height: calc(100vh - 180px);
+  border: 2px dashed var(--dashed-border);
+  border-radius: var(--radius);
+  background: var(--surface-color);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  cursor: pointer;
+  transition: all var(--transition);
+  user-select: none;
+  position: relative;
+  overflow: hidden;
+}
+#img-drop-zone::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 50% 40%, color-mix(in srgb, var(--accent) 6%, transparent) 0%, transparent 70%);
+  pointer-events: none;
+  transition: opacity var(--transition);
+  opacity: 1;
+}
+#img-drop-zone:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface-color));
+}
+#img-drop-zone:hover::before {
+  opacity: 0;
+}
+#img-drop-zone:hover .img-drop-icon {
+  color: var(--accent);
+  opacity: 0.7;
+  transform: scale(1.05);
+}
+#img-drop-zone.hidden { display: none; }
+.img-drop-icon {
+  color: var(--text-muted);
+  opacity: 0.3;
+  transition: all 0.25s ease;
+}
+.img-drop-text { font-size: 1.2rem; font-weight: 700; color: var(--text-main); }
+.img-drop-sub { font-size: 0.88rem; color: var(--text-muted); }
+.img-drop-formats {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  opacity: 0.5;
+  margin-top: 8px;
+  letter-spacing: 0.02em;
+}
+
+/* miniPaint iframe */
+#minipaint-frame {
+  width: 100%;
+  height: calc(100vh - 100px);
+  min-height: 400px;
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--surface-color);
+}
+#minipaint-frame.hidden { display: none; }
+
+/* Action bar below editor */
+#img-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 16px 16px;
+  background: var(--surface-color);
+  border: 1px solid var(--input-border);
+  border-top: none;
+  border-radius: 0 0 var(--radius) var(--radius);
+  flex-wrap: wrap;
+  margin-bottom: 24px;
+}
+#img-action-bar.hidden { display: none; }
+
+/* Fullscreen mode (browser Fullscreen API) */
+#img-editor-container:fullscreen,
+#img-editor-container:-webkit-full-screen {
+  background: var(--bg-color);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  padding: 0;
+}
+#img-editor-container:fullscreen #minipaint-frame,
+#img-editor-container:-webkit-full-screen #minipaint-frame {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  border-radius: 0;
+  border: none;
+}
+#img-editor-container:fullscreen #img-action-bar,
+#img-editor-container:-webkit-full-screen #img-action-bar {
+  flex-shrink: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  padding-bottom: 16px;
+}
+
+.img-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border: 1px solid var(--input-border);
+  border-radius: 50px;
+  background: var(--surface-color);
+  color: var(--text-main);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--transition);
+  white-space: nowrap;
+}
+.img-action-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.img-action-btn svg {
+  flex-shrink: 0;
+}
+#img-fullscreen-btn svg.hidden { display: none; }
+.img-action-btn--primary {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+  box-shadow: 0 4px 16px var(--accent-dim);
+}
+.img-action-btn--primary:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px var(--accent-dim);
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+.img-action-btn.disabled {
+  filter: grayscale(1) opacity(0.5);
+  pointer-events: none;
+}
+@media only screen and (max-width: 800px) {
+  #minipaint-frame { height: calc(100vh - 150px); min-height: 300px; }
+  #img-action-bar { gap: 8px; padding: 10px 12px; }
+  .img-action-btn { padding: 8px 14px; font-size: 0.82rem; }
+  .img-action-btn span.btn-label { display: none; }
+  #img-editor-container:fullscreen #minipaint-frame { height: auto; }
+
+}

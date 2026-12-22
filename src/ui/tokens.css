@@ -1,0 +1,86 @@
+/* Colours of the three backgrounds. The accent (--r --on --acc --ink-acc --pale --tint) is set by look.ts. */
+:root {
+  color-scheme: dark;
+  --sheet: #1b1b1d;  /* menus, popups */
+  --t1: #0f0f10;  /* background, light end */
+  --t2: #080808;  /* background, dark end */
+  --film: #050505;
+  --ink: #f4f4f5;  /* text */
+  --q: #a3a3a9;  /* quiet text */
+  --ln: #2c2c30;  /* lines */
+  --pen: #6e6e76;  /* edges of fields, marks */
+  --lit: #f7f7f8;  /* the one main button */
+  --onlit: #111113;  /* text on it */
+  --m1: #26262a;  /* mount of a slide */
+  --m2: #1b1b1e;
+  --edge: #47474d;
+  --spill: .3;
+  --sh: #000;  /* shadows */
+  --snd1: #b9f6da;  /* sound is always mint */
+  --snd2: #66d6a8;
+  --sndink: #0b3d2b;
+  --btn: #161618;  /* buttons */
+  --btnh: #202023;  /* under the mouse */
+  --btnln: #313136;  /* their edge */
+  --btntop: #ffffff0d;
+  --grain: linear-gradient(#0000,#0000);
+  --holes: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='22'%3E%3Crect x='4' y='7' width='12' height='9' rx='2.5' fill='%23505056'/%3E%3C/svg%3E");
+  --nav: 64px;  /* height of the menu */
+  --bad: #ff9a8c;  /* went wrong */
+  --badb: #c93a2b;
+  --r: #bda2ff; --on: #121214; --acc: #bda2ff; --ink-acc: #7445d6; --pale: #dfd9f3; --tint: #f5f3fc;
+}
+:root[data-theme=violet] {
+  color-scheme: dark;
+  --sheet: #3a3150;
+  --t1: #2c2339;
+  --t2: #1a1423;
+  --film: #0f0b16;
+  --ink: #f1edf7;
+  --q: #b3a9c3;
+  --ln: #463c57;
+  --pen: #7d7194;
+  --lit: #f4f0fa;
+  --onlit: #1b1426;
+  --m1: #463d57;
+  --m2: #352d44;
+  --edge: #6b6080;
+  --spill: .5;
+  --sh: #0a0610;
+  --snd1: #b9f6da;
+  --snd2: #66d6a8;
+  --sndink: #0b3d2b;
+  --btn: #322841;
+  --btnh: #3d3150;
+  --btnln: #4f4462;
+  --btntop: #ffffff12;
+  --holes: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='22'%3E%3Crect x='4' y='7' width='12' height='9' rx='2.5' fill='%23685c80'/%3E%3C/svg%3E");
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 .7 0 0 0 0 .62 0 0 0 0 .85 0 0 0 .13 -.02'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)'/%3E%3C/svg%3E");
+  --bad: #ff9a8c;
+  --badb: #c93a2b;
+}
+:root[data-theme=light] {
+  color-scheme: light;
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 .7 0 0 0 0 .62 0 0 0 0 .85 0 0 0 .13 -.02'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)'/%3E%3C/svg%3E");
+  --sheet: #f3eefa;
+  --t1: #fbf9fe;
+  --t2: #e6e0ef;
+  --ink: #1d1528;
+  --q: #5f556f;
+  --ln: #cbc2d8;
+  --pen: #9a8fb0;
+  --lit: #21182e;
+  --onlit: #fff;
+  --m1: #fff;
+  --m2: #efeaf6;
+  --edge: #fff;
+  --spill: .22;
+  --sh: #4a3b6655;
+  --btn: #fff;
+  --btnh: #f3edfc;
+  --btnln: #cfc6dd;
+  --btntop: #fff;
+  --bad: #a92a1c;
+  --badb: #b3301f;
+}
+@media (max-width: 700px) { :root { --nav: 70px; } }

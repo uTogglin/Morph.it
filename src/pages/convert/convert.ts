@@ -1,15 +1,13 @@
 import type { ConvertPathNode, FileData, FileFormat, FormatHandler } from "../../FormatHandler.js";
-import { formatElapsed, formatFileSize, getClipboardCopyHtml, getSavedFormat, onConversionComplete } from "../../app/files.ts";
+import { checkMemoryForFiles, formatElapsed, formatFileSize, getClipboardCopyHtml, getSavedFormat, onConversionComplete } from "../../app/files.ts";
 import { downloadFile } from "../../app/output-tray.ts";
-import { applyToolProcessing, attachRedirectHandlers, getRedirectSuggestionHtml, getVideoCompressionHtml } from "../../app/processing.ts";
-import { state } from "../../app/state.ts";
+import { attachRedirectHandlers, finishResults, getRedirectSuggestionHtml } from "./results.ts";
 import { initConvertSettings } from "../../convert-settings/panel.ts";
 import { settings } from "../../settings/store.ts";
 import { initSvgTracePanel } from "../../svg-trace-panel.ts";
 import { withUniqueNames } from "../../utils/file-utils.ts";
 import { cancelWarmUp } from "../../warm-up.ts";
-import { getCompressionNotesHtml } from "../compress/compress.ts";
-import { _failureReasons, type BatchFileState, checkMemoryForFiles, convertFileDirectly, getFailureReasonsHtml, runConcurrent, showBatchProgressPopup, showConversionFailedPopup } from "./engine.ts";
+import { _failureReasons, type BatchFileState, convertFileDirectly, getFailureReasonsHtml, runConcurrent, showBatchProgressPopup, showConversionFailedPopup } from "./engine.ts";
 import { presentQueueGroup } from "./files.ts";
 import { allOptions, findInputOption, getGroupInputOptions, inputKey } from "./inputs.ts";
 import { convertState } from "./state.ts";
@@ -21,7 +19,7 @@ const ui = {
   outputList: document.querySelector("#to-list") as HTMLDivElement,
 };
 
-initSvgTracePanel(ui.inputList, ui.outputList, () => state.selectedFiles);
+initSvgTracePanel(ui.inputList, ui.outputList, () => convertState.selectedFiles);
 const convertSettings = initConvertSettings({
   inputList: ui.inputList, outputList: ui.outputList, convertButton: ui.convertButton, allOptions
 });
@@ -30,7 +28,7 @@ ui.convertButton.onclick = async function () {
 
   cancelWarmUp();
 
-  const inputFiles = state.selectedFiles;
+  const inputFiles = convertState.selectedFiles;
 
   if (inputFiles.length === 0) {
     return alert("Select an input file.");
@@ -38,59 +36,6 @@ ui.convertButton.onclick = async function () {
 
   // ── Memory safety check ──
   if (!checkMemoryForFiles(inputFiles)) return;
-
-  // ── Process mode: resize / remove background without conversion ──
-  if (ui.convertButton.hasAttribute("data-process-mode")) {
-    try {
-      window.showPopup("<h2>Processing...</h2>");
-      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-      let fileData: FileData[] = [];
-      for (const file of inputFiles) {
-        const buf = await file.arrayBuffer();
-        fileData.push({ name: file.name, bytes: new Uint8Array(buf) });
-      }
-
-      fileData = withUniqueNames(await applyToolProcessing(fileData));
-
-      // Image tools: processing now handled via miniPaint action bar
-      {
-        if (fileData.length === 1) {
-          downloadFile(fileData[0].bytes, fileData[0].name);
-        } else if (settings.zipResults) {
-          const zip = new JSZip();
-          for (let i = 0; i < fileData.length; i++) {
-            zip.file(fileData[i].name, fileData[i].bytes);
-            if (i % 10 === 9) {
-              await new Promise(r => requestAnimationFrame(r));
-            }
-          }
-          const zipBytes = await zip.generateAsync({ type: "uint8array" });
-          downloadFile(zipBytes, "processed.zip");
-        } else {
-          for (const f of fileData) {
-            downloadFile(f.bytes, f.name);
-          }
-        }
-
-        const totalSize = fileData.reduce((s, f) => s + f.bytes.length, 0);
-        const compressionHtml = getVideoCompressionHtml(inputFiles, fileData);
-        window.showPopup(
-          `<h2>Processed ${fileData.length} file${fileData.length !== 1 ? "s" : ""}!</h2>` +
-          `<p>Total size: ${formatFileSize(totalSize)}</p>` +
-          compressionHtml +
-          (state.activeTool === "compress" ? getCompressionNotesHtml() : "") +
-          (fileData.length > 1 && settings.zipResults ? `<p>Results delivered as a ZIP archive.</p>` : ``) +
-          `<button onclick="window.hidePopup()">OK</button>`
-        );
-      }
-    } catch (e) {
-      window.hidePopup();
-      alert("Error during processing:\n" + e);
-      console.error(e);
-    }
-    return;
-  }
 
   const outputButton = document.querySelector("#to-list .selected");
   if (!outputButton) return alert("Specify output file format.");
@@ -102,7 +47,7 @@ ui.convertButton.onclick = async function () {
 
   try {
 
-    if (state.isSameCategoryBatch && state.allUploadedFiles.length > 1) {
+    if (convertState.isSameCategoryBatch && convertState.allUploadedFiles.length > 1) {
       // ── Same-category batch: group by exact MIME, convert all, zip if multiple outputs ──
       const groups = new Map<string, { files: File[], inputOption: { format: FileFormat; handler: FormatHandler } }>();
       for (const file of inputFiles) {
@@ -256,7 +201,7 @@ ui.convertButton.onclick = async function () {
         return;
       }
 
-      const processedOutputFiles = withUniqueNames(await applyToolProcessing(allOutputFiles));
+      const processedOutputFiles = withUniqueNames(await finishResults(allOutputFiles));
 
       if (processedOutputFiles.length === 1) {
         downloadFile(processedOutputFiles[0].bytes, processedOutputFiles[0].name);
@@ -275,8 +220,7 @@ ui.convertButton.onclick = async function () {
       }
 
       const totalSize = processedOutputFiles.reduce((s, f) => s + f.bytes.length, 0);
-      const compressionHtml = getVideoCompressionHtml(inputFiles, processedOutputFiles);
-      state.lastConvertedFiles = processedOutputFiles;
+      convertState.lastConvertedFiles = processedOutputFiles;
       const saved = getSavedFormat(processedOutputFiles, outputFormat);
       const redirectHtml1 = getRedirectSuggestionHtml(processedOutputFiles);
       const failureHtml1 = batchFailures.length > 0
@@ -288,7 +232,6 @@ ui.convertButton.onclick = async function () {
       window.showPopup(
         `<h2>Converted ${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} to ${saved.label}!</h2>` +
         `<p>Total size: ${formatFileSize(totalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
-        compressionHtml +
         failureHtml1 +
         getFailureReasonsHtml() +
         skippedHtml1 +
@@ -302,7 +245,7 @@ ui.convertButton.onclick = async function () {
       attachRedirectHandlers();
       onConversionComplete(`${processedOutputFiles.length} file${processedOutputFiles.length !== 1 ? "s" : ""} converted to ${saved.label}`);
 
-    } else if (state.conversionQueue.length > 1) {
+    } else if (convertState.conversionQueue.length > 1) {
       // ── Mixed-category queue: convert current group, advance queue ──
       const inputButton = document.querySelector("#from-list .selected");
       if (!inputButton) return alert("Specify input file format.");
@@ -420,7 +363,7 @@ ui.convertButton.onclick = async function () {
         convertState.inBatch = false;
 
         if (queueSuccessFiles.length > 0) {
-          const processedQueueFiles = withUniqueNames(await applyToolProcessing(queueSuccessFiles));
+          const processedQueueFiles = withUniqueNames(await finishResults(queueSuccessFiles));
           if (processedQueueFiles.length === 1) {
             downloadFile(processedQueueFiles[0].bytes, processedQueueFiles[0].name);
           } else if (settings.zipResults) {
@@ -454,34 +397,34 @@ ui.convertButton.onclick = async function () {
       }
 
       // Advance to next queue group
-      state.currentQueueIndex++;
-      if (state.currentQueueIndex < state.conversionQueue.length) {
+      convertState.currentQueueIndex++;
+      if (convertState.currentQueueIndex < convertState.conversionQueue.length) {
         const queueFailureHtml = queueFailures.length > 0
           ? `<p style="color:#e74c3c"><b>${queueFailures.length} file${queueFailures.length !== 1 ? "s" : ""} failed:</b> ${queueFailures.join(", ")}</p>`
           : ``;
         window.showPopup(
-          `<h2>Group ${state.currentQueueIndex} of ${state.conversionQueue.length} done!</h2>` +
+          `<h2>Group ${convertState.currentQueueIndex} of ${convertState.conversionQueue.length} done!</h2>` +
           `<p>Advancing to next group...</p>` +
           queueFailureHtml +
           `<button onclick="window.hidePopup()">OK</button>`
         );
         setTimeout(() => {
           window.hidePopup();
-          presentQueueGroup(state.currentQueueIndex);
+          presentQueueGroup(convertState.currentQueueIndex);
         }, 1000);
       } else {
-        state.conversionQueue = [];
-        state.currentQueueIndex = 0;
+        convertState.conversionQueue = [];
+        convertState.currentQueueIndex = 0;
         const queueFailureHtml = queueFailures.length > 0
           ? `<p style="color:#e74c3c"><b>${queueFailures.length} file${queueFailures.length !== 1 ? "s" : ""} failed:</b> ${queueFailures.join(", ")}</p>`
           : ``;
         window.showPopup(
           `<h2>All conversions complete!</h2>` +
-          `<p>All ${state.allUploadedFiles.length} files have been converted — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
+          `<p>All ${convertState.allUploadedFiles.length} files have been converted — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
           queueFailureHtml +
           `<button onclick="window.hidePopup()">OK</button>`
         );
-        onConversionComplete(`All ${state.allUploadedFiles.length} files converted`);
+        onConversionComplete(`All ${convertState.allUploadedFiles.length} files converted`);
       }
 
     } else {
@@ -648,7 +591,7 @@ ui.convertButton.onclick = async function () {
         return;
       }
 
-      const processedSingleFiles = withUniqueNames(await applyToolProcessing(singleResults));
+      const processedSingleFiles = withUniqueNames(await finishResults(singleResults));
       if (processedSingleFiles.length === 1) {
         downloadFile(processedSingleFiles[0].bytes, processedSingleFiles[0].name);
       } else if (settings.zipResults) {
@@ -668,8 +611,7 @@ ui.convertButton.onclick = async function () {
       }
 
       const singleTotalSize = processedSingleFiles.reduce((s, f) => s + f.bytes.length, 0);
-      const compressionHtml = getVideoCompressionHtml(inputFiles, processedSingleFiles);
-      state.lastConvertedFiles = processedSingleFiles;
+      convertState.lastConvertedFiles = processedSingleFiles;
       const saved = getSavedFormat(processedSingleFiles, outputOption.format);
       const redirectHtml3 = getRedirectSuggestionHtml(processedSingleFiles);
       const singleFailureHtml = singleFailures.length > 0
@@ -681,7 +623,6 @@ ui.convertButton.onclick = async function () {
       window.showPopup(
         `<h2>Converted ${processedSingleFiles.length} file${processedSingleFiles.length !== 1 ? "s" : ""} to ${saved.label}!</h2>` +
         `<p>Size: ${formatFileSize(singleTotalSize)} — took ${formatElapsed(Date.now() - _convertStartTime)}</p>` +
-        compressionHtml +
         singleFailureHtml +
         getFailureReasonsHtml() +
         singleSkippedHtml +
@@ -703,7 +644,7 @@ ui.convertButton.onclick = async function () {
       `<h2>Conversion failed</h2>` +
       `<p>An unexpected error occurred during conversion.</p>` +
       `<p style="opacity:0.7;font-size:0.9em">${e instanceof Error ? e.message : String(e)}</p>` +
-      `<p style="opacity:0.7;font-size:0.9em">Check the activity log in the top-right corner for details.</p>` +
+      `<p style="opacity:0.7;font-size:0.9em">More about it is in Settings, under Problems.</p>` +
       `<button onclick="window.hidePopup()">OK</button>`
     );
 

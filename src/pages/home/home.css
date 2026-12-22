@@ -1,0 +1,58 @@
+/* home */
+.run { position: relative; width: 1440px; height: 580px; margin: 0 auto; }
+.run::before, .run::after { content: ""; position: absolute; z-index: -1; border-radius: 60px; filter: blur(50px); pointer-events: none; }
+.run::before { left: 40px; top: 20px; width: 430px; height: 440px; background: #7f93bd; opacity: .3; }
+.run::after { left: 1090px; top: 130px; width: 300px; height: 400px; background: var(--acc); opacity: .3; }
+.run canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.run .lab { right: auto; bottom: auto; }
+.ja { left: 76px; top: 444px; }
+.pa { left: 1310px; top: 511px; }
+.dz { position: absolute; left: 500px; top: 302px; width: 556px; height: 266px; padding: 44px 0 0 52px; color: #161618; cursor: pointer; isolation: isolate; }
+.dzs { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; overflow: visible; filter: drop-shadow(0 0 34px color-mix(in srgb,var(--acc) 30%,transparent)) drop-shadow(0 16px 22px #0a061080); }
+.dash { fill: none; stroke: var(--ink-acc); stroke-opacity: .55; stroke-width: 1.5; stroke-dasharray: 7 7; }
+.dz:hover .dash { stroke-opacity: 1; }
+.dz.over .dash { stroke-opacity: 1; stroke-width: 3; }
+.dz h1 { font-size: 49px; line-height: 1.02; letter-spacing: -.045em; }
+.dz>div { display: flex; align-items: center; gap: 20px; margin-top: 22px; }
+.dz .go { background: #161618; color: #fff; height: 56px; font-size: 18px; }
+.dz .go:hover { background: var(--ink-acc); }
+.dz p { font-size: 15px; line-height: 1.4; font-weight: 500; }
+.wv { display: grid; grid-template-columns: repeat(8,1fr); width: 1372px; margin: 38px auto 0; }
+.ft { padding: 44px 24px 34px; text-align: center; font-size: 14px; }
+.ft a { color: var(--q); padding: 12px; }
+.ft a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+.wv a { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.wv i { position: relative; isolation: isolate; width: 84px; height: 80px; display: grid; place-items: center; color: #161618; transition: transform .18s; }
+.wv a:hover i { transform: translateY(-4px); }
+.wv .i { width: 30px; height: 30px; stroke-width: 1.7; }
+.wv a:hover b { color: var(--r); }
+.wv b { font-size: 17px; font-weight: 600; letter-spacing: -.025em; line-height: 1.2; margin: 13px 0 4px; white-space: nowrap; }
+.wv small { font-size: 14px; line-height: 1.35; color: var(--q); max-width: 152px; text-wrap: balance; }
+@media(max-width:700px) {
+.run { width: 390px; height: 624px; }
+.run canvas { height: 336px; }
+.run::before { left: 10px; top: 10px; width: 180px; height: 190px; }
+.run::after { left: 230px; top: 200px; width: 140px; height: 150px; }
+.ja { left: 28px; top: 195px; }
+.run .lab { height: 26px; font-size: 14px; padding: 0 9px; }
+.pa { left: 314px; top: 307px; }
+.dz { left: 16px; top: 366px; width: 358px; height: 262px; padding: 34px 0 0 34px; }
+.dz h1 { font-size: 36px; }
+.dz>div { flex-direction: column; align-items: flex-start; gap: 12px; margin-top: 12px; }
+.dz p { order: -1; }
+.dz .go { height: 52px; }
+.wv { grid-template-columns: 1fr 1fr; width: auto; margin: 22px 16px 44px; gap: 28px 10px; }
+}
+
+/* 701 to 1439: the picture and the sheet of the tools keep their place, scaled to the window. 1440 and up is untouched. */
+@media(min-width:701px) and (max-width:1439px) {
+.run { width: 100vw; height: calc(100vw*.40 + 292px); }
+.run canvas { height: calc(100vw*.4028); }
+.run::before, .run::after { display: none; }
+.run .lab { left: calc(100vw*var(--lx)); top: calc(100vw*var(--ly)); }
+.ja { --lx: .053; --ly: .308; }
+.pa { --lx: .905; --ly: .355; }
+.dz { left: 50%; margin-left: -300px; width: 600px; top: calc(100vw*.4 + 6px); height: 262px; }
+.wv { width: auto; max-width: 1100px; padding: 0 32px 40px; grid-template-columns: repeat(4,1fr); gap: 32px 12px; margin-top: 26px; }
+}
+@media(max-width:389px) { .run { width: 100%; } .run::after { width: 120px; } .dz { left: 12px; right: 12px; width: auto; } }

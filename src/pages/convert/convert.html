@@ -1,0 +1,54 @@
+  <section id="convert-page" class="page legacy tool-page hidden">
+    <div class="tool-page-header">
+      <h2>Convert</h2>
+    </div>
+    <input id="file-input" type="file" multiple hidden>
+
+    <div id="file-area">
+      <h2>Click to add your file</h2>
+      <p id="drop-hint-text">or drag and drop it here</p>
+    </div>
+
+    <!-- Files of earlier visits, while no file is chosen -->
+    <div id="recent-history" class="recent-history hidden">
+      <div class="recent-header">
+        <h3 class="recent-title">Recent files</h3>
+        <button class="recent-clear" id="recent-clear">Clear</button>
+      </div>
+      <div class="recent-list" id="recent-list"></div>
+    </div>
+
+    <div id="archive-panel">
+      <span class="archive-panel-title">Archive uploaded files</span>
+      <div class="archive-fmt-grid">
+        <button class="archive-fmt-btn" data-format="zip">.zip</button>
+        <button class="archive-fmt-btn" data-format="7z">.7z</button>
+        <button class="archive-fmt-btn" data-format="tar">.tar</button>
+        <button class="archive-fmt-btn" data-format="tgz">.tar.gz</button>
+        <button class="archive-fmt-btn" data-format="gz">.gz <span class="archive-fmt-note">per file</span></button>
+      </div>
+      <button id="create-archive-btn" class="disabled">Create Archives</button>
+    </div>
+
+    <div id="format-containers">
+
+      <div id="from-container" class="format-container">
+        <h2>Convert from:</h2>
+        <input type="text" id="search-from" class="search" placeholder="Search">
+        <div id="from-list" class="format-list">
+
+        </div>
+      </div>
+
+      <div id="to-container" class="format-container">
+        <h2>Convert to:</h2>
+        <input type="text" id="search-to" class="search" placeholder="Search">
+        <div id="to-list" class="format-list">
+
+        </div>
+      </div>
+
+    </div>
+
+    <button id="convert-button" class="disabled">Convert</button>
+  </section>

@@ -1,10 +1,9 @@
 import { escapeHtml } from "../../app/files.ts";
-import { updateProcessButton } from "../../app/processing.ts";
-import { state } from "../../app/state.ts";
+import { showRecentFiles } from "../../app/recent.ts";
+import { updateConvertButton } from "./results.ts";
 import { getCachedDetectedMime, prescanFiles } from "../../utils/detect-format.js";
 import { pickInput } from "../../utils/pick-input.js";
-import { imgLoadFiles } from "../image-editor/image-editor.ts";
-import { filterButtonList } from "./formats.ts";
+import { filterButtonList, formatsReady } from "./formats.ts";
 import { allOptions, getMediaCategory } from "./inputs.ts";
 import { convertState } from "./state.ts";
 
@@ -26,17 +25,18 @@ ui.fileSelectArea.onclick = () => {
 
 /** Reset UI back to the initial upload prompt state */
 function resetToUploadPrompt() {
-  state.selectedFiles = [];
-  state.allUploadedFiles = [];
-  state.conversionQueue = [];
-  state.currentQueueIndex = 0;
+  convertState.selectedFiles = [];
+  convertState.allUploadedFiles = [];
+  convertState.conversionQueue = [];
+  convertState.currentQueueIndex = 0;
   ui.fileSelectArea.classList.remove("has-file");
   ui.fileSelectArea.innerHTML = `
     <h2>Drop files here</h2>
     <p><span id="drop-hint-text">or </span>click to browse</p>
     <button class="browse-btn" onclick="document.getElementById('file-input').click(); event.stopPropagation();">Browse files</button>
   `;
-  state.activeFolderName = null;
+  convertState.activeFolderName = null;
+  showRecentFiles(true);
   ui.archivePanel.classList.remove("visible");
   appendFolderButton();
   // Clear format selections
@@ -45,8 +45,6 @@ function resetToUploadPrompt() {
   const prevOutput = ui.outputList.querySelector(".selected");
   if (prevOutput) prevOutput.className = "";
   ui.convertButton.className = "disabled";
-  ui.convertButton.textContent = "Convert";
-  ui.convertButton.removeAttribute("data-process-mode");
   ui.inputSearch.value = "";
   ui.outputSearch.value = "";
   convertState.inputCategory = "all";
@@ -65,14 +63,15 @@ function resetToUploadPrompt() {
  */
 export const renderFilePreviews = (files: File[]) => {
   ui.fileSelectArea.classList.add("has-file");
+  showRecentFiles(false);
   ui.fileSelectArea.innerHTML = "";
 
   const header = document.createElement("div");
   header.className = "file-preview-header";
 
   const countLabel = document.createElement("span");
-  if (state.conversionQueue.length > 1) {
-    countLabel.textContent = `Group ${state.currentQueueIndex + 1} of ${state.conversionQueue.length} — ${files.length} file${files.length !== 1 ? "s" : ""}`;
+  if (convertState.conversionQueue.length > 1) {
+    countLabel.textContent = `Group ${convertState.currentQueueIndex + 1} of ${convertState.conversionQueue.length} — ${files.length} file${files.length !== 1 ? "s" : ""}`;
   } else {
     countLabel.textContent = files.length === 1
       ? "1 file selected"
@@ -127,31 +126,31 @@ export const renderFilePreviews = (files: File[]) => {
     removeBtn.title = "Remove file";
     removeBtn.onclick = (e) => {
       e.stopPropagation();
-      const idx = state.selectedFiles.indexOf(file);
-      if (idx !== -1) state.selectedFiles.splice(idx, 1);
-      const allIdx = state.allUploadedFiles.indexOf(file);
-      if (allIdx !== -1) state.allUploadedFiles.splice(allIdx, 1);
+      const idx = convertState.selectedFiles.indexOf(file);
+      if (idx !== -1) convertState.selectedFiles.splice(idx, 1);
+      const allIdx = convertState.allUploadedFiles.indexOf(file);
+      if (allIdx !== -1) convertState.allUploadedFiles.splice(allIdx, 1);
 
       // Also update conversionQueue if active
-      if (state.conversionQueue.length > 1) {
-        state.conversionQueue[state.currentQueueIndex] = state.selectedFiles;
-        if (state.selectedFiles.length === 0) {
-          state.conversionQueue.splice(state.currentQueueIndex, 1);
-          if (state.conversionQueue.length === 0) {
+      if (convertState.conversionQueue.length > 1) {
+        convertState.conversionQueue[convertState.currentQueueIndex] = convertState.selectedFiles;
+        if (convertState.selectedFiles.length === 0) {
+          convertState.conversionQueue.splice(convertState.currentQueueIndex, 1);
+          if (convertState.conversionQueue.length === 0) {
             resetToUploadPrompt();
             return;
           }
-          if (state.currentQueueIndex >= state.conversionQueue.length) state.currentQueueIndex = state.conversionQueue.length - 1;
-          presentQueueGroup(state.currentQueueIndex);
+          if (convertState.currentQueueIndex >= convertState.conversionQueue.length) convertState.currentQueueIndex = convertState.conversionQueue.length - 1;
+          presentQueueGroup(convertState.currentQueueIndex);
           return;
         }
       }
 
-      if (state.selectedFiles.length === 0) {
+      if (convertState.selectedFiles.length === 0) {
         resetToUploadPrompt();
       } else {
-        renderFilePreviews(state.selectedFiles);
-        autoSelectInputFormat(state.selectedFiles[0]);
+        renderFilePreviews(convertState.selectedFiles);
+        autoSelectInputFormat(convertState.selectedFiles[0]);
       }
     };
 
@@ -165,61 +164,37 @@ export const renderFilePreviews = (files: File[]) => {
   ui.archivePanel.classList.add("visible");
 
   // Show folder indicator when in folder mode
-  if (state.activeFolderName) {
+  if (convertState.activeFolderName) {
     const indicator = document.createElement("div");
     indicator.className = "folder-indicator";
-    indicator.innerHTML = `&#128193; <strong>${escapeHtml(state.activeFolderName)}</strong> &mdash; ${state.allUploadedFiles.length} file${state.allUploadedFiles.length !== 1 ? "s" : ""}`;
+    indicator.innerHTML = `&#128193; <strong>${escapeHtml(convertState.activeFolderName)}</strong> &mdash; ${convertState.allUploadedFiles.length} file${convertState.allUploadedFiles.length !== 1 ? "s" : ""}`;
     header.insertBefore(indicator, header.firstChild);
   }
 };
 
-/**
- * Validates and stores user selected files. Works for both manual
- * selection and file drag-and-drop.
- * @param event Either a file input element's "change" event,
- * or a "drop" event.
- */
-const fileSelectHandler = async (event: Event) => {
-
-  let inputFiles;
-
-  if (event instanceof DragEvent) {
-    inputFiles = event.dataTransfer?.files;
-    if (inputFiles) event.preventDefault();
-  } else if (event instanceof ClipboardEvent) {
-    const clipFiles = getClipboardFiles(event);
-    if (clipFiles.length === 0) return;
-    event.preventDefault();
-    inputFiles = clipFiles as unknown as FileList;
-  } else {
-    const target = event.target;
-    if (!(target instanceof HTMLInputElement)) return;
-    inputFiles = target.files;
-  }
-
-  if (!inputFiles) return;
-  const newFiles = Array.from(inputFiles);
+/** Adds files to the chosen ones, from the file picker, another tool, dropped or pasted */
+export async function addFiles(newFiles: File[]) {
   if (newFiles.length === 0) return;
 
   // Append to existing files if any, deduplicating by name+size
-  const existing = new Set(state.allUploadedFiles.map(f => `${f.name}|${f.size}`));
-  const merged = [...state.allUploadedFiles, ...newFiles.filter(f => !existing.has(`${f.name}|${f.size}`))];
+  const existing = new Set(convertState.allUploadedFiles.map(f => `${f.name}|${f.size}`));
+  const merged = [...convertState.allUploadedFiles, ...newFiles.filter(f => !existing.has(`${f.name}|${f.size}`))];
   merged.sort((a, b) => a.name === b.name ? 0 : (a.name < b.name ? -1 : 1));
   const files = merged;
-  state.allUploadedFiles = files;
+  convertState.allUploadedFiles = files;
 
   // Pre-scan files for magic-byte MIME detection before categorization
   await prescanFiles(files);
 
   // Determine if all files share the same media category
   const categories = new Set(files.map(f => getMediaCategory(f)));
-  state.isSameCategoryBatch = categories.size === 1;
+  convertState.isSameCategoryBatch = categories.size === 1;
 
-  if (state.isSameCategoryBatch) {
+  if (convertState.isSameCategoryBatch) {
     // Same category: show all files, auto-select input format from first file
-    state.conversionQueue = [];
-    state.currentQueueIndex = 0;
-    state.selectedFiles = files;
+    convertState.conversionQueue = [];
+    convertState.currentQueueIndex = 0;
+    convertState.selectedFiles = files;
     renderFilePreviews(files);
     autoSelectInputFormat(files[0]);
   } else {
@@ -230,18 +205,20 @@ const fileSelectHandler = async (event: Event) => {
       if (!groupMap.has(cat)) groupMap.set(cat, []);
       groupMap.get(cat)!.push(file);
     }
-    state.conversionQueue = Array.from(groupMap.values());
-    state.currentQueueIndex = 0;
-    presentQueueGroup(state.currentQueueIndex);
+    convertState.conversionQueue = Array.from(groupMap.values());
+    convertState.currentQueueIndex = 0;
+    presentQueueGroup(convertState.currentQueueIndex);
   }
-  updateProcessButton();
-
-  // Reset file input so re-selecting the same file triggers change
-  ui.fileInput.value = "";
-};
+  updateConvertButton();
+}
 
 /** Auto-select the input format button for a given file. */
 export function autoSelectInputFormat(file: File) {
+  if (!allOptions.length) {
+    // Chosen while the lists were still being made
+    void formatsReady.then(() => { if (allOptions.length && convertState.selectedFiles.includes(file)) autoSelectInputFormat(file); });
+    return;
+  }
   const buttons = Array.from(ui.inputList.children)
     .filter(button => button instanceof HTMLButtonElement && button.hasAttribute("format-index"))
     .map(button => ({ button: button as HTMLButtonElement, ...allOptions[Number(button.getAttribute("format-index"))] }));
@@ -254,7 +231,7 @@ export function autoSelectInputFormat(file: File) {
     // Don't keep the format of an earlier file
     const previous = ui.inputList.querySelector(".selected");
     if (previous) previous.className = "";
-    if (!state.isSameCategoryBatch || state.allUploadedFiles.length < 2) ui.convertButton.className = "disabled";
+    if (!convertState.isSameCategoryBatch || convertState.allUploadedFiles.length < 2) ui.convertButton.className = "disabled";
     ui.inputSearch.value = file.name.split(".").pop()?.toLowerCase() || "";
   }
   filterButtonList(ui.inputList, ui.inputSearch.value);
@@ -262,8 +239,8 @@ export function autoSelectInputFormat(file: File) {
 
 /** Present a specific queue group for conversion */
 export function presentQueueGroup(index: number) {
-  const group = state.conversionQueue[index];
-  state.selectedFiles = group;
+  const group = convertState.conversionQueue[index];
+  convertState.selectedFiles = group;
   renderFilePreviews(group);
   autoSelectInputFormat(group[0]);
 
@@ -271,65 +248,13 @@ export function presentQueueGroup(index: number) {
   const prevOutput = ui.outputList.querySelector(".selected");
   if (prevOutput) prevOutput.className = "";
   ui.convertButton.className = "disabled";
-  updateProcessButton();
+  updateConvertButton();
 }
 
-// Add the file selection handler to both the file input element and to
-// the window as a drag-and-drop event, and to the clipboard paste event.
-ui.fileInput.addEventListener("change", fileSelectHandler);
-window.addEventListener("drop", (e) => {
-  // On dedicated tool pages, let those tools handle drops
-  if (state.activeTool === "compress" || state.activeTool === "image" || state.activeTool === "speech" || state.activeTool === "summarize" || state.activeTool === "ocr" || state.activeTool === "pdf-editor") return;
-  fileSelectHandler(e);
-});
-window.addEventListener("dragover", e => e.preventDefault());
-/** Extract File objects from a ClipboardEvent, checking both items and files.
- *  Renames generic clipboard image names (e.g. "image.png") to timestamped
- *  names so users can distinguish multiple pastes. */
-function getClipboardFiles(e: ClipboardEvent): File[] {
-  const files: File[] = [];
-  const items = e.clipboardData?.items;
-  if (items) {
-    for (const item of items) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) files.push(file);
-      }
-    }
-  }
-  // Fall back to clipboardData.files if items yielded nothing
-  if (files.length === 0 && e.clipboardData?.files.length) {
-    files.push(...Array.from(e.clipboardData.files));
-  }
-  // Rename generic clipboard image names like "image.png"
-  return files.map(f => {
-    if (/^image\.\w+$/.test(f.name)) {
-      const ext = f.name.split(".").pop();
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-      return new File([f], `clipboard-${stamp}.${ext}`, { type: f.type, lastModified: f.lastModified });
-    }
-    return f;
-  });
-}
-
-window.addEventListener("paste", (e) => {
-  // Don't intercept paste if the user is typing in an input, textarea, or
-  // contentEditable element — let the browser handle normal text paste
-  const active = document.activeElement;
-  if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || (active as HTMLElement).isContentEditable)) {
-    return;
-  }
-
-  const pastedFiles = getClipboardFiles(e);
-
-  // On image page, redirect paste to image tools
-  if (state.activeTool === "image" && pastedFiles.length > 0) {
-    e.preventDefault();
-    imgLoadFiles(pastedFiles);
-    return;
-  }
-
-  fileSelectHandler(e);
+ui.fileInput.addEventListener("change", () => {
+  const files = [...ui.fileInput.files ?? []];
+  ui.fileInput.value = ""; // so that the same file can be chosen again
+  void addFiles(files);
 });
 
 // ── Folder input via hidden webkitdirectory input ──
@@ -365,7 +290,7 @@ folderInput.addEventListener("change", async () => {
 
   // Extract folder name from webkitRelativePath (format: "FolderName/file.ext")
   const firstPath = (fileList[0] as any).webkitRelativePath as string || "";
-  state.activeFolderName = firstPath.split("/")[0] || "Folder";
+  convertState.activeFolderName = firstPath.split("/")[0] || "Folder";
 
   // Sort alphabetically for consistency
   files.sort((a, b) => a.name.localeCompare(b.name));
@@ -374,14 +299,14 @@ folderInput.addEventListener("change", async () => {
   await prescanFiles(files);
 
   // Feed into the existing pipeline
-  state.allUploadedFiles = files;
+  convertState.allUploadedFiles = files;
   const categories = new Set(files.map(f => getMediaCategory(f)));
-  state.isSameCategoryBatch = categories.size === 1;
+  convertState.isSameCategoryBatch = categories.size === 1;
 
-  if (state.isSameCategoryBatch) {
-    state.conversionQueue = [];
-    state.currentQueueIndex = 0;
-    state.selectedFiles = files;
+  if (convertState.isSameCategoryBatch) {
+    convertState.conversionQueue = [];
+    convertState.currentQueueIndex = 0;
+    convertState.selectedFiles = files;
     renderFilePreviews(files);
     autoSelectInputFormat(files[0]);
   } else {
@@ -391,11 +316,11 @@ folderInput.addEventListener("change", async () => {
       if (!groupMap.has(cat)) groupMap.set(cat, []);
       groupMap.get(cat)!.push(file);
     }
-    state.conversionQueue = Array.from(groupMap.values());
-    state.currentQueueIndex = 0;
-    presentQueueGroup(state.currentQueueIndex);
+    convertState.conversionQueue = Array.from(groupMap.values());
+    convertState.currentQueueIndex = 0;
+    presentQueueGroup(convertState.currentQueueIndex);
   }
-  updateProcessButton();
+  updateConvertButton();
   folderInput.value = "";
 });
 

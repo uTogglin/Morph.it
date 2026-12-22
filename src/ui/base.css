@@ -1,0 +1,39 @@
+/* Plain elements and the page as a whole. Sections that still have the class "legacy" keep the old rules. */
+*, *::before, *::after { box-sizing: border-box; }
+:where(:not(.legacy, .legacy *)) { margin: 0; }
+html { scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
+body {
+  margin: 0;
+  font: 400 16px/1.5 "Instrument Sans", system-ui, sans-serif;
+  color: var(--ink);
+  min-height: 100vh;
+  background: var(--grain), radial-gradient(ellipse 70% 80% at 34% 42%, var(--t1), var(--t2)) fixed;
+  background-color: var(--t2);
+  -webkit-font-smoothing: antialiased;
+}
+:is(h1, h2, h3):where(:not(.legacy *)) { font-weight: 500; letter-spacing: -.025em; line-height: 1.05; }
+a:where(:not(.legacy *)) { color: inherit; text-decoration: none; }
+:is(button, input, textarea, select):where(:not(.legacy *)) { font: inherit; color: inherit; }
+:is(button, input):where(:not(.legacy *)) { background: none; border: 0; padding: 0; cursor: pointer; }
+textarea:where(:not(.legacy *)) { background: none; border: 0; padding: 0; outline: 0; resize: none; }
+:focus-visible { outline: 2px solid var(--r); outline-offset: 4px; border-radius: 4px; }
+input::placeholder, textarea::placeholder { color: var(--q); opacity: 1; }
+[hidden] { display: none !important; }
+
+main { display: block; overflow-x: clip; }
+
+/* One section per page, shown by app/shell.ts. Hidden from the eye until its css and code are there. */
+.page.hidden, .at-tool #home-page { display: none; }
+.page.loading { visibility: hidden; }
+.page.enter { animation: page-in .22s ease-out; }
+@keyframes page-in { from { opacity: 0; } }
+#page-loading { display: flex; align-items: center; gap: 14px; justify-content: center; min-height: 50vh; color: var(--q); }
+
+.i { width: 22px; height: 22px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; }
+.q { color: var(--q); font-size: 15px; }
+/* For screen readers only */
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

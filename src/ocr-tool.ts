@@ -1,3 +1,4 @@
+import { onSetting } from "./settings/store.ts";
 import { getTts, savedVoice, encodeWavFromChunks } from "./speech-tool.js";
 import { chooseEngine, recognizeText } from "./ocr/index.ts";
 import { openPdf } from "./utils/pdfjs.ts";
@@ -25,6 +26,7 @@ export function initOcrTool() {
   const dropText = document.getElementById("ocr-drop-text") as HTMLSpanElement;
   const fileInput = document.getElementById("ocr-file-input") as HTMLInputElement;
   const langSelect = document.getElementById("ocr-lang") as HTMLSelectElement;
+  onSetting("ocrLanguage", language => { langSelect.value = language; }, { now: true });
   const extractBtn = document.getElementById("ocr-extract-btn") as HTMLButtonElement;
   const progress = document.getElementById("ocr-progress") as HTMLDivElement;
   const progressFill = progress.querySelector(".speech-progress-fill") as HTMLDivElement;

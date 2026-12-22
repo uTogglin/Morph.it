@@ -1,0 +1,8 @@
+/* What every page needs. A page's own css is loaded with its code (src/pages/<page>). */
+@import "./tokens.css";
+@import "./base.css";
+@import "./controls.css";
+@import "./kit.css";
+@import "./nav.css";
+@import "./popup.css";
+@import "./legacy.css";

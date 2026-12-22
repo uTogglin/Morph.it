@@ -1,64 +1,31 @@
-// ── In-app console log capture ─────────────────────────────────────────────
-interface AppLogEntry { level: "error" | "warn" | "info"; msg: string; time: string; }
-export const appLogBuffer: AppLogEntry[] = [];
+/** Keeps the errors and warnings of this visit for "Problems" in the settings. They stay on the device. */
+export interface LogEntry { level: "error" | "warn"; msg: string; time: string }
 
-function _fmtArg(a: unknown): string {
+const entries: LogEntry[] = [];
+const listeners = new Set<() => void>();
+const MAX = 1000;
+
+function textOf(a: unknown): string {
   if (a instanceof Error) return `${a.message}${a.stack ? "\n" + a.stack : ""}`;
   if (typeof a === "object" && a !== null) { try { return JSON.stringify(a, null, 2); } catch { return String(a); } }
   return String(a);
 }
-
-let _errorCount = 0;
-function _appendAppLog(level: AppLogEntry["level"], args: unknown[]) {
-  const msg = args.map(_fmtArg).join(" ");
+function add(level: LogEntry["level"], args: unknown[]) {
   const now = new Date();
-  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
-    .map(n => n.toString().padStart(2, "0")).join(":");
-  const entry: AppLogEntry = { level, msg, time };
-  appLogBuffer.push(entry);
-  if (appLogBuffer.length > 1000) appLogBuffer.splice(0, appLogBuffer.length - 1000);
-  if (level === "error") _errorCount++;
-  const badge = document.getElementById("log-badge");
-  if (badge) {
-    badge.textContent = String(_errorCount);
-    badge.classList.toggle("hidden", _errorCount === 0);
-  }
-  const list = document.getElementById("app-log-list");
-  if (list) {
-    // Prepend new entry instead of full rebuild
-    const empty = list.querySelector(".app-log-empty");
-    if (empty) empty.remove();
-    const row = document.createElement("div");
-    row.className = `app-log-row app-log-${entry.level}`;
-    const timeEl = document.createElement("span"); timeEl.className = "app-log-time"; timeEl.textContent = entry.time;
-    const lbl = document.createElement("span"); lbl.className = "app-log-level"; lbl.textContent = entry.level.toUpperCase();
-    const msgEl = document.createElement("span"); msgEl.className = "app-log-msg"; msgEl.textContent = entry.msg;
-    row.append(timeEl, lbl, msgEl);
-    list.prepend(row);
-  }
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
+  entries.push({ level, msg: args.map(textOf).join(" "), time });
+  if (entries.length > MAX) entries.splice(0, entries.length - MAX);
+  for (const listener of listeners) listener();
 }
 
-export function _renderAppLogInto(list: HTMLElement) {
-  list.innerHTML = "";
-  if (appLogBuffer.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "app-log-empty";
-    empty.textContent = "No activity logged yet.";
-    list.appendChild(empty);
-    return;
-  }
-  for (const entry of [...appLogBuffer].reverse()) {
-    const row = document.createElement("div");
-    row.className = `app-log-row app-log-${entry.level}`;
-    const time = document.createElement("span"); time.className = "app-log-time"; time.textContent = entry.time;
-    const lbl  = document.createElement("span"); lbl.className  = "app-log-level"; lbl.textContent = entry.level.toUpperCase();
-    const msgEl = document.createElement("span"); msgEl.className = "app-log-msg"; msgEl.textContent = entry.msg;
-    row.append(time, lbl, msgEl);
-    list.appendChild(row);
-  }
-}
+export const log = {
+  get entries(): readonly LogEntry[] { return entries; },
+  /** To paste into a report */
+  get text() { return entries.map(e => `[${e.time}] ${e.level.toUpperCase()} ${e.msg}`).join("\n"); },
+  clear() { entries.length = 0; for (const listener of listeners) listener(); },
+  onChange(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+};
 
-const _origConsoleError = console.error.bind(console);
-const _origConsoleWarn  = console.warn.bind(console);
-console.error = (...args: unknown[]) => { _origConsoleError(...args); _appendAppLog("error", args); };
-console.warn  = (...args: unknown[]) => { _origConsoleWarn(...args);  _appendAppLog("warn",  args); };
+const consoleError = console.error.bind(console), consoleWarn = console.warn.bind(console);
+console.error = (...args: unknown[]) => { consoleError(...args); add("error", args); };
+console.warn = (...args: unknown[]) => { consoleWarn(...args); add("warn", args); };

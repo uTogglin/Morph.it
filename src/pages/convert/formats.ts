@@ -1,14 +1,14 @@
 import { type DeadRoute, TraversionGraph } from "../../TraversionGraph.js";
-import { updateProcessButton } from "../../app/processing.ts";
-import { state } from "../../app/state.ts";
+import { updateConvertButton } from "./results.ts";
 import handlers from "../../handlers";
 import { checkFFmpegCache, withFFmpegCacheKey } from "../../handlers/ffmpeg-cache.ts";
 import requestedHandlers from "../../handlers/requested/index.ts";
-import { settings } from "../../settings/store.ts";
+import { onSetting, settings } from "../../settings/store.ts";
 import { sortFormatCache } from "../../utils/handler-order.ts";
 import { cancelWarmUp, planWarmUp } from "../../warm-up.ts";
 import { restoreQueueFromArchive } from "./archive.ts";
 import { canTryWebCodecs, getImpossibleReason } from "./engine.ts";
+import { autoSelectInputFormat } from "./files.ts";
 import { allOptions } from "./inputs.ts";
 import { convertState } from "./state.ts";
 
@@ -156,16 +156,12 @@ function warmUpSelection() {
     const button = list.querySelector(".selected");
     return button ? allOptions[Number(button.getAttribute("format-index"))] : null;
   });
-  if (state.selectedFiles.length && from && to && !getImpossibleReason(from.format, to.format)) {
+  if (convertState.selectedFiles.length && from && to && !getImpossibleReason(from.format, to.format)) {
     planWarmUp(from, to, settings.formatList === "simple", handlers, canTryWebCodecs);
   } else cancelWarmUp();
 }
 
 export async function buildOptionList () {
-
-  allOptions.length = 0;
-  ui.inputList.innerHTML = "";
-  ui.outputList.innerHTML = "";
 
   // Track already-added formats for O(1) dedup in simple mode
   const seenInputs = new Set<string>();
@@ -187,6 +183,10 @@ export async function buildOptionList () {
       }
     }));
   }
+  allOptions.length = 0;
+  ui.inputList.innerHTML = "";
+  ui.outputList.innerHTML = "";
+
   window.supportedFormatCache = sortFormatCache(window.supportedFormatCache, handlers, requestedHandlers);
 
   for (const handler of handlers) {
@@ -247,18 +247,14 @@ export async function buildOptionList () {
         const inputSelected = ui.inputList.querySelector(".selected");
         // In same-category batch mode with mixed exact formats, only output selection is needed
         const outputSelected = ui.outputList.querySelector(".selected");
-        if (state.isSameCategoryBatch && state.allUploadedFiles.length > 1 && outputSelected) {
+        if (convertState.isSameCategoryBatch && convertState.allUploadedFiles.length > 1 && outputSelected) {
           ui.convertButton.className = "";
-          ui.convertButton.textContent = "Convert";
-          ui.convertButton.removeAttribute("data-process-mode");
         } else if (inputSelected && outputSelected) {
           ui.convertButton.className = "";
-          ui.convertButton.textContent = "Convert";
-          ui.convertButton.removeAttribute("data-process-mode");
         } else {
           ui.convertButton.className = "disabled";
         }
-        updateProcessButton();
+        updateConvertButton();
         warmUpSelection();
       };
 
@@ -290,15 +286,14 @@ export async function buildOptionList () {
   filterButtonList(ui.inputList, ui.inputSearch.value);
   filterButtonList(ui.outputList, ui.outputSearch.value);
 
-  window.hidePopup();
-
 }
 
 // Expose handlers for the dead-route discovery script
 (window as any)._handlers = handlers;
 
 let _deadRoutes: DeadRoute[] | undefined;
-(async () => {
+/** The lists are there. Formats of files can't be found before. */
+export const formatsReady = (async () => {
   try {
     const [cacheRes, deadRes] = await Promise.all([
       fetch("cache.json").then(r => r.ok ? r.json() : null).catch(() => null),
@@ -317,3 +312,11 @@ let _deadRoutes: DeadRoute[] | undefined;
     console.log("Built initial format list.");
   }
 })();
+
+// One entry per format, or one per format and tool
+onSetting("formatList", async () => {
+  await formatsReady;
+  await buildOptionList();
+  updateConvertButton();
+  if (convertState.selectedFiles.length) autoSelectInputFormat(convertState.selectedFiles[0]);
+});

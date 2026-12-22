@@ -1,0 +1,51 @@
+/* Parts of the tool pages, see ui/kit.ts */
+
+/* start screen: the lit shape from the home page, the same on every tool */
+.start { position: relative; isolation: isolate; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 44px 60px; min-height: 330px; color: #161618; cursor: pointer; }
+.start .dzs { filter: drop-shadow(0 0 34px color-mix(in srgb,var(--acc) 30%,transparent)) drop-shadow(0 16px 22px #0008); }
+.start h2 { font-size: 44px; line-height: 1.04; letter-spacing: -.045em; }
+.start p { font-size: 16px; line-height: 1.45; font-weight: 500; margin-top: 12px; max-width: 44ch; }
+.start .go { background: #161618; color: #fff; height: 56px; font-size: 18px; margin-top: 24px; }
+.start .go:hover { background: var(--ink-acc); }
+.start:focus-visible { outline-offset: 8px; border-radius: 40px; }
+.start.over .dash { stroke-opacity: 1; stroke-width: 3; }
+
+/* popup */
+.pop { position: fixed; inset: 0; z-index: 210; display: grid; place-items: center; padding: 20px; background: #0009; }
+.pop>div { width: min(560px,100%); max-height: calc(100dvh - 40px); overflow: auto; padding: 28px; border-radius: 16px; background: var(--t1); box-shadow: 0 0 0 1px var(--btnln), 0 30px 70px -10px #000a; }
+.pop>div:focus-visible { outline: 0; }
+.pop h2 { font-size: 26px; font-weight: 600; letter-spacing: -.04em; margin-bottom: 10px; }
+.pop .acts { display: flex; justify-content: flex-end; gap: 12px; margin-top: 26px; }
+
+/* progress */
+.bar { height: 8px; border-radius: 4px; background: var(--btnh); overflow: hidden; box-shadow: inset 0 0 0 1px var(--btnln); }
+.bar i { display: block; height: 100%; width: var(--v,0%); border-radius: 4px; background: var(--r); transition: width .3s; }
+.bar.unknown i { width: 30%; animation: bar-run 1.3s ease-in-out infinite alternate; }
+@keyframes bar-run { to { transform: translateX(233%); } }
+
+/* a quiet message with an optional button */
+.note { display: flex; align-items: center; gap: 14px; min-height: 56px; padding: 12px 18px; border-radius: 10px; background: var(--btn); box-shadow: inset 0 0 0 1px var(--btnln); font-size: 15px; line-height: 1.4; }
+.note .i { flex: none; }
+.note button { margin-left: auto; font-weight: 500; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--pen); white-space: nowrap; min-height: 32px; }
+.note.bad { box-shadow: inset 0 0 0 1px var(--bad); }
+@media(max-width:700px) { .start { padding: 34px 34px; min-height: 290px; } .start h2 { font-size: 34px; } .pop { place-items: end stretch; padding: 0; } .pop>div { width: auto; border-radius: 18px 18px 0 0; padding: 24px 18px; } .pop .acts { flex-direction: column-reverse; } }
+
+/* files as slides. ::before is the light its picture throws on the table, ::after the plastic mount */
+.slide { position: relative; display: block; padding: 13px 13px 0; isolation: isolate; }
+.slide::before { content: ""; position: absolute; inset: -4px; z-index: -2; background: var(--p,#d8cdf0) center/cover; filter: blur(38px) saturate(1.25) brightness(1.1); opacity: var(--spill); border-radius: 30px; }
+.slide::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: 8px; background: linear-gradient(165deg,var(--m1),var(--m2) 70%); box-shadow: inset 0 1px 0 var(--edge), inset 0 0 0 1px #ffffff0d, 0 2px 3px var(--sh), 0 18px 30px -10px var(--sh); }
+.slide>img, .slide>.win { display: block; width: 100%; object-fit: cover; border-radius: 4px; box-shadow: 0 0 0 1.5px #0d0813, 0 0 0 2.5px #ffffff26; }
+.slide figcaption { font-size: 15px; line-height: 1.3; padding: 11px 2px 13px; font-weight: 500; white-space: nowrap; }
+.slide figcaption span { font-weight: 400; color: var(--q); font-size: 14px; display: block; }
+.snd { background: linear-gradient(160deg,var(--snd1),var(--snd2))!important; color: var(--sndink); }
+.snd { overflow: hidden; position: relative; }
+.check { background: repeating-conic-gradient(#cfcfd4 0 25%,#ececef 0 50%) 0 0/24px 24px; }
+.slide.chosen::after { outline: 2px solid var(--r); outline-offset: 4px; }
+.sh.on i { outline: 2px solid var(--r); outline-offset: 5px; }
+.lab { position: absolute; right: 14px; bottom: 17px; height: 30px; padding: 0 11px; display: grid; place-items: center; border-radius: 7px; background: var(--r); color: var(--on); font-size: 15px; font-weight: 600; letter-spacing: -.015em; line-height: 1; }
+.pile .slide:not(.sm) .lab { bottom: 16px; }
+
+/* the light drop shape and its dashed line */
+.dzs { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; overflow: visible; filter: drop-shadow(0 0 34px color-mix(in srgb,var(--acc) 30%,transparent)) drop-shadow(0 16px 22px #0a061080); }
+.dash { fill: none; stroke: var(--ink-acc); stroke-opacity: .55; stroke-width: 1.5; stroke-dasharray: 7 7; }
+.dz:hover .dash { stroke-opacity: 1; }

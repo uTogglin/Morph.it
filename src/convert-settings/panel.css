@@ -3,7 +3,7 @@
   position: fixed;
   left: calc(50% + 100px);
   bottom: 34px;
-  z-index: 50;
+  z-index: 10;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -30,7 +30,7 @@
   padding: 0 6px;
   border-radius: 10px;
   background: var(--accent);
-  color: white;
+  color: var(--on);
   font-size: 0.72rem;
   line-height: 20px;
   text-align: center;
@@ -40,7 +40,7 @@
   position: fixed;
   left: 50%;
   bottom: 96px;
-  z-index: 51;
+  z-index: 11;
   width: min(720px, calc(100vw - 24px));
   max-height: calc(100vh - 200px);
   overflow-y: auto;
@@ -130,8 +130,6 @@
 #convert-settings[hidden],
 .cs-badge[hidden],
 .cs-field[hidden],
-body:not([data-tool="convert"]) #convert-settings-toggle,
-body:not([data-tool="convert"]) #convert-settings { display: none; }
 
 @media only screen and (max-width: 800px) {
   #convert-settings-toggle {

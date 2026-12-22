@@ -49,7 +49,6 @@ const kinds = {
   privacy: flag("convert-privacy"),
 
   // Video
-  compress: flag("convert-compress"),
   /** In MB, 0 for none */
   compressTarget: number("convert-compress-target"),
   compressMode: choice<"auto" | "lossy">("convert-compress-mode", "auto", "lossy"),

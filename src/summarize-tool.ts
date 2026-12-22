@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { onSetting, settings } from "./settings/store.ts";
 import { getCachePref } from "./cached-fetch.ts";
 import { openPdf } from "./utils/pdfjs.ts";
 import { getTts, savedVoice, encodeWavFromChunks } from "./speech-tool.js";
@@ -83,14 +84,6 @@ async function extractTextFromDocx(bytes: Uint8Array): Promise<string> {
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
-/** Whether CORS proxy is enabled (opt-in, breaks full privacy) */
-let corsProxyEnabled: boolean = (() => {
-  try { return localStorage.getItem("convert-sum-cors-proxy") === "true"; } catch { return false; }
-})();
-window.addEventListener("sum-cors-proxy-change", ((e: CustomEvent) => {
-  corsProxyEnabled = !!e.detail;
-}) as EventListener);
-
 async function fetchUrlText(url: string): Promise<string> {
   // Try direct fetch first
   try {
@@ -104,7 +97,7 @@ async function fetchUrlText(url: string): Promise<string> {
   }
 
   // Fall back to CORS proxies only if user opted in
-  if (corsProxyEnabled) {
+  if (settings.sumProxy) {
     const proxies = [
       `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
       `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
@@ -121,7 +114,7 @@ async function fetchUrlText(url: string): Promise<string> {
   }
 
   throw new Error(
-    corsProxyEnabled
+    settings.sumProxy
       ? "Could not fetch URL — all methods failed. The site may block external access."
       : "Blocked by CORS. Enable \"CORS proxy\" in Summarize settings to fetch cross-origin URLs (routes through a third-party server)."
   );
@@ -212,15 +205,9 @@ export function initSummarizeTool() {
   let extractedText = "";
   let activeTab: "upload" | "text" | "url" = "upload";
 
-  // Restore word limit from settings
-  try {
-    const saved = localStorage.getItem("convert-sum-word-limit");
-    if (saved) {
-      wordLimitInput.value = saved;
-      if (textWordLimitInput) textWordLimitInput.value = saved;
-      if (urlWordLimitInput) urlWordLimitInput.value = saved;
-    }
-  } catch {}
+  onSetting("sumWords", words => {
+    for (const input of [wordLimitInput, textWordLimitInput, urlWordLimitInput]) input.value = String(words);
+  }, { now: true });
 
   // ── Tab switching ──────────────────────────────────────────────────────
   for (const tab of tabs) {

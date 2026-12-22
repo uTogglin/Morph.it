@@ -138,3 +138,43 @@ export function getClipboardCopyHtml(files: FileData[], mime: string): string {
     `setTimeout(()=>{btn.disabled=false;btn.textContent='Copy to Clipboard'},1500)` +
     `})()">Copy to Clipboard</button>`;
 }
+
+// ── Dynamic Memory Detection ──────────────────────────────────────────────
+let _maxAllocSize: number | null = null;
+
+/**
+ * Estimate the browser's practical maximum ArrayBuffer size.
+ * NOTE: We deliberately do NOT probe by allocating real buffers — calling
+ * `new ArrayBuffer(mid)` with multi-GB sizes in a binary search commits huge
+ * amounts of memory and freezes/crashes the tab (especially during video→gif
+ * conversions). Instead we derive a conservative estimate from the reported
+ * device memory, which is instant and allocation-free.
+ */
+function detectMaxAllocSize(): number {
+  if (_maxAllocSize !== null) return _maxAllocSize;
+  // navigator.deviceMemory is in GiB (rounded, capped at 8 by the spec).
+  const deviceMemGiB = (navigator as any).deviceMemory as number | undefined;
+  const gib = 1024 * 1024 * 1024;
+  // Default to 4 GiB of system memory when unknown, then assume a single
+  // ArrayBuffer can use ~25% of it before the browser refuses / thrashes.
+  const totalBytes = (typeof deviceMemGiB === "number" && deviceMemGiB > 0
+    ? deviceMemGiB
+    : 4) * gib;
+  _maxAllocSize = Math.max(256 * 1024 * 1024, Math.floor(totalBytes * 0.25));
+  return _maxAllocSize;
+}
+
+/** Check whether files might exceed available memory; returns false if user declines */
+export function checkMemoryForFiles(files: File[]): boolean {
+  const totalSize = files.reduce((s, f) => s + f.size, 0);
+  const maxAlloc = detectMaxAllocSize();
+  // Conversion typically needs 2-3x the input size (input + output + intermediate)
+  if (totalSize > maxAlloc * 0.4) {
+    return confirm(
+      `Warning: These files total ${formatFileSize(totalSize)}, which approaches ` +
+      `your browser's memory limit (${formatFileSize(maxAlloc)}).\n\n` +
+      `Large files may cause the conversion to fail or crash the tab.\n\nContinue anyway?`
+    );
+  }
+  return true;
+}
