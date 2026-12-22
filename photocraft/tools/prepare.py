@@ -70,6 +70,8 @@ def local_dependencies(out):
         if manifest == os.path.join(out, "photocraft", "Cargo.toml"):
             new = re.sub(r"^members = .*$", f"members = {MEMBERS}".replace("'", '"'), new, count=1, flags=re.M)
             new = re.sub(r"^default-members = .*\n", "", new, count=1, flags=re.M)
+        # Cargo does look at every entry of a [patch] section.
+        new = re.sub(r"^\[patch\..*?(?=^\[|\Z)", lambda m: re.sub(r"^.*not-in-snapshot.*\n", "", m[0], flags=re.M), new, flags=re.M | re.S)
         if new != text:
             write(manifest, new)
     lock = f"{out}/photocraft/Cargo.lock"
