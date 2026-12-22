@@ -1,5 +1,5 @@
 import { getKokoro, encodeWavFromChunks } from "./speech-tool.js";
-import { getOcrWorker, setOcrProgress } from "./ocr-worker.js";
+import { chooseEngine, recognizeText } from "./ocr/index.ts";
 import { openPdf } from "./utils/pdfjs.ts";
 import {
   PLAY_SVG, PAUSE_SVG,
@@ -9,20 +9,15 @@ import {
 } from "./utils/tts-player.ts";
 
 // ── PDF page-to-image helper ────────────────────────────────────────────────
-async function pdfToImages(bytes: Uint8Array): Promise<HTMLCanvasElement[]> {
-  const pdf = await openPdf(bytes);
-  const canvases: HTMLCanvasElement[] = [];
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const vp = page.getViewport({ scale: 2 }); // 2x for OCR quality
-    const canvas = document.createElement("canvas");
-    canvas.width = vp.width;
-    canvas.height = vp.height;
-    const ctx = canvas.getContext("2d")!;
-    await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
-    canvases.push(canvas);
-  }
-  return canvases;
+async function renderPage(pdf: Awaited<ReturnType<typeof openPdf>>, pageNumber: number): Promise<HTMLCanvasElement> {
+  const page = await pdf.getPage(pageNumber);
+  const vp = page.getViewport({ scale: 2 }); // 2x for OCR quality
+  const canvas = document.createElement("canvas");
+  canvas.width = vp.width;
+  canvas.height = vp.height;
+  await page.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport: vp }).promise;
+  page.cleanup();
+  return canvas;
 }
 
 export function initOcrTool() {
@@ -130,47 +125,32 @@ export function initOcrTool() {
       if (ext === "pdf") {
         progressText.textContent = "Rendering PDF pages...";
         progressFill.style.width = "5%";
-        const canvases = await pdfToImages(bytes);
-
-        // Loading phase: 5% → 20%
-        const worker = await getOcrWorker(lang, (pct, msg) => {
-          progressFill.style.width = `${Math.round(5 + pct * 0.15)}%`;
-          progressText.textContent = msg;
-        });
-
+        const pdf = await openPdf(bytes);
         const pageTexts: string[] = [];
-        for (let i = 0; i < canvases.length; i++) {
-          const pageStart = 20 + (i / canvases.length) * 75;
-          const pageSlice = 75 / canvases.length;
-          progressText.textContent = `OCR page ${i + 1}/${canvases.length}...`;
-          progressFill.style.width = `${Math.round(pageStart)}%`;
-          // Remap recognition progress into this page's slice
-          setOcrProgress((pct, _msg) => {
-            progressFill.style.width = `${Math.round(pageStart + (pct / 100) * pageSlice)}%`;
-          });
-          const { data } = await worker.recognize(canvases[i]);
-          pageTexts.push(data.text.trim());
+        try {
+          const count = pdf.numPages, engine = await chooseEngine(lang, count);
+          for (let i = 0; i < count; i++) {
+            // One page at a time: long documents would not fit in memory at once.
+            const canvas = await renderPage(pdf, i + 1);
+            const { text } = await recognizeText(canvas, lang, engine, (pct, msg) => {
+              progressFill.style.width = `${Math.round(5 + ((i + pct / 100) / count) * 90)}%`;
+              progressText.textContent = count > 1 ? `Page ${i + 1}/${count}: ${msg}` : msg;
+            });
+            canvas.width = canvas.height = 0;
+            pageTexts.push(text);
+          }
+        } finally {
+          await pdf.loadingTask.destroy();
         }
-        setOcrProgress(null);
         const divider = "━".repeat(40);
         resultText = pageTexts
           .map((t, i) => `${divider}\n  Page ${i + 1}\n${divider}\n\n${t}`)
           .join("\n\n\n");
       } else {
-        // Image file — loading phase: 0% → 20%
-        const worker = await getOcrWorker(lang, (pct, msg) => {
-          progressFill.style.width = `${Math.round(pct * 0.2)}%`;
+        resultText = (await recognizeText(selectedFile, lang, await chooseEngine(lang), (pct, msg) => {
+          progressFill.style.width = `${Math.round(pct * 0.95)}%`;
           progressText.textContent = msg;
-        });
-
-        // Recognition phase: 20% → 95%
-        progressText.textContent = "Recognizing text...";
-        setOcrProgress((pct, _msg) => {
-          progressFill.style.width = `${Math.round(20 + (pct / 100) * 75)}%`;
-        });
-        const { data } = await worker.recognize(selectedFile);
-        setOcrProgress(null);
-        resultText = data.text.trim();
+        })).text;
       }
 
       progressFill.style.width = "100%";

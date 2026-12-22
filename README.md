@@ -146,7 +146,7 @@ Summarize PDFs, DOCX, text, or web pages with DistilBART/BART models. Smart chun
 <td width="50%" valign="top">
 
 ### OCR
-> **Tesseract.js** text extraction
+> **PP-OCRv6 + Tesseract.js** text extraction
 
 Extract text from images and scanned PDFs in 14 languages. Multi-page PDF support with live preview. Includes fullscreen read-aloud mode with Kokoro TTS integration.
 
@@ -259,7 +259,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 | **Video/Audio** | FFmpeg WASM |
 | **Images** | ImageMagick WASM |
 | **Documents** | Pandoc |
-| **OCR** | Tesseract.js |
+| **OCR** | [PP-OCRv6 Small](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (Apache-2.0), Tesseract.js for Russian, Korean, Arabic and Hindi |
 | **Text-to-Speech** | Kokoro TTS (82M params) |
 | **Speech-to-Text** | Whisper via Transformers.js |
 | **Summarization** | DistilBART / BART via Transformers.js |

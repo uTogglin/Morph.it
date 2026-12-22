@@ -1,6 +1,7 @@
 // Main-thread client for the background removal worker.
 
 import { getCachePref } from "./cached-fetch.ts";
+import { isSmallDevice } from "./utils/small-device.ts";
 import type { BgModel, BgRequest, BgResponse, BgTier } from "./bg-removal-worker.ts";
 
 export type { BgModel };
@@ -15,16 +16,8 @@ let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let nextId = 0;
 /** Set once the GPU has failed, so later images don't wait for it to fail again. */
 let gpuBroken = false;
-/**
- * Largest network worth trying here, lowered whenever one fails. Phones and
- * low-memory machines start at the smallest: running out of memory there can
- * kill the whole tab instead of raising an error.
- */
-let maxTier: BgTier = (() => {
-  const nav = navigator as Navigator & { deviceMemory?: number };
-  const mobile = /Android|iPhone|iPad|Mobile/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && nav.maxTouchPoints > 1);
-  return mobile || (nav.deviceMemory ?? 8) < 8 ? 0 : 2;
-})();
+/** Largest network worth trying here, lowered whenever one fails. */
+let maxTier: BgTier = isSmallDevice() ? 0 : 2;
 /** Requests run one at a time; parallel sessions would only multiply memory use. */
 let queue: Promise<unknown> = Promise.resolve();
 

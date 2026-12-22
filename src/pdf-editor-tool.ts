@@ -143,7 +143,7 @@ export function initPdfEditorTool() {
   }
   const pageById = (id: number) => state.pages.find(p => p.id === id);
 
-  // OCR fallback state — tracks image-only pages where text was detected via Tesseract
+  // OCR fallback state — tracks image-only pages where text was detected via OCR
   const ocrOverlay = document.getElementById("pde-ocr-overlay") as HTMLDivElement;
   const ocrStatus = document.getElementById("pde-ocr-status") as HTMLSpanElement;
   function showOcrOverlay(show: boolean) { ocrOverlay.classList.toggle("hidden", !show); }
@@ -1022,7 +1022,7 @@ export function initPdfEditorTool() {
   }
 
   function itemFont(item: any, textContent: any) {
-    // OCR-detected item — use visually matched font + Tesseract style flags
+    // OCR-detected item — use visually matched font + OCR style flags
     if (item._ocrBold !== undefined) return { family: item._ocrFontFamily || "Arial", bold: !!item._ocrBold, italic: !!item._ocrItalic };
     const style = textContent.styles?.[item.fontName];
     const name = style?.name || item.fontName || "";
@@ -1472,16 +1472,14 @@ export function initPdfEditorTool() {
   }
 
   /* ── OCR fallback for image-only pages ── */
-  async function runOcrForPage(pageNum: number, canvas: HTMLCanvasElement, currentZoom: number) {
+  async function runOcrForPage(pageNum: number, canvas: HTMLCanvasElement, currentZoom: number, pageCount: number) {
     try {
       showOcrOverlay(true);
       updateOcrProgress(0, "Loading OCR engine");
-      const { getOcrWorker } = await import("./ocr-worker.js");
-      const worker = await getOcrWorker("eng", (pct, msg) => updateOcrProgress(pct, msg));
-      updateOcrProgress(25, "Recognizing text");
-      // Tesseract.js only returns layout when asked, nested by block and paragraph
-      const { data } = await worker.recognize(canvas, {}, { blocks: true });
-      const lines: any[] = (data.blocks ?? []).flatMap((b: any) => b.paragraphs.flatMap((p: any) => p.lines));
+      const { chooseEngine, recognizeText } = await import("./ocr/index.ts");
+      let lang = "eng";
+      try { lang = localStorage.getItem("convert-ocr-lang") ?? lang; } catch {}
+      const { lines } = await recognizeText(canvas, lang, await chooseEngine(lang, pageCount), (pct, msg) => updateOcrProgress(Math.round(pct / 2), msg));
       if (lines.length === 0) { showOcrOverlay(false); return; }
 
       const scale = currentZoom * 1.5; // must match renderPage scale
@@ -1680,7 +1678,7 @@ export function initPdfEditorTool() {
     const key = `${page.id}|${page.rotate}`;
     if (pageTextContent.has(page.id) || recognized.has(key) || sources[page.source].blank) return;
     recognized.add(key);
-    await runOcrForPage(page.id, bgCanvas, pixels);
+    await runOcrForPage(page.id, bgCanvas, pixels, sources[page.source].pages.length);
     const text = pageTextContent.get(page.id);
     if (text) Object.assign(text, { _zoom: pixels, _rotate: page.rotate });
   }
