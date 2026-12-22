@@ -164,6 +164,10 @@ function detectMaxAllocSize(): number {
   return _maxAllocSize;
 }
 
+/** Whether converting these files may need more memory than the browser gives */
+export const isMuchForMemory = (files: File[]) =>
+  files.reduce((s, f) => s + f.size, 0) > detectMaxAllocSize() * 0.4;
+
 /** Check whether files might exceed available memory; returns false if user declines */
 export function checkMemoryForFiles(files: File[]): boolean {
   const totalSize = files.reduce((s, f) => s + f.size, 0);
