@@ -1,0 +1,55 @@
+name: Check the build
+
+# Builds and tests the redesign. Nothing is published from here.
+on:
+  push:
+    branches: ["redesign"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "latest"
+          cache: true
+
+      - name: Install dependencies
+        run: bun i --frozen-lockfile
+
+      - name: Build
+        run: |
+          export VITE_COMMIT_SHA=${{ github.sha }}
+          bun run build
+
+      - name: Generate cache
+        run: bun run cache:build
+
+      - name: Include dead routes
+        run: |
+          if [ -f dead-routes.json ]; then
+            cp dead-routes.json dist/dead-routes.json
+          fi
+
+      - name: Test traversion graph
+        run: bun test test/TraversionGraph.test.ts
+
+      - name: Test common conversion routes
+        run: bun test test/commonFormats.test.ts
+
+      - name: Test failed routes
+        run: bun test test/failedRoutes.test.ts
