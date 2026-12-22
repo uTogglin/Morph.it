@@ -189,7 +189,7 @@ function more() {
   const it = popup(`<h2>Image editor</h2><div class="next"><button class="st-b" data-more="open">${icon("folder")}<b>Open another picture</b></button>
     ${full ? `<button class="st-b" data-more="psd">${icon("compress")}<b>Save with all layers, as PSD</b></button>` : ""}
     ${imageEditor.canBeFull() ? `<button class="st-b" data-more="switch">${icon("convert")}<b>${full ? "Use the classic editor" : "Use the full editor"}</b></button>` : ""}
-    <button class="st-b" data-more="back">${icon("back")}<b>Back to the quick tools</b></button></div><div class="acts"><button class="st-b" data-close>Close</button></div>`);
+    <button class="st-b" data-more="quick">${icon("back")}<b>Back to the quick tools</b></button></div><div class="acts"><button class="st-b" data-close>Close</button></div>`);
   it.el.addEventListener("click", e => {
     const what = (e.target as HTMLElement).closest<HTMLElement>("[data-more]")?.dataset.more;
     if (!what) return;
@@ -202,7 +202,7 @@ function more() {
 }
 
 const DO: Record<string, () => void> = {
-  back: () => void goBack(), save: () => void save(), more,
+  quick: () => void goBack(), save: () => void save(), more,
   undo: () => void imageEditor.run("edit.undo").catch(() => {}),
   redo: () => void imageEditor.run("edit.redo").catch(() => {}),
   full() { if (document.fullscreenElement) void document.exitFullscreen(); else void container.requestFullscreen?.(); },
