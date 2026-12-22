@@ -6,7 +6,7 @@
 <br>
 
 [![Live Site](https://img.shields.io/badge/Live_Site-convert.utoggl.in-7c3aed?style=for-the-badge&logo=googlechrome&logoColor=white)](https://convert.utoggl.in/)
-[![License](https://img.shields.io/badge/License-GPL_2.0-a78bfa?style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPL_2.0_or_later-a78bfa?style=for-the-badge)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/uTogglin/morph.it?style=for-the-badge&color=6d28d9&logo=github)](https://github.com/uTogglin/morph.it)
 
 <br>
@@ -290,7 +290,7 @@ Extract text from images and scanned PDFs in 14 languages. Multi-page PDF suppor
 
 <div align="center">
 
-**GPL-2.0** &nbsp;|&nbsp; **Morph.it** &nbsp;|&nbsp; Fork of [Convert](https://github.com/p2r3/convert) by [p2r3](https://github.com/p2r3) &nbsp;|&nbsp; Image editor powered by [miniPaint](https://github.com/viliusle/miniPaint) by [viliusle](https://github.com/viliusle)
+**GPL-2.0-or-later** &nbsp;|&nbsp; **Morph.it** &nbsp;|&nbsp; Fork of [Convert](https://github.com/p2r3/convert) by [p2r3](https://github.com/p2r3) &nbsp;|&nbsp; Image editor powered by [miniPaint](https://github.com/viliusle/miniPaint) by [viliusle](https://github.com/viliusle)
 
 <br>
 

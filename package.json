@@ -3,6 +3,7 @@
   "productName": "Morph.it",
   "author": "PortalRunner",
   "description": "Truly universal browser-based file converter",
+  "license": "GPL-2.0-or-later",
   "private": true,
   "version": "0.0.0",
   "type": "module",
