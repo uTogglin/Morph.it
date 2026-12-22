@@ -4,34 +4,33 @@
 //
 // The messages are listed in photocraft/overlay/photocraft/apps/photocraft-web/src/bridge.rs.
 
+import { PICTURE_MODELS } from "./media/openrouter.ts";
+import { supported, tooSmall } from "./pages/image/handover.ts";
+import { askWhat } from "./pages/image/popups.ts";
+import { dressEditor } from "./photocraft-colours.ts";
 import { webFamilies, webFont } from "./photocraft-fonts.ts";
-import "./photocraft-editor.css";
+import { note } from "./ui/kit.ts";
+import { look } from "./ui/look.ts";
 
 const BASE = "/photocraft/";
 const CHOICE_KEY = "convert-image-editor";
+const DRESSED_KEY = "convert-image-editor-look";
 /** From the page being fetched to the editor drawing its first frame. */
 const START_TIMEOUT_MS = 90_000;
 /** Longest side of the picture sent to a prompt model. */
 const MAX_PROMPT_SIDE = 2048;
 
-const MODELS = [
-  { id: "black-forest-labs/flux.2-pro", label: "FLUX.2 Pro", edits: false },
-  { id: "google/gemini-3.1-flash-image-preview", label: "Gemini 3.1 Flash", edits: true },
-  { id: "openai/gpt-5-image-mini", label: "GPT-5 Image Mini", edits: true },
-  { id: "black-forest-labs/flux.2-flex", label: "FLUX.2 Flex", edits: false },
-  { id: "google/gemini-3-pro-image-preview", label: "Gemini 3 Pro", edits: true },
-  { id: "openai/gpt-5-image", label: "GPT-5 Image", edits: true },
-  { id: "google/gemini-2.5-flash-image-preview", label: "Gemini 2.5 Flash", edits: true },
-];
+type OnProgress = (text: string, fraction?: number) => void;
 
 /** Morph.it's own AI tools, all PNG in and an encoded image out. */
 export interface EditorTools {
-  removeBackground(png: Uint8Array, model: "fast" | "detail", onProgress: (msg: string) => void): Promise<Uint8Array>;
-  inpaint(png: Uint8Array, mask: ImageData): Promise<Uint8Array>;
-  generate(prompt: string, model: string, size: string, imageOnly: boolean, w: number, h: number, input?: ArrayBuffer): Promise<Uint8Array>;
+  removeBackground(png: Uint8Array, model: "fast" | "detail", onProgress: OnProgress, signal: AbortSignal): Promise<Uint8Array>;
+  inpaint(png: Uint8Array, mask: ImageData, onProgress: OnProgress, signal: AbortSignal): Promise<Uint8Array>;
+  generate(prompt: string, model: string, size: string, imageOnly: boolean, w: number, h: number, input: ArrayBuffer | undefined, signal: AbortSignal): Promise<Uint8Array>;
 }
 
 export interface EditorHost {
+  /** Holds the bar, the loading screen and the editor */
   container: HTMLElement;
   tools: EditorTools;
   /** Opens files in miniPaint. */
@@ -40,7 +39,19 @@ export interface EditorHost {
   closeClassic(): void;
   /** miniPaint's picture, when it has one. */
   classicImage(): Promise<Uint8Array | null>;
+  /** Which editor is open, what is in it, and whether that is saved */
+  onState(state: EditorState): void;
 }
+export interface EditorState {
+  mode: "closed" | "loading" | "full" | "classic";
+  dirty: boolean;
+  documents: number;
+  name: string;
+  width: number;
+  height: number;
+}
+/** An empty canvas; "ask" lets the editor ask for the size */
+export type NewCanvas = { width: number; height: number } | "ask";
 
 interface AiRequest {
   id: number;
@@ -123,7 +134,7 @@ async function isEmpty(png: Uint8Array): Promise<boolean> {
   return true;
 }
 
-async function removeObject(tools: EditorTools, r: AiRequest): Promise<Placed> {
+async function removeObject(tools: EditorTools, r: AiRequest, progress: OnProgress, signal: AbortSignal): Promise<Placed> {
   if (!r.image || !r.area || !r.coverage) throw new Error("Select the object to remove first.");
   const image = await decode(r.image);
   const [ax, ay, aw, ah] = r.area;
@@ -140,13 +151,13 @@ async function removeObject(tools: EditorTools, r: AiRequest): Promise<Placed> {
       if (coverage[row * aw + col]) mask.data.fill(255, ((row + ay - y) * w + col + ax - x) * 4, ((row + ay - y) * w + col + ax - x) * 4 + 4);
     }
   }
-  const filled = await decode(await tools.inpaint(await encode(crop), mask));
+  const filled = await decode(await tools.inpaint(await encode(crop), mask, progress, signal));
   ctx.clearRect(0, 0, w, h);
   ctx.drawImage(filled, 0, 0, w, h);
   return { x: ax, y: ay, width: aw, height: ah, rgba: ctx.getImageData(ax - x, ay - y, aw, ah).data.buffer as ArrayBuffer };
 }
 
-async function editWithPrompt(tools: EditorTools, r: AiRequest): Promise<Placed> {
+async function editWithPrompt(tools: EditorTools, r: AiRequest, signal: AbortSignal): Promise<Placed> {
   if (!r.image || !r.canvas) throw new Error("No document is open.");
   const image = await decode(r.image);
   const area = r.area ?? [0, 0, r.canvas[0], r.canvas[1]] as [number, number, number, number];
@@ -156,7 +167,7 @@ async function editWithPrompt(tools: EditorTools, r: AiRequest): Promise<Placed>
   const [crop, ctx] = canvasOf(sw, sh);
   ctx.drawImage(image, x, y, w, h, 0, 0, sw, sh);
   const input = await encode(crop);
-  const answer = await decode(await tools.generate(r.prompt, r.model, "auto", false, w, h, input.buffer as ArrayBuffer));
+  const answer = await decode(await tools.generate(r.prompt, r.model, "auto", false, w, h, input.buffer as ArrayBuffer, signal));
   // Models round the size a little; that is stretched away, a different shape is cropped.
   if (Math.abs(answer.width / answer.height / (w / h) - 1) > 0.03) return place(answer, area, true);
   const [, out] = canvasOf(w, h);
@@ -164,27 +175,14 @@ async function editWithPrompt(tools: EditorTools, r: AiRequest): Promise<Placed>
   return { x, y, width: w, height: h, rgba: out.getImageData(0, 0, w, h).data.buffer as ArrayBuffer };
 }
 
-async function generateImage(tools: EditorTools, r: AiRequest): Promise<Placed> {
+async function generateImage(tools: EditorTools, r: AiRequest, signal: AbortSignal): Promise<Placed> {
   const box = r.area ?? (r.canvas ? [0, 0, ...r.canvas] as [number, number, number, number] : null);
-  const imageOnly = MODELS.some(m => m.id === r.model && !m.edits);
   let [w, h] = box ? [box[2], box[3]] : [0, 0];
   // An explicit shape beats the canvas's.
   const shape = /^(\d+)x(\d+)$/.exec(r.size);
   if (shape) [w, h] = [Number(shape[1]), Number(shape[2])];
-  const image = await decode(await tools.generate(r.prompt, r.model, r.size || "auto", imageOnly, w, h));
+  const image = await decode(await tools.generate(r.prompt, r.model, r.size || "auto", true, w, h, undefined, signal));
   return place(image, box ?? [0, 0, image.width, image.height], !!r.area);
-}
-
-/** Whether this browser can run the full editor at all. */
-function supported(): boolean {
-  if (typeof WebAssembly === "undefined") return false;
-  if ((navigator as Navigator & { gpu?: unknown }).gpu) return true;
-  return !!document.createElement("canvas").getContext("webgl2");
-}
-
-/** A phone: the editor's desktop panels leave no room for the picture there. */
-function tooSmall(): boolean {
-  return matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 700;
 }
 
 /** The picture as a PNG, decoded by the browser; throws when it can't read the file either. */
@@ -206,50 +204,23 @@ async function browserPng(file: File): Promise<Blob | null> {
 
 export function createImageEditor(host: EditorHost) {
   const { container, tools } = host;
-  const make = <K extends keyof HTMLElementTagNameMap>(tag: K, id: string, parent: HTMLElement, text = "") => {
-    const el = document.createElement(tag);
-    if (id) el.id = id;
-    el.textContent = text;
-    parent.appendChild(el);
-    return el;
-  };
-  const button = (text: string, onClick: () => void) => {
-    const b = make("button", "", bar, text);
-    b.type = "button";
-    b.addEventListener("click", onClick);
-    return b;
-  };
-
-  const bar = document.createElement("div");
-  bar.id = "img-editor-bar";
-  bar.hidden = true;
-  container.prepend(bar);
-  const note = make("span", "img-editor-note", bar);
-  note.setAttribute("role", "status");
-  const savePng = button("Download PNG", () => void download("png"));
-  const savePsd = button("Download PSD", () => void download("psd"));
-  const fullscreen = button("Fullscreen", () => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void container.requestFullscreen?.();
-  });
-  const toggle = button("", () => void switchEditor());
-
-  const loading = make("div", "img-editor-loading", container);
-  loading.hidden = true;
-  const loadingText = make("span", "", loading);
-  loadingText.setAttribute("role", "status");
-  const loadingBar = make("progress", "", loading);
+  const find = <T extends HTMLElement = HTMLElement>(id: string) => container.querySelector<T>(`#img-${id}`)!;
+  const loading = find("loading"), loadingTitle = loading.querySelector("h1")!, loadingBar = loading.querySelector<HTMLElement>(".bar")!, loadingText = find("loaded");
 
   let frame: HTMLIFrameElement | null = null;
+  let colours: ReturnType<typeof dressEditor> | null = null;
   let mode: "closed" | "full" | "classic" = "closed";
   let ready = false;
-  let state = { dirty: false, documents: 0, name: "" };
+  const nothing = { dirty: false, documents: 0, name: "", width: 0, height: 0 };
+  let state = nothing;
   let waiting: File[] = [];
   let opened: File[] = [];
+  /** What to do once the files are open */
+  let first: (() => Promise<unknown>) | null = null;
   let lastId = 0;
   let stopLoading = new AbortController();
   const answers = new Map<number, { resolve(data: any): void; reject(err: Error): void }>();
-  const cancelled = new Set<number>();
+  const working = new Map<number, AbortController>();
 
   const choice = (): string | null => {
     try { return localStorage.getItem(CHOICE_KEY); } catch { return null; }
@@ -259,11 +230,12 @@ export function createImageEditor(host: EditorHost) {
   };
   const wanted = () => supported() && (choice() ? choice() === "full" : !tooSmall());
 
-  function show() {
-    const full = mode === "full";
-    bar.hidden = mode === "closed" || (mode === "classic" && !supported());
-    savePng.hidden = savePsd.hidden = fullscreen.hidden = !full || !ready;
-    toggle.textContent = full ? "Switch to classic editor" : "Switch to full editor";
+  const show = () => host.onState({ ...state, mode: mode === "full" && !loading.hidden ? "loading" : mode });
+
+  function say(text: string, bad = true) {
+    const place = find("note");
+    place.replaceChildren();
+    if (text) place.append(note(text, { bad, action: ["Close", () => place.replaceChildren()] }));
   }
 
   function post(message: Record<string, unknown>, transfer: Transferable[] = []) {
@@ -278,14 +250,42 @@ export function createImageEditor(host: EditorHost) {
     });
   }
 
+  /** One of the editor's own commands, as in its menus */
+  const run = (command: string, params: Record<string, unknown> = {}) => ask("run", { command, params: JSON.stringify(params) });
+
+  /** The colours of the site, now and at every change */
+  async function dress() {
+    if (!ready || !frame) return;
+    colours?.refresh();
+    const set = (path: string, value: unknown) => run("prefs.set", { path, value }).catch(err => console.warn("[Image editor]", path, err));
+    const page = frame.contentDocument?.documentElement;
+    if (page) {
+      const css = getComputedStyle(document.documentElement);
+      page.style.setProperty("--back", css.getPropertyValue("--t2"));
+      page.style.setProperty("--text", css.getPropertyValue("--ink"));
+    }
+    await set("interface.darkTheme", "craft.studio");
+    await set("interface.lightTheme", "craft.studio");
+    // Also makes it draw itself again when only the accent changed
+    await set("interface.appearanceMode", look.theme === "light" ? "light" : "dark");
+    try {
+      // Only once, so that switching them on in its preferences lasts
+      if (!localStorage.getItem(DRESSED_KEY)) await set("interface.showCanvasDots", false);
+      localStorage.setItem(DRESSED_KEY, "1");
+    } catch { /* storage blocked */ }
+  }
+  look.onChange(() => void dress());
+
   function closeFull() {
     stopLoading.abort();
     frame?.remove();
-    frame = null;
+    frame = colours = null;
     ready = false;
-    state = { dirty: false, documents: 0, name: "" };
+    state = nothing;
     waiting = [];
-    cancelled.clear();
+    first = null;
+    for (const job of working.values()) job.abort();
+    working.clear();
     for (const { reject } of answers.values()) reject(new Error("The editor was closed."));
     answers.clear();
     loading.hidden = true;
@@ -295,7 +295,7 @@ export function createImageEditor(host: EditorHost) {
   function useClassic(files: File[], message = "") {
     closeFull();
     mode = "classic";
-    note.textContent = message;
+    say(message, false);
     show();
     host.openClassic(files);
   }
@@ -303,6 +303,17 @@ export function createImageEditor(host: EditorHost) {
   function failed(err: unknown) {
     console.error("[Image editor] could not start:", err);
     useClassic(opened, "The full editor could not start, so this is the classic one.");
+  }
+
+  function progress(title: string, part: number | null, text = "") {
+    if (loadingTitle.textContent !== title) loadingTitle.textContent = title;
+    loadingText.textContent = text;
+    loadingBar.classList.toggle("unknown", part === null);
+    if (part === null) loadingBar.removeAttribute("aria-valuenow");
+    else {
+      loadingBar.style.setProperty("--v", `${part * 100}%`);
+      loadingBar.setAttribute("aria-valuenow", String(Math.round(part * 100)));
+    }
   }
 
   /** Downloads the editor into the browser's cache, so that starting it has a progress bar. */
@@ -323,9 +334,8 @@ export function createImageEditor(host: EditorHost) {
         const { done: end, value } = await reader.read();
         if (end) return;
         done += value.length;
-        if (total) loadingBar.value = Math.min(1, done / total);
         const mb = (n: number) => (n / 1048576).toFixed(0);
-        loadingText.textContent = total ? `Downloading the editor: ${mb(done)} of ${mb(total)} MB` : `Downloading the editor: ${mb(done)} MB`;
+        progress("Downloading the editor", total ? Math.min(1, done / total) : null, total ? `${mb(done)} of ${mb(total)} MB` : `${mb(done)} MB`);
       }
     }));
   }
@@ -333,22 +343,29 @@ export function createImageEditor(host: EditorHost) {
   async function start() {
     stopLoading = new AbortController();
     const { signal } = stopLoading;
-    loadingText.textContent = "Loading the editor…";
-    loadingBar.removeAttribute("value");
+    progress("Opening the editor", null);
     loading.hidden = false;
     try {
       await fetchApp(signal);
       if (signal.aborted) return;
-      loadingText.textContent = "Starting the editor…";
-      loadingBar.removeAttribute("value");
-      frame = document.createElement("iframe");
-      frame.id = "photocraft-frame";
-      frame.title = "Image editor";
-      frame.className = "loading";
-      frame.allow = "clipboard-read; clipboard-write; fullscreen";
+      progress("Starting the editor", null);
+      const it = frame = document.createElement("iframe");
+      it.id = "photocraft-frame";
+      it.title = "Image editor";
+      it.className = "loading";
+      it.allow = "clipboard-read; clipboard-write; fullscreen";
       // "?webgl" on this page starts the editor without WebGPU.
-      frame.src = `${BASE}index.html${new URLSearchParams(location.search).has("webgl") ? "?webgl" : ""}`;
-      container.appendChild(frame);
+      it.src = `${BASE}index.html${new URLSearchParams(location.search).has("webgl") ? "?webgl" : ""}`;
+      it.addEventListener("load", () => {
+        try {
+          colours = dressEditor(it.contentWindow!);
+          // The message it shows if it has to stop
+          const css = it.contentDocument!.createElement("style");
+          css.textContent = `html, body, #photocraft_stopped { background: var(--back, #080808) !important; color: var(--text, #f4f4f5) !important; } #photocraft_stopped a, #photocraft_stopped_detail { color: inherit !important; }`;
+          it.contentDocument!.head.append(css);
+        } catch (err) { console.warn("[Image editor] It keeps its own colours:", err); }
+      });
+      container.append(it);
       const deadline = Date.now() + START_TIMEOUT_MS;
       const watch = setInterval(() => {
         if (signal.aborted || ready) return clearInterval(watch);
@@ -365,9 +382,10 @@ export function createImageEditor(host: EditorHost) {
   }
 
   async function openWaiting() {
-    const files = waiting;
+    const files = waiting, then = first;
     waiting = [];
-    if (files.length) note.textContent = "";
+    first = null;
+    if (files.length) say("");
     for (const file of files) {
       const send = async (name: string, data: Blob) => {
         const bytes = await data.arrayBuffer();
@@ -381,80 +399,72 @@ export function createImageEditor(host: EditorHost) {
           await send(`${file.name.replace(/\.[^.]+$/, "")}.png`, png);
         });
       } catch (err) {
-        note.textContent = `${file.name} could not be opened: ${(err as Error).message}`;
+        say(`${file.name} could not be opened: ${(err as Error).message}`);
       }
     }
+    await then?.().catch(err => console.warn("[Image editor]", err));
   }
 
-  async function exported(kind: "png" | "psd" | "layer" | "selection"): Promise<Uint8Array> {
-    return new Uint8Array((await ask("export", { kind })).bytes);
-  }
-
-  async function download(kind: "png" | "psd") {
-    note.textContent = "";
-    try {
-      const bytes = await exported(kind);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([bytes as BlobPart], { type: kind === "png" ? "image/png" : "image/vnd.adobe.photoshop" }));
-      a.download = `${state.name.replace(/\.[^.]+$/, "") || "image"}.${kind}`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
-    } catch (err) {
-      note.textContent = `Download failed: ${(err as Error).message}`;
-    }
+  async function exported(kind: "png" | "psd" | "layer"): Promise<Uint8Array> {
+    if (mode !== "classic") return new Uint8Array((await ask("export", { kind })).bytes);
+    const png = await host.classicImage();
+    if (!png) throw new Error("There is no picture open.");
+    return png;
   }
 
   async function switchEditor() {
-    note.textContent = "";
+    say("");
+    const go = (text: string) => askWhat("Change the editor?", text, [["yes", "Change"]]);
     if (mode === "full") {
-      if (state.documents > 1 && !confirm("The classic editor takes only the open picture, without its layers. Your other documents will be closed. Switch?")) return;
-      if (state.documents === 1 && state.dirty && !confirm("The classic editor takes the picture without its layers. Switch?")) return;
+      if (state.documents > 1 && !await go("The classic editor takes only the picture in front, without its layers. The others are closed.")) return;
+      if (state.documents === 1 && state.dirty && !await go("The classic editor takes the picture without its layers.")) return;
       let files = ready ? [] : opened;
       if (ready && state.documents) {
         try {
           files = [new File([await exported("png") as BlobPart], `${state.name.replace(/\.[^.]+$/, "") || "image"}.png`, { type: "image/png" })];
         } catch (err) {
-          note.textContent = `The picture could not be moved: ${(err as Error).message}`;
+          say(`The picture could not be moved: ${(err as Error).message}`);
           return;
         }
       }
       remember("classic");
       useClassic(files);
-    } else {
+    } else if (mode === "classic") {
       const png = await host.classicImage();
-      if (png && !confirm("The full editor takes the picture without its layers. Switch?")) return;
+      if (png && !await go("The full editor takes the picture without its layers.")) return;
       remember("full");
       host.closeClassic();
       mode = "closed";
       open(png ? [new File([png as BlobPart], "image.png", { type: "image/png" })] : opened);
-    }
+    } else remember(wanted() ? "classic" : "full");
   }
 
   async function runAi(r: AiRequest) {
-    const progress = (text: string, fraction?: number) => post({ type: "editor:ai-progress", id: r.id, text, fraction });
-    const from = frame;
+    const progress: OnProgress = (text, fraction) => post({ type: "editor:ai-progress", id: r.id, text, fraction });
+    const job = new AbortController(), { signal } = job;
+    working.set(r.id, job);
     try {
       let answer: Placed | ArrayBuffer;
       if (r.tool === "removeBackgroundFast" || r.tool === "removeBackgroundDetail") {
         const png = new Uint8Array(r.image!);
         if (await isEmpty(png)) throw new Error("The layer is empty.");
-        progress("Removing background…");
-        const cutout = await tools.removeBackground(png, r.tool === "removeBackgroundDetail" ? "detail" : "fast", progress);
+        progress("Removing the background…");
+        const cutout = await tools.removeBackground(png, r.tool === "removeBackgroundDetail" ? "detail" : "fast", progress, signal);
         answer = await cutoutMask(png, cutout);
       } else if (r.tool === "removeObject") {
-        progress("Removing the object. The first run downloads a model.");
-        answer = await removeObject(tools, r);
+        progress("Removing the object…");
+        answer = await removeObject(tools, r, progress, signal);
       } else {
-        progress(r.tool === "generate" ? "Generating the image…" : "Editing the picture…");
-        answer = await (r.tool === "generate" ? generateImage : editWithPrompt)(tools, r);
+        progress(r.tool === "generate" ? "Making the picture…" : "Changing the picture…");
+        answer = await (r.tool === "generate" ? generateImage : editWithPrompt)(tools, r, signal);
       }
-      // Cancelled or closed meanwhile; the tools themselves can't be stopped.
-      if (cancelled.delete(r.id) || frame !== from) return;
+      if (signal.aborted) return;
       if (answer instanceof ArrayBuffer) post({ type: "editor:ai-mask", id: r.id, mask: answer }, [answer]);
       else post({ type: "editor:ai-image", id: r.id, ...answer }, [answer.rgba]);
     } catch (err) {
-      if (cancelled.delete(r.id) || frame !== from) return;
-      post({ type: "editor:ai-error", id: r.id, message: (err as Error)?.message || String(err) });
+      if (!signal.aborted) post({ type: "editor:ai-error", id: r.id, message: (err as Error)?.message || String(err) });
+    } finally {
+      working.delete(r.id);
     }
   }
 
@@ -476,23 +486,31 @@ export function createImageEditor(host: EditorHost) {
     }
   }
 
+  async function begin() {
+    const it = frame!;
+    ready = true;
+    post({ type: "editor:hello", models: PICTURE_MODELS.map(({ id, label, edits }) => ({ id, label, edits })) });
+    const opening = openWaiting();
+    // In our colours before anyone sees it, but never hidden for long
+    await Promise.race([dress(), new Promise(done => setTimeout(done, 1500))]);
+    if (frame !== it) return;
+    loading.hidden = true;
+    it.classList.remove("loading");
+    show();
+    // Shortcuts work at once, without a click into the editor first.
+    it.focus();
+    it.contentDocument?.querySelector("canvas")?.focus();
+    await opening;
+  }
+
   window.addEventListener("message", e => {
     if (!frame || e.origin !== location.origin || e.source !== frame.contentWindow) return;
     const data = e.data;
     switch (data?.type) {
-      case "editor:ready":
-        ready = true;
-        loading.hidden = true;
-        frame.classList.remove("loading");
-        post({ type: "editor:hello", models: MODELS });
-        // Shortcuts work at once, without a click into the editor first.
-        frame.focus();
-        frame.contentDocument?.querySelector("canvas")?.focus();
-        show();
-        void openWaiting();
-        break;
+      case "editor:ready": void begin(); break;
       case "editor:state":
         state = data;
+        show();
         break;
       case "editor:done": {
         const answer = answers.get(data.id);
@@ -502,19 +520,25 @@ export function createImageEditor(host: EditorHost) {
         break;
       }
       case "editor:ai": void runAi(data); break;
-      case "editor:ai-cancel": cancelled.add(data.id); break;
+      case "editor:ai-cancel": working.get(data.id)?.abort(); break;
       case "editor:fonts-wanted": void sendFonts(); break;
       case "editor:font-wanted": void sendFont(data); break;
     }
   });
 
-  function open(files: File[]) {
+  /** Opens files in the editor in use, or starts one. `tool` and `canvas` need the full one. */
+  function open(files: File[], { tool, canvas }: { tool?: "crop" | "adjust" | null; canvas?: NewCanvas } = {}) {
+    const then = tool === "crop" ? () => run("tools.select.crop")
+      : tool === "adjust" ? async () => { await run("tools.select.move"); await run("window.panel.activate", { panel: "adjustments" }); }
+      : canvas ? () => run("file.new", canvas === "ask" ? {} : { ...canvas, background: "white" }) : null;
     if (mode === "closed") {
-      note.textContent = "";
-      mode = wanted() ? "full" : "classic";
+      say("");
+      mode = wanted() || tool && supported() ? "full" : "classic";
       opened = files;
       if (mode === "classic") return useClassic(files);
       waiting = files;
+      first = then;
+      loading.hidden = false;
       show();
       void start();
     } else if (mode === "classic") {
@@ -522,18 +546,22 @@ export function createImageEditor(host: EditorHost) {
     } else {
       if (!ready) opened = [...opened, ...files];
       waiting.push(...files);
+      first = then;
       if (ready) void openWaiting();
     }
   }
 
   return {
-    /** Opens files in the editor in use, or starts one. */
-    open,
+    open, run, say, switchEditor, exported,
     /** Files with these endings open in the full editor besides ordinary pictures. */
     accepts: (name: string) => mode !== "classic" && wanted() && /\.(psd|psb)$/i.test(name),
+    /** The editor that opens next, or is open */
+    get isFull() { return mode === "closed" ? wanted() : mode === "full"; },
+    canBeFull: supported,
     close() {
       closeFull();
       mode = "closed";
+      say("");
       show();
     },
     /** Asks before unsaved work is lost; false when the user wants to stay. */

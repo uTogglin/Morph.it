@@ -1,9 +1,5 @@
-import "./legacy.css";
+import "./image-editor.css";
 import type { Page } from "../../app/shell.ts";
-import { imageEditor, imgLoadFiles, imgResetState } from "./image-editor.ts";
+import { mayLeave, onHide, openFiles } from "./image-editor.ts";
 
-export const page: Page = {
-  hide: imgResetState,
-  mayLeave: () => imageEditor.mayLeave(),
-  addFiles: imgLoadFiles,
-};
+export const page: Page = { hide: onHide, mayLeave, addFiles: openFiles };
