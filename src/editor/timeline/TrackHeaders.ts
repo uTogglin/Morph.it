@@ -1,34 +1,28 @@
 // ── TrackHeaders ──────────────────────────────────────────────────────────────
-// The buttons at the left of each track: show, sound, link.
+// The names at the left of the tracks, with buttons to hide and mute them.
 
 import type { Project, Track } from '../types.ts';
 import { soundOf } from '../TimelineEdits.ts';
-import { icon, type IconName } from '../ui/Icons.ts';
-import type { Row } from './TimelineLayout.ts';
+import { icon, type IconName } from '../../pages/video/icons.ts';
+import { trackLabel, type Row } from './TimelineLayout.ts';
 
 interface HeadersHost {
   commit(): void;
   changed(): void;
   menu(anchor: HTMLElement, track: Track): void;
+  add(anchor: HTMLElement): void;
 }
 
 interface Toggle { on: boolean; icons: [IconName, IconName]; labels: [string, string]; run: () => void }
 
-export function trackToggles(project: Project, track: Track, main: boolean): Toggle[] {
+export function trackToggles(project: Project, track: Track): Toggle[] {
   const sound = track.kind === 'audio' ? track : soundOf(project, track);
   const toggles: Toggle[] = [];
   if (track.kind !== 'audio') {
-    toggles.push({ on: !track.muted, icons: ['eye', 'eyeOff'], labels: ['Hide track', 'Show track'], run: () => { track.muted = !track.muted; } });
+    toggles.push({ on: !track.muted, icons: ['eye', 'eyeoff'], labels: ['Hide track', 'Show track'], run: () => { track.muted = !track.muted; } });
   }
   if (sound) {
-    toggles.push({ on: !sound.muted, icons: ['sound', 'soundOff'], labels: ['Mute track', 'Unmute track'], run: () => { sound.muted = !sound.muted; } });
-  }
-  if (!main) {
-    toggles.push({
-      on: !track.unlinked, icons: ['link', 'linkOff'],
-      labels: ['Unlink from main track', 'Link to main track, clips move along with it'],
-      run: () => { track.unlinked = !track.unlinked; },
-    });
+    toggles.push({ on: !sound.muted, icons: ['speech', 'mute'], labels: ['Mute track', 'Unmute track'], run: () => { sound.muted = !sound.muted; } });
   }
   return toggles;
 }
@@ -37,56 +31,65 @@ export class TrackHeaders {
   private list = document.createElement('div');
   private shown = '';
   private project: Project | null = null;
+  private add: HTMLElement;
 
   constructor(container: HTMLElement, private host: HeadersHost) {
+    this.add = button('v-add', `${icon('plus')}<span>Add track</span>`, 'Add track', 'add-track', b => host.add(b));
+    this.add.id = 've-add-track-btn';
+    this.add.setAttribute('aria-haspopup', 'menu');
     container.append(this.list);
   }
 
   sync(project: Project, rows: Row[], scrollY: number): void {
     this.list.style.transform = `translateY(${-scrollY}px)`;
     // Rebuilt only if something changed, so that the focus stays. Undo replaces the project.
-    const now = JSON.stringify([project.id, rows.map(r => [r.track.id, r.track.name, r.y, r.height, trackToggles(project, r.track, r.main).map(t => t.on)])]);
+    const now = JSON.stringify([project.id, rows.map(r => [r.track.id, r.y, r.height, trackToggles(project, r.track).map(t => t.on)])]);
     if (now === this.shown && project === this.project) return;
     this.shown = now;
     this.project = project;
     const focused = (document.activeElement as HTMLElement | null)?.dataset.key;
-    this.list.replaceChildren(...rows.map(row => this.header(project, row)));
+    this.list.replaceChildren(...rows.map(row => this.header(project, row)), this.add);
     if (focused) this.list.querySelector<HTMLElement>(`[data-key="${focused}"]`)?.focus({ preventScroll: true });
   }
 
-  private header(project: Project, { track, main, height }: Row): HTMLElement {
+  private header(project: Project, { track, main, height, clipY, clipHeight }: Row): HTMLElement {
+    const label = trackLabel(project, track);
     const header = document.createElement('div');
-    header.className = 've-track' + (main ? ' ve-track-main' : '');
+    // Low rows have their buttons beside the name
+    header.className = `v-th${clipHeight < 60 && !main ? ' r' : ''}`;
     header.style.height = `${height}px`;
+    header.style.paddingTop = `${main ? clipY - 24 : clipY}px`;
     header.dataset.track = track.id;
-    const kind = document.createElement('button');
-    kind.className = 've-track-kind';
-    kind.title = `${track.name}: options`;
-    kind.setAttribute('aria-label', kind.title);
-    kind.setAttribute('aria-haspopup', 'menu');
-    kind.dataset.key = `${track.id}-menu`;
-    kind.innerHTML = icon(track.kind === 'text' ? 'trackText' : track.kind === 'audio' ? 'trackAudio' : 'trackVideo');
-    kind.addEventListener('click', () => this.host.menu(kind, track));
-    header.addEventListener('contextmenu', e => { e.preventDefault(); this.host.menu(kind, track); });
-    const toggles = document.createElement('div');
-    toggles.className = 've-track-toggles';
-    trackToggles(project, track, main).forEach((toggle, i) => {
-      const button = document.createElement('button');
-      button.innerHTML = icon(toggle.icons[toggle.on ? 0 : 1]);
-      button.title = toggle.labels[toggle.on ? 0 : 1];
-      button.setAttribute('aria-label', `${button.title} (${track.name})`);
-      button.classList.toggle('ve-off', !toggle.on);
-      button.dataset.key = `${track.id}-${i}`;
-      button.dataset.toggle = toggle.icons[0];
-      button.addEventListener('click', () => {
+    const name = button('v-tn', label, `${label} track: options`, `${track.id}-menu`, b => this.host.menu(b, track));
+    name.setAttribute('aria-haspopup', 'menu');
+    header.addEventListener('contextmenu', e => { e.preventDefault(); this.host.menu(name, track); });
+    const toggles = document.createElement('span');
+    toggles.className = 'v-ti';
+    trackToggles(project, track).forEach((toggle, i) => {
+      const at = toggle.on ? 0 : 1;
+      const b = button('', icon(toggle.icons[at]), toggle.labels[at], `${track.id}-${i}`, () => {
         this.host.commit();
         toggle.run();
         this.host.commit();
         this.host.changed();
       });
-      toggles.append(button);
+      b.setAttribute('aria-label', `${toggle.labels[at]}: ${label}`);
+      b.setAttribute('aria-pressed', String(!toggle.on));
+      b.dataset.toggle = toggle.icons[0];
+      toggles.append(b);
     });
-    header.append(kind, toggles);
+    header.append(name, toggles);
     return header;
   }
+}
+
+function button(className: string, html: string, title: string, key: string, run: (b: HTMLElement) => void): HTMLElement {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = className;
+  b.innerHTML = html;
+  b.title = title;
+  b.dataset.key = key;
+  b.addEventListener('click', () => run(b));
+  return b;
 }

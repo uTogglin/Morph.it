@@ -15,7 +15,7 @@ export const LAYOUTS: Layout[] = [
   { id: 'bottom-right', label: 'Bottom right', x: 0.31, y: 0.31, scale: 0.32 },
   { id: 'left', label: 'Left half', x: -0.25, y: 0, scale: 0.5 },
   { id: 'right', label: 'Right half', x: 0.25, y: 0, scale: 0.5 },
-  { id: 'center', label: 'Center', x: 0, y: 0, scale: 0.6 },
+  { id: 'center', label: 'Middle', x: 0, y: 0, scale: 0.6 },
 ];
 
 export function layoutEffect(clip: Clip): Effect | undefined {

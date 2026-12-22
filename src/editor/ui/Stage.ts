@@ -46,12 +46,12 @@ export class Stage {
       return;
     }
     this.options = options;
-    const box = this.box = make('div', 've-rect');
+    const box = this.box = make('div', 'box');
     box.tabIndex = 0;
     box.setAttribute('role', 'group');
     box.setAttribute('aria-label', `${options.label}. Arrow keys move it, with Shift they change its size.`);
     for (const id of HANDLES) {
-      const handle = make('span', `ve-rect-handle ve-rect-${id}`);
+      const handle = make('span', `h h-${id}`);
       handle.dataset.handle = id;
       box.append(handle);
     }
@@ -72,8 +72,8 @@ export class Stage {
     if (!box || !options) return;
     const { x, y, w, h } = options.rect;
     Object.assign(box.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%` });
-    box.classList.toggle('ve-rect-round', !!options.round);
-    box.classList.toggle('ve-rect-shade', !!options.shade);
+    box.classList.toggle('round', !!options.round);
+    box.classList.toggle('crop', !!options.shade);
   }
 
   private set(rect: Rect): void {
@@ -119,8 +119,8 @@ export class Stage {
   /** Lets the user click on a color of the picture (r, g, b from 0 to 1). */
   pickColor(picked: (rgb: [number, number, number]) => void, ended: () => void): void {
     this.cancelPicking();
-    const layer = make('div', 've-pick');
-    layer.title = 'Click the color';
+    const layer = make('div', 'picking');
+    layer.title = 'Click the colour';
     this.element.append(layer);
     this.stopPicking = () => { layer.remove(); this.stopPicking = null; ended(); };
     layer.addEventListener('pointerdown', e => {

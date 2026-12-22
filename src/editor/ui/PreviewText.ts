@@ -9,6 +9,8 @@ interface Host {
   project(): Project;
   time(): number;
   selected(): TextClip | null;
+  /** Not playing, and nothing else lies over the picture. */
+  resting(): boolean;
   select(id: string): void;
   commit(): void;
   live(): void;
@@ -16,10 +18,11 @@ interface Host {
   edited(): void;
 }
 
-export function initPreviewText(canvas: HTMLCanvasElement, overlay: TextEditOverlay, host: Host): void {
+export function initPreviewText(canvas: HTMLCanvasElement, overlay: TextEditOverlay, host: Host): { update(): void } {
   const measure = new OffscreenCanvas(1, 1).getContext('2d')!;
 
-  const contains = (clip: TextClip, x: number, y: number): boolean => {
+  /** The middle of the words and half their size, in pixels of the picture. */
+  const boxOf = (clip: TextClip, least: number) => {
     const t = host.time() - clip.timelineStart;
     const value = (name: 'x' | 'y' | 'scaleX' | 'scaleY') => evaluateTextProp(clip, name, t) ?? clip[name];
     const { style } = clip;
@@ -31,9 +34,30 @@ export function initPreviewText(canvas: HTMLCanvasElement, overlay: TextEditOver
       halfH = style.fontSize * 0.65 * lines.length;
       shift = style.align === 'left' ? halfW : style.align === 'right' ? -halfW : 0;
     }
-    halfW = Math.max(30, halfW * Math.abs(value('scaleX')));
-    halfH = Math.max(30, halfH * Math.abs(value('scaleY')));
-    return Math.abs(x - value('x') - shift * value('scaleX')) <= halfW && Math.abs(y - value('y')) <= halfH;
+    return {
+      x: value('x') + shift * value('scaleX'), y: value('y'),
+      halfW: Math.max(least, halfW * Math.abs(value('scaleX'))), halfH: Math.max(least, halfH * Math.abs(value('scaleY'))),
+    };
+  };
+  const contains = (clip: TextClip, x: number, y: number): boolean => {
+    const box = boxOf(clip, 30);
+    return Math.abs(x - box.x) <= box.halfW && Math.abs(y - box.y) <= box.halfH;
+  };
+
+  // ── The frame around the selected one ───────────────────────────────────────
+  const frame = document.createElement('div');
+  frame.className = 'v-tsel';
+  frame.hidden = true;
+  canvas.after(frame);
+  const update = () => {
+    const clip = host.selected();
+    frame.hidden = !clip || overlay.isEditing || !host.resting() || !textClipActiveAt(clip, host.time());
+    if (frame.hidden || !clip) return;
+    const { x, y, halfW, halfH } = boxOf(clip, 0), part = (v: number, of: number) => `${v / of * 100}%`;
+    Object.assign(frame.style, {
+      left: part(x, canvas.width), top: part(y, canvas.height), width: part(halfW * 2, canvas.width), height: part(halfH * 2, canvas.height),
+      rotate: `${evaluateTextProp(clip, 'rotation', host.time() - clip.timelineStart) ?? clip.rotation}deg`,
+    });
   };
 
   const point = (e: MouseEvent) => {
@@ -96,6 +120,7 @@ export function initPreviewText(canvas: HTMLCanvasElement, overlay: TextEditOver
       clip.content = content;
       host.commit();
       host.edited();
-    });
+    }).then(update);
   });
+  return { update };
 }

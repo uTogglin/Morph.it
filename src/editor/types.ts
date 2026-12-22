@@ -190,6 +190,7 @@ export interface LutParams {
   lutData: Float32Array;   // size^3 × 3 floats (R,G,B interleaved)
   size: number;            // LUT dimension e.g. 17, 33, 65
   opacity: number;         // 0.0–1.0
+  name?: string;           // of the file
 }
 
 // Gaussian blur (separable)

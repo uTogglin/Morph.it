@@ -80,10 +80,10 @@ export const TRANSITIONS: TransitionKind[] = [
     at(b, 2.5 - smooth(p) * 1.5);
   } },
 
-  { id: 'wipe-right', label: 'Wipe →', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, 0, w * p, h)) },
-  { id: 'wipe-left',  label: 'Wipe ←', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(w * (1 - p), 0, w * p, h)) },
-  { id: 'wipe-down',  label: 'Wipe ↓', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, 0, w, h * p)) },
-  { id: 'wipe-up',    label: 'Wipe ↑', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, h * (1 - p), w, h * p)) },
+  { id: 'wipe-right', label: 'Wipe right', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, 0, w * p, h)) },
+  { id: 'wipe-left',  label: 'Wipe left', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(w * (1 - p), 0, w * p, h)) },
+  { id: 'wipe-down',  label: 'Wipe down', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, 0, w, h * p)) },
+  { id: 'wipe-up',    label: 'Wipe up', group: 'Wipes', draw: reveal((c, p, w, h) => c.rect(0, h * (1 - p), w, h * p)) },
   { id: 'diagonal', label: 'Diagonal', group: 'Wipes', draw: reveal((c, p, w, h) => {
     const x = (w + h) * p;
     c.moveTo(0, 0); c.lineTo(x, 0); c.lineTo(x - h, h); c.lineTo(Math.min(0, x - h), h);
@@ -96,12 +96,12 @@ export const TRANSITIONS: TransitionKind[] = [
     c.arc(w / 2, h / 2, w + h, -TURN / 4, -TURN / 4 + TURN * p);
   }) },
 
-  { id: 'push-left',  label: 'Push ←', group: 'Slides', draw: push(-1, 0) },
-  { id: 'push-right', label: 'Push →', group: 'Slides', draw: push(1, 0) },
-  { id: 'push-up',    label: 'Push ↑', group: 'Slides', draw: push(0, -1) },
-  { id: 'push-down',  label: 'Push ↓', group: 'Slides', draw: push(0, 1) },
-  { id: 'cover-left', label: 'Cover ←', group: 'Slides', draw: cover(-1, 0) },
-  { id: 'cover-up',   label: 'Cover ↑', group: 'Slides', draw: cover(0, -1) },
+  { id: 'push-left',  label: 'Push left', group: 'Slides', draw: push(-1, 0) },
+  { id: 'push-right', label: 'Push right', group: 'Slides', draw: push(1, 0) },
+  { id: 'push-up',    label: 'Push up', group: 'Slides', draw: push(0, -1) },
+  { id: 'push-down',  label: 'Push down', group: 'Slides', draw: push(0, 1) },
+  { id: 'cover-left', label: 'Cover left', group: 'Slides', draw: cover(-1, 0) },
+  { id: 'cover-up',   label: 'Cover up', group: 'Slides', draw: cover(0, -1) },
 
   { id: 'circle', label: 'Circle', group: 'Shapes', draw: reveal((c, p, w, h) => {
     c.arc(w / 2, h / 2, Math.hypot(w, h) / 2 * smooth(p), 0, TURN);

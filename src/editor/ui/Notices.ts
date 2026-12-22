@@ -1,37 +1,33 @@
 // ── Notices ───────────────────────────────────────────────────────────────────
 // Short messages that disappear by themselves, and a list of the last ones.
 
+import { icon } from '../../pages/video/icons.ts';
 import { make } from './Dom.ts';
-import { openPopover } from './Menu.ts';
+import { openPopover, type Anchor } from './Menu.ts';
 
 const log: { text: string; at: Date }[] = [];
-let bell: HTMLElement | null = null;
+let shown: HTMLElement | null = null;
 
 export function showToast(message: string, durationMs = 5000): void {
-  const toast = make('div', 'editor-toast', message);
-  toast.setAttribute('role', 'status');
-  const close = make('button', '', '×');
+  shown?.remove();
+  const close = make('button');
+  close.type = 'button';
+  close.innerHTML = icon('x');
   close.setAttribute('aria-label', 'Dismiss');
+  const toast = shown = make('div', 'note v-toast', make('span', '', message), close);
+  toast.setAttribute('role', 'status');
   close.addEventListener('click', () => toast.remove());
-  toast.append(close);
-
-  const parent = document.getElementById('editor-page') ?? document.body;
-  const shown = parent.querySelectorAll('.editor-toast');
-  if (shown.length >= 2) shown[0].remove();
-  parent.append(toast);
+  ((document.fullscreenElement as HTMLElement | null) ?? document.getElementById('editor-page') ?? document.body).append(toast);
   setTimeout(() => toast.remove(), durationMs);
 
   log.unshift({ text: message, at: new Date() });
   log.length = Math.min(log.length, 30);
-  bell?.classList.add('ve-new');
 }
 
-export function initNotices(button: HTMLElement): void {
-  bell = button;
-  button.addEventListener('click', () => {
-    button.classList.remove('ve-new');
-    const list = make('ul', 've-notice-list', ...log.map(({ text, at }) => make('li', '',
-      make('time', '', at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })), text)));
-    openPopover(button, make('div', 've-popover-pad', log.length ? list : 'No notices yet.'));
-  });
+export function showNotices(anchor: Anchor): void {
+  const list = make('ul', '', ...log.map(({ text, at }) => make('li', '', make('time', '', at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })), text)));
+  const panel = make('div', '', make('div', 'pad', make('h3', '', 'Recent messages'), log.length ? list : make('p', 'v-hint', 'Nothing yet.')));
+  panel.tabIndex = -1;
+  openPopover(anchor, panel);
+  panel.focus({ preventScroll: true });
 }
