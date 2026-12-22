@@ -65,8 +65,8 @@
 
   /* the words */
   & .oz-done { display: flex; flex-direction: column; height: min(772px, calc(100vh - var(--nav) - 24px)); min-height: 560px; }
-  & .oz-text { position: relative; flex: 1; min-height: 0; margin-top: 22px; padding: 22px 26px; overflow-y: auto; border-radius: 10px; background: var(--btn); box-shadow: inset 0 0 0 1px var(--btnln); font-size: 18px; line-height: 1.5; scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
-  & .oz-text:focus-within { box-shadow: inset 0 0 0 2px var(--r); }
+  & .oz-text { position: relative; flex: 1; min-height: 0; margin-top: 22px; padding: 22px 26px; overflow-y: auto; border-radius: 10px; background: var(--btn); box-shadow: 0 0 0 1px var(--btnln); font-size: 18px; line-height: 1.5; scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
+  & .oz-text:focus-within { box-shadow: 0 0 0 2px var(--r); }
   & .oz-edit { outline: 0; cursor: text; min-height: 1.5em; overflow-wrap: anywhere; white-space: pre-wrap; }
   & .oz-edit p { margin-bottom: 15px; min-height: 1.5em; }
   & .oz-edit p:last-child { margin-bottom: 0; }
@@ -75,7 +75,7 @@
   & .oz-edit div:dir(rtl) { margin-left: auto; }
   & .oz-edit .big { font-size: 22px; font-weight: 600; letter-spacing: -.03em; line-height: 1.35; }
   & .oz-text .hit { background: color-mix(in srgb,var(--r) 24%,transparent); box-shadow: 0 0 0 1px color-mix(in srgb,var(--r) 60%,transparent); }
-  & #ocr-result::after { content: ""; display: block; position: sticky; bottom: -22px; height: 36px; margin: -14px -20px -22px; background: linear-gradient(#0000,var(--btn) 80%) padding-box; border-bottom: 2px solid transparent; pointer-events: none; }
+  & #ocr-result::after { content: ""; display: block; position: sticky; bottom: -22px; height: 36px; margin: 0 -20px -36px; background: linear-gradient(#0000,var(--btn) 80%); pointer-events: none; }
   & .oz-text h2 { font-size: 15px; font-weight: 500; letter-spacing: 0; color: var(--q); margin: 26px 0 14px; padding-top: 22px; border-top: 1px solid var(--ln); }
   & .oz-text h2:first-child { margin-top: 0; padding-top: 0; border: 0; }
   & .oz-acts { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
@@ -91,6 +91,7 @@
 
   /* reading aloud */
   & .oz-read { --below: linear-gradient(#000 calc(100% - 60px),#0000); background: none; box-shadow: none; border-radius: 0; padding: 4px 10px 60px 3px; font-size: 25px; line-height: 1.52; letter-spacing: -.015em; color: var(--q); mask: var(--below); overflow-wrap: anywhere; }
+  & .oz-read:focus-within { box-shadow: none; }
   & .oz-read p { margin-bottom: 16px; }
   & .oz-read span { border-radius: 5px; padding: 1px 2px; margin: 0 -2px; }
   & .oz-read .sen { color: var(--ink); }
