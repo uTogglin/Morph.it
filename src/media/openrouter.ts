@@ -1,122 +1,115 @@
+/**
+ * Pictures made or changed by a model at OpenRouter, with the person's own key.
+ * The list of models is used by the quick tools and by the full editor.
+ */
 import { settings } from "../settings/store.ts";
-import { stripImageMetadata } from "./metadata.ts";
 
-// ── AI Image Generation via OpenRouter ──────────────────────────────────────
+export interface PictureModel {
+  id: string;
+  label: string;
+  /** Takes a picture to change, not only words */
+  edits: boolean;
+  /** Can make pictures of about 2000 pixels */
+  large: boolean;
+}
 
+/** Ids and abilities as in https://openrouter.ai/api/v1/images/models */
+export const PICTURE_MODELS: readonly PictureModel[] = [
+  { id: "black-forest-labs/flux.2-pro", label: "FLUX.2 Pro", edits: true, large: false },
+  { id: "google/gemini-3.1-flash-image", label: "Gemini 3.1 Flash", edits: true, large: true },
+  { id: "openai/gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", edits: true, large: false },
+  { id: "black-forest-labs/flux.2-flex", label: "FLUX.2 Flex", edits: true, large: false },
+  { id: "google/gemini-3-pro-image", label: "Gemini 3 Pro", edits: true, large: true },
+  { id: "openai/gpt-image-2.6-sunburst", label: "GPT Image 2.6 Sunburst", edits: true, large: false },
+  { id: "google/gemini-2.5-flash-image", label: "Gemini 2.5 Flash", edits: true, large: false },
+];
+export const DEFAULT_MAKER = "black-forest-labs/flux.2-pro";
+export const DEFAULT_CHANGER = "google/gemini-3.1-flash-image";
+
+/** The classic editor still asks for these. OpenRouter has replaced or removed them. */
+const RENAMED: Record<string, string> = {
+  "google/gemini-3.1-flash-image-preview": "google/gemini-3.1-flash-image",
+  "google/gemini-3-pro-image-preview": "google/gemini-3-pro-image",
+  "google/gemini-2.5-flash-image-preview": "google/gemini-2.5-flash-image",
+  "openai/gpt-5-image-mini": "openai/gpt-image-2.6-flare",
+  "openai/gpt-5-image": "openai/gpt-image-2.6-sunburst",
+};
+
+/** Shapes that every model in the list can make */
+const SHAPES: readonly [name: string, ratio: number][] =
+  [["1:1", 1], ["4:3", 4 / 3], ["3:4", 3 / 4], ["3:2", 3 / 2], ["2:3", 2 / 3], ["16:9", 16 / 9], ["9:16", 9 / 16], ["21:9", 21 / 9]];
+
+function shapeFor(width: number, height: number): string {
+  if (!(width > 0 && height > 0)) return "1:1";
+  const wanted = Math.log(width / height);
+  const off = ([, ratio]: readonly [string, number]) => Math.abs(Math.log(ratio) - wanted);
+  return SHAPES.reduce((best, shape) => off(shape) < off(best) ? shape : best)[0];
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(text);
+}
+
+/** What to tell about an answer that isn't a picture */
+async function problem(resp: Response): Promise<string> {
+  const text = await resp.text().catch(() => "");
+  let said = text;
+  try { said = JSON.parse(text).error?.message || text; } catch { /* not json */ }
+  if (resp.status === 401) return "OpenRouter did not accept your key. Check it in the settings, under AI.";
+  if (resp.status === 402) return "Your OpenRouter account has no credit left.";
+  if (resp.status === 429) return "OpenRouter is busy. Try again in a moment.";
+  return `OpenRouter could not make the picture (${resp.status}): ${said.slice(0, 300) || resp.statusText}`;
+}
+
+/**
+ * One picture as encoded bytes. `size` is "auto", "hd" or for example "1536x1024"; the shape comes from
+ * the width and height. With `inputImage` (PNG) that picture is changed. `_imageOnly` is no longer needed.
+ */
 export async function generateImageViaOpenRouter(
   prompt: string,
   model: string,
   size: string,
-  imageOnly: boolean,
+  _imageOnly: boolean,
   canvasWidth: number,
   canvasHeight: number,
   inputImage?: ArrayBuffer,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  if (!settings.openrouterKey) throw new Error("No OpenRouter API key. Add your key in Settings \u2192 Image Tools.");
+  if (!settings.openrouterKey) throw new Error("Add your OpenRouter key first, in the settings under AI.");
+  model = RENAMED[model] ?? model;
 
-  // Pick aspect ratio from canvas dimensions
-  let aspect = "1:1";
-  if (canvasWidth > 0 && canvasHeight > 0) {
-    const r = canvasWidth / canvasHeight;
-    if (r > 1.3) aspect = "3:2";
-    else if (r < 0.77) aspect = "2:3";
+  const body: Record<string, unknown> = { model, prompt, aspect_ratio: shapeFor(canvasWidth, canvasHeight) };
+  if (PICTURE_MODELS.find(m => m.id === model)?.large) {
+    // Half the size costs about half as much, so the editor's automatic size stays small with the cheaper model
+    body.resolution = size === "hd" ? "2K" : size === "auto" && model === "google/gemini-3.1-flash-image" ? "512" : "1K";
   }
-
-  // Determine image resolution tier from explicit size choice
-  let resTier = "1K"; // default
-  const isGemini = model.startsWith("google/");
-  if (size === "auto" || size === "1024x1024") {
-    // Use 0.5K on Gemini 3.1 Flash for cost savings (roughly half the tokens)
-    resTier = model === "google/gemini-3.1-flash-image-preview" ? "0.5K" : "1K";
-  } else if (size === "1024x1536" || size === "1536x1024") {
-    resTier = "1K";
-  } else if (size === "hd") {
-    resTier = "2K";
-  }
-
-  // Build message content — multimodal if editing an existing image
-  let userContent: any = prompt;
   if (inputImage) {
-    let bytes: Uint8Array = new Uint8Array(inputImage);
-    // Privacy mode: strip metadata before the image leaves the device
-    if (settings.privacy) {
-      try { bytes = await stripImageMetadata(bytes, "png"); } catch {}
-    }
-    let b64 = "";
-    // Convert to base64 in chunks to avoid call stack overflow
-    const chunk = 8192;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      b64 += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunk, bytes.length)));
-    }
-    b64 = btoa(b64);
-    userContent = [
-      { type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } },
-      { type: "text", text: prompt },
-    ];
+    // Every caller draws it on a canvas, so nothing of the camera is left in it
+    body.input_references = [{ type: "image_url", image_url: { url: `data:image/png;base64,${toBase64(new Uint8Array(inputImage))}` } }];
   }
 
-  const body: any = {
-    model,
-    messages: [{ role: "user", content: userContent }],
-    modalities: imageOnly ? ["image"] : ["image", "text"],
-  };
-
-  if (isGemini) {
-    // Gemini models use image_config for size/aspect control
-    body.image_config = { image_size: resTier, aspect_ratio: aspect };
-  } else if (size && size !== "auto") {
-    body.image_size = size;
-  }
-
-  const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const resp = await fetch("https://openrouter.ai/api/v1/images", {
     method: "POST",
     referrerPolicy: "no-referrer",
-    headers: {
-      "Authorization": `Bearer ${settings.openrouterKey}`,
-      "Content-Type": "application/json",
-    },
+    headers: { Authorization: `Bearer ${settings.openrouterKey}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
+  if (!resp.ok) throw new Error(await problem(resp));
 
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(`OpenRouter API error ${resp.status}: ${text || resp.statusText}`);
+  const picture = (await resp.json()).data?.[0];
+  if (picture?.b64_json) {
+    const text = atob(picture.b64_json);
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    return bytes;
   }
-
-  const json = await resp.json();
-  const choice = json.choices?.[0]?.message;
-  if (!choice) throw new Error("No response from model.");
-
-  // Find image URL — check both content array (OpenAI-style) and images array
-  let dataUrl: string | null = null;
-
-  // 1) content as array with image_url parts
-  if (Array.isArray(choice.content)) {
-    const imgPart = choice.content.find((p: any) => p.type === "image_url" && p.image_url?.url);
-    if (imgPart) dataUrl = imgPart.image_url.url;
+  if (picture?.url) {
+    const file = await fetch(picture.url, { referrerPolicy: "no-referrer", signal });
+    if (!file.ok) throw new Error("The finished picture could not be fetched.");
+    return new Uint8Array(await file.arrayBuffer());
   }
-
-  // 2) images array on the message
-  if (!dataUrl && Array.isArray(choice.images)) {
-    const imgPart = choice.images.find((p: any) => p.type === "image_url" && p.image_url?.url);
-    if (imgPart) dataUrl = imgPart.image_url.url;
-  }
-
-  if (!dataUrl) throw new Error("Model did not return an image. Try a different model or prompt.");
-
-  // Handle both data URLs and regular URLs
-  let bytes: Uint8Array;
-  if (dataUrl.startsWith("data:")) {
-    const base64 = dataUrl.split(",")[1];
-    if (!base64) throw new Error("Invalid image data URL.");
-    const bin = atob(base64);
-    bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  } else {
-    const imgResp = await fetch(dataUrl, { referrerPolicy: "no-referrer" });
-    if (!imgResp.ok) throw new Error("Failed to fetch generated image.");
-    bytes = new Uint8Array(await imgResp.arrayBuffer());
-  }
-
-  return bytes;
+  throw new Error("The model answered without a picture. Try other words or another model.");
 }

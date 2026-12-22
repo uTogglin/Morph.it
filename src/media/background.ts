@@ -5,8 +5,8 @@ import { resizeToMatch, transcodeImage } from "./images.ts";
 import { alphaExts, bgRemovalExts, stripImageMetadata } from "./metadata.ts";
 
 /** Remove background via remove.bg API */
-export async function removeBgViaApi(fileBytes: Uint8Array, ext: string): Promise<Uint8Array> {
-  if (!settings.bgApiKey) throw new Error("No remove.bg API key provided. Add your key in Settings → Processing.");
+export async function removeBgViaApi(fileBytes: Uint8Array, ext: string, signal?: AbortSignal): Promise<Uint8Array> {
+  if (!settings.bgApiKey) throw new Error("No remove.bg API key provided. Add your key in the settings, under Images.");
   const sendBytes = settings.privacy ? await stripImageMetadata(fileBytes, ext) : fileBytes;
   const fileName = settings.privacy ? crypto.randomUUID().substring(0, 8) + "." + ext : "image." + ext;
   const formData = new FormData();
@@ -17,6 +17,7 @@ export async function removeBgViaApi(fileBytes: Uint8Array, ext: string): Promis
     headers: { "X-Api-Key": settings.bgApiKey },
     body: formData,
     referrerPolicy: "no-referrer",
+    signal,
   });
   if (!resp.ok) {
     const errText = await resp.text();
