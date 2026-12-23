@@ -57,7 +57,7 @@ See [Supported formats](#supported-formats).
 
 <img src="docs/screenshots/image.webp" alt="An arctic fox with the background removed, with a slider between before and after" width="90%" />
 
-- **Remove backgrounds** on your device, and compare before and after. **Fast** is a download of about 120 MB, **Fine detail** about 500 MB. They need a graphics card with WebGPU and 16-bit shaders. Other devices use a smaller model, whose licence allows [non-commercial use only](THIRD_PARTY_LICENSES.md#ai-models).
+- **Remove backgrounds** on your device, and compare before and after. **Fast** is a download of about 120 MB, **Fine detail** about 500 MB. They need a graphics card with WebGPU and 16-bit shaders. Other devices use a lighter model: a download of about 95 MB for the processor, or about 170 MB for a graphics card.
 - **Remove an object** by painting over it, **resize**, or put a colour behind the picture.
 - **Make or change a picture with AI** (Online), with your own OpenRouter key.
 - Several pictures at once, with undo for each step.
@@ -207,7 +207,7 @@ Then open `http://localhost:8080`. `bun run docker` builds the image from the so
 | Reading aloud | Kitten TTS 2 (15 languages), Kokoro (English), eSpeak NG and misaki for pronunciation |
 | Writing down speech | Whisper |
 | Summaries | DistilBART and BART |
-| Backgrounds | BiRefNet and BiRefNet-lite, RMBG-1.4 on other devices |
+| Backgrounds | BiRefNet and BiRefNet-lite, Lumen Cutout on other devices |
 | Removing objects | MI-GAN and LaMa |
 | Running the models | ONNX Runtime Web, Transformers.js |
 | 3D models | Three.js, Open CASCADE |

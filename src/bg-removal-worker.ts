@@ -64,6 +64,10 @@ async function getSession(spec: ModelSpec, device: BgDevice, req: BgRequest): Pr
 
   post({ type: "progress", id: req.id, msg: device === "webgpu" ? "Preparing model on GPU…" : "Preparing model on CPU…" });
   const options: ort.InferenceSession.SessionOptions = { executionProviders: [device] };
+  if (device === "webgpu" && spec.onCpu) {
+    options.executionProviders = [{ name: "webgpu", forceCpuNodeNames: spec.onCpu }];
+    options.logSeverityLevel = 3; // or it warns about those steps every time
+  }
   if (spec.tier > 0) {
     try {
       bytes = reduceBiRefNetMemory(bytes);
@@ -100,21 +104,13 @@ function toInputTensor(bitmap: ImageBitmap, spec: ModelSpec): ort.Tensor {
 /** Turn raw model output into an 8-bit matte. */
 function toMatte(raw: Float32Array, output: ModelSpec["output"]): Uint8ClampedArray {
   const matte = new Uint8ClampedArray(raw.length);
-  let min = Infinity, max = -Infinity;
   for (let i = 0; i < raw.length; i++) {
     const v = raw[i];
     if (Number.isNaN(v)) throw new Error("Model produced invalid output.");
-    if (v < min) min = v;
-    if (v > max) max = v;
+    // The small model leaves faint traces of the background and slightly
+    // see-through subjects, so its lowest and highest 5% count as none and full.
+    matte[i] = output === "logits" ? 255 / (1 + Math.exp(-v)) : ((v - 0.05) / 0.9) * 255;
   }
-  if (output === "logits") {
-    for (let i = 0; i < raw.length; i++) matte[i] = 255 / (1 + Math.exp(-raw[i]));
-    return matte;
-  }
-  // Stretching a map with no confident pixel would only amplify noise.
-  const stretch = max > 0.1 && max - min > 1e-6;
-  const lo = stretch ? min : 0, range = stretch ? max - min : 1;
-  for (let i = 0; i < raw.length; i++) matte[i] = ((raw[i] - lo) / range) * 255;
   return matte;
 }
 

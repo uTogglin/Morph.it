@@ -125,7 +125,7 @@ Downloaded from Hugging Face when a tool needs them. Licences are those on the m
 | Model | Used for | Licence |
 |:---|:---|:---|
 | [BiRefNet](https://huggingface.co/wonfy/BiRefNet-ONNX-webgpu), [BiRefNet-lite](https://huggingface.co/wonfy/BiRefNet_lite-ONNX-webgpu) | Backgrounds | MIT |
-| [RMBG-1.4](https://huggingface.co/briaai/RMBG-1.4) | Backgrounds on phones, processors and weaker graphics cards | BRIA RMBG-1.4 licence, **non-commercial use only** (stated on the model page; its link to the full text no longer works) |
+| [Lumen Cutout](https://huggingface.co/clickup/lumen-cutout-onnx) ([original](https://huggingface.co/subhashhhhhh/lumen-cutout), made from BiRefNet-lite) | Backgrounds on phones, processors and weaker graphics cards | MIT |
 | [MI-GAN](https://huggingface.co/andraniksargsyan/migan) | Removing objects | MIT |
 | [LaMa](https://huggingface.co/Carve/LaMa-ONNX) | Removing objects | Apache-2.0 |
 | [PP-OCRv6 Small](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) | OCR | Apache-2.0 |
@@ -141,7 +141,6 @@ Downloaded from Hugging Face when a tool needs them. Licences are those on the m
 
 ## Open questions
 
-- **RMBG-1.4** may not be used commercially. That limits those who use background removal on a device without a suitable graphics card.
 - **7-Zip and RAR.** The RAR part of 7z-wasm comes with a restriction: the code may not be used to re-create the RAR compression algorithm or to develop a RAR (WinRAR) compatible archiver. The GPL doesn't allow further restrictions, so combining the two is doubtful.
 - **esm-potrace-wasm.** Potrace may be used under version 2 or later. The wrapper around it says only "version 2". If that means version 2 alone, it doesn't fit with the parts that need version 3.
 - **TimGM6mb.** The note beside the file calls it public domain. Debian lists it under the GPL, version 2, and quotes its author: some samples are his own, the others are public domain or GPL.
