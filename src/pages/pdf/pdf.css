@@ -145,7 +145,7 @@
   .tools > .go { flex: none; width: 100%; height: 62px; padding: 0; font-size: 19px; }
   .go:disabled { background: var(--btnh); color: var(--q); cursor: default; }
 
-  #pde-options { flex: 1; min-height: 0; overflow-y: auto; margin: 14px -8px; padding: 4px 8px; scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
+  #pde-options { flex: 1; min-height: 0; overflow-y: auto; margin: 14px -14px; padding: 4px 14px; scrollbar-width: thin; scrollbar-color: var(--pen) transparent; }
   #pde-options header { display: flex; align-items: center; min-height: 28px; margin-bottom: 8px; }
   #pde-options header h2 { flex: 1; }
   #pde-options header .ib { display: none; }
