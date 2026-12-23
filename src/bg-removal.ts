@@ -40,6 +40,14 @@ export async function backgroundDownload(model: BgModel): Promise<{ url: string;
   return { url, bytes, ready: inMemory === url || !!kept };
 }
 
+/** RMBG-1.4 was used until December 2026. Its files would otherwise stay on the device for good. */
+async function deleteOldModel() {
+  if (!await caches.has(ASSET_CACHE_NAME)) return;
+  const cache = await caches.open(ASSET_CACHE_NAME);
+  for (const request of await cache.keys()) if (request.url.includes("/briaai/RMBG-1.4/")) await cache.delete(request);
+}
+if (typeof caches !== "undefined") void deleteOldModel().catch(() => {});
+
 /** `fraction` and `bytes` are only there during the download */
 type OnProgress = (msg: string, fraction?: number, bytes?: { loaded: number; total: number }) => void;
 
