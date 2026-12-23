@@ -295,6 +295,49 @@ function addForm(copier: Copier, dst: PDFDocument, form: PDFDict, fields: PDFRef
   names.forEach(n => usedNames.add(n));
 }
 
+/**
+ * Before a page is copied once more: its notes, links and form fields belong to one page only,
+ * so they are copied anew. Returns the form fields to add, and how to go back afterwards.
+ */
+function separate(copier: Copier, page: PDFDict) {
+  const { context } = copier.src, before = new Map<PDFRef, PDFRef | null | undefined>();
+  const put = (ref: PDFRef, value: null | undefined) => {
+    if (!before.has(ref)) before.set(ref, copier.refs.get(ref));
+    if (value === null) copier.refs.set(ref, null); else copier.refs.delete(ref);
+  };
+  const list = copier.lookup(page, "Annots"), here = new Set<PDFRef>(), roots = new Set<PDFRef>();
+  for (const ref of list instanceof PDFArray ? list.asArray() : []) {
+    if (!(ref instanceof PDFRef) || copier.refs.get(ref) === null) continue;
+    here.add(ref);
+    put(ref, undefined);
+    const annot = context.lookup(ref);
+    if (!(annot instanceof PDFDict)) continue;
+    const popup = annot.get(N("Popup"));
+    if (popup instanceof PDFRef && copier.refs.get(popup) !== null) put(popup, undefined);
+    if (copier.lookup(annot, "Subtype") !== N("Widget")) continue;
+    let root = ref;
+    for (let up = annot.get(N("Parent")), depth = 0; up instanceof PDFRef && depth < 50; depth++) {
+      root = up;
+      const parent = context.lookup(up);
+      up = parent instanceof PDFDict ? parent.get(N("Parent")) : undefined;
+    }
+    roots.add(root);
+  }
+  /** Keep only what leads to this page */
+  const visit = (ref: PDFRef, depth = 0): boolean => {
+    const field = context.lookup(ref), kids = field instanceof PDFDict ? copier.lookup(field, "Kids") : undefined;
+    let used = here.has(ref);
+    if (kids instanceof PDFArray && depth < 50) for (const kid of kids.asArray()) if (kid instanceof PDFRef && visit(kid, depth + 1)) used = true;
+    put(ref, used ? undefined : null);
+    return used;
+  };
+  for (const root of roots) visit(root);
+  return {
+    fields: [...roots],
+    putBack: () => before.forEach((value, ref) => { if (value === undefined) copier.refs.delete(ref); else copier.refs.set(ref, value); }),
+  };
+}
+
 /* ── Bookmarks ── */
 
 interface Bookmark { entries: Map<PDFName, PDFObject>; open: boolean; children: Bookmark[]; }
@@ -502,7 +545,13 @@ export async function buildPdf(
     const src = doc ?? await loadSource(bytes!, name);
     const copier = new Copier(src, context, name, !!options.stripMetadata);
     const srcPages = src.getPages();
-    pages.forEach((p, i) => { if (p.source === source) copier.refs.set(srcPages[p.index].ref, refs[i]); });
+    /** Second and later copies of a page. Links and bookmarks lead to the first one. */
+    const copies: number[] = [];
+    pages.forEach((p, i) => {
+      if (p.source !== source) return;
+      const { ref } = srcPages[p.index];
+      if (copier.refs.has(ref)) copies.push(i); else copier.refs.set(ref, refs[i]);
+    });
     for (const page of srcPages) {
       if (copier.refs.has(page.ref)) continue;
       copier.refs.set(page.ref, null);
@@ -513,9 +562,8 @@ export async function buildPdf(
     const form = copier.lookup(src.catalog, "AcroForm");
     const fields = form instanceof PDFDict ? keptFields(copier, form) : [];
 
-    pages.forEach((p, i) => {
-      if (p.source !== source) return;
-      const { node } = srcPages[p.index];
+    const copyPage = (i: number) => {
+      const p = pages[i], { node } = srcPages[p.index];
       const entries = copier.entries(node, ["Parent", "B", "Contents"]);
       for (const key of ["Resources", "MediaBox", "CropBox"]) {
         const value = node.getInheritableAttribute(N(key));
@@ -528,10 +576,20 @@ export async function buildPdf(
       entries.set(N("Rotate"), PDFNumber.of(quarterTurns(srcPages[p.index].getRotation().angle + p.rotate) * 90));
       leaves[i] = PDFPageLeaf.fromMapWithContext(entries, context);
       context.assign(refs[i], leaves[i]);
-    });
+    };
+    pages.forEach((p, i) => { if (p.source === source && !copies.includes(i)) copyPage(i); });
     copier.flush();
 
     if (form instanceof PDFDict) addForm(copier, out, form, fields, fieldNames);
+    for (const i of copies) {
+      const { fields: own, putBack } = separate(copier, srcPages[pages[i].index].node);
+      copier.refs.set(srcPages[pages[i].index].ref, refs[i]);
+      copyPage(i);
+      copier.flush();
+      if (form instanceof PDFDict) addForm(copier, out, form, own, fieldNames);
+      putBack();
+      copier.refs.set(srcPages[pages[i].index].ref, refs[pages.findIndex(p => p.source === source && p.index === pages[i].index)]);
+    }
     addLayers(copier, out);
     if (made) continue;
     const items = readBookmarks(copier);

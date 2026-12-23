@@ -1,7 +1,5 @@
-import "./legacy.css";
+import "./pdf.css";
 import type { Page } from "../../app/shell.ts";
-import { initPdfEditorTool } from "../../pdf-editor-tool.ts";
+import { initPdfEditor } from "../../pdf-editor-tool.ts";
 
-initPdfEditorTool();
-
-export const page: Page = {};
+export const page: Page = initPdfEditor();

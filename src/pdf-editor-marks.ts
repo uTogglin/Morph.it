@@ -24,7 +24,7 @@ export interface TextEdit {
 /** On text shown in a font of the PDF: that font, and what to use for letters it doesn't have. */
 export interface PdfFontUse { css: string; family: string; weight: number; italic: boolean; }
 
-const EXTRAS = ["_pdeRedact", "_pdeTextEditId", "_pdeCoverRect", "_pdeEdit", "_pdeFont"];
+const EXTRAS = ["_pdeRedact", "_pdeTextEditId", "_pdeCoverRect", "_pdeEdit", "_pdeFont", "_pdeShape", "_pdeSign", "_pdeHighlight"];
 
 /** Maps PDF coordinates to the scene, for a page turned by `rotate` degrees on top of its own rotation. */
 export function sceneMatrix(page: any, rotate: number): Matrix {

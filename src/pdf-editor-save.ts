@@ -12,7 +12,7 @@ import {
 } from "pdf-lib";
 import {
   addWatermark, buildPdf, cleanWatermarkText, loadSource, PdfFileError, quarterTurns, signatureFields,
-  type BuildSource, type Watermark,
+  type BuildSource, type PageSpec, type Watermark,
 } from "./pdf-pages.ts";
 import { EmbeddedFont, InvisibleFonts } from "./pdf-embed-font.ts";
 import { isSimple, lettersFor, plainName } from "./pdf-fonts.ts";
@@ -23,11 +23,12 @@ import {
   type MarkedEdit, type Matrix, type TextEdit,
 } from "./pdf-editor-marks.ts";
 import { contentRefs, dropUnused, latin1, pageText, streamText, toBytes } from "./pdf-streams.ts";
+import { addNotes, type Note } from "./pdf-notes.ts";
 import { openPdf } from "./utils/pdfjs.ts";
 
 const N = (name: string) => PDFName.of(name);
 
-export interface SavePage { source: number; index: number; rotate: number; marks?: string; }
+export interface SavePage { source: number; index: number; rotate: number; marks?: string; notes?: Note[]; }
 
 export interface SaveJob {
   sources: { name: string; bytes: Uint8Array; made?: boolean }[];
@@ -40,7 +41,7 @@ export interface SaveJob {
   openSource: (source: number) => Promise<PDFDocumentProxy>;
   onProgress?: (message: string) => void;
   /** Asked before a digital signature is broken. */
-  confirmSigned: () => boolean;
+  confirmSigned: () => boolean | Promise<boolean>;
 }
 
 /** The finished file, or null when the user chose not to break a signature. */
@@ -57,10 +58,11 @@ export async function savePdf(job: SaveJob): Promise<Uint8Array | null> {
     signed ||= signatureFields(doc).length > 0;
     docs.set(source, doc);
   }
-  if (signed && !job.confirmSigned()) return null;
+  if (signed && !await job.confirmSigned()) return null;
 
   const finish = async (doc: PDFDocument) => {
     await writeMarks(doc, job);
+    pages.forEach(({ notes }, i) => { if (notes?.length) addNotes(doc.getPage(i), notes); });
     if (redacted.length) hideBookmarkTitles(doc, redacted);
     await doc.flush();
     dropUnused(doc);
@@ -83,16 +85,28 @@ export async function savePdf(job: SaveJob): Promise<Uint8Array | null> {
     bytes = await doc.save({ updateFieldAppearances: false, addDefaultPage: false, objectsPerTick: 500 });
   } else {
     const inputs: BuildSource[] = sources.map(({ name, bytes, made }, i) => ({ name, bytes, made, doc: docs.get(i) }));
+    const specs: PageSpec[] = pages.map(({ source, index, rotate }) => ({ source, index, rotate }));
     for (const source of used) {
       const own = pages.filter(p => p.source === source);
-      const gone = own.filter(p => hasRedaction(p.marks));
+      let gone = own.filter(p => hasRedaction(p.marks));
+      // A redacted copy of a page that also stays readable elsewhere starts from an empty page of its own.
+      const open = new Set(own.filter(p => !hasRedaction(p.marks)).map(p => p.index));
+      const apart = gone.filter(p => open.has(p.index));
+      if (apart.length) {
+        const from = inputs[source].doc ??= await loadSource(sources[source].bytes, sources[source].name);
+        for (const page of apart) {
+          specs[pages.indexOf(page)] = { source: inputs.length, index: 0, rotate: page.rotate };
+          inputs.push({ name: sources[source].name, doc: await emptyLike(from.getPage(page.index)), made: true });
+        }
+        gone = gone.filter(p => !open.has(p.index));
+      }
       // Pages that are left out must not stay behind either, in resources they share with others.
       const complete = (docs.get(source)?.getPageCount() ?? 1) === new Set(own.map(p => p.index)).size;
       if (!gone.length && complete) continue;
       const doc = inputs[source].doc ??= await loadSource(sources[source].bytes, sources[source].name);
       inputs[source].hidden = clearPages(doc, gone.map(p => p.index), own.map(p => p.index));
     }
-    bytes = await buildPdf(inputs, pages, {
+    bytes = await buildPdf(inputs, specs, {
       watermark: job.watermark, stripMetadata: job.privacy || redacted.length > 0, onProgress: job.onProgress, finish,
     });
   }
@@ -112,6 +126,18 @@ export async function savePdf(job: SaveJob): Promise<Uint8Array | null> {
     await check.loadingTask.destroy();
   }
   return bytes;
+}
+
+/** A document with one empty page of the same size and rotation. */
+async function emptyLike(page: PDFPage): Promise<PDFDocument> {
+  const doc = await PDFDocument.create({ updateMetadata: false });
+  const { node } = doc.addPage();
+  for (const key of ["MediaBox", "CropBox", "Rotate", "UserUnit"]) {
+    const value = page.doc.context.lookup(page.node.getInheritableAttribute(N(key)));
+    if (value instanceof PDFArray) node.set(N(key), doc.context.obj(value.asArray().map(v => (page.doc.context.lookup(v) as PDFNumber).asNumber())));
+    else if (value instanceof PDFNumber) node.set(N(key), value);
+  }
+  return doc;
 }
 
 const squash = (text: string) => text.replace(/\s+/g, "");
@@ -462,7 +488,8 @@ class MarkWriter {
         else if (type === "rect" && !obj.rx && !obj.ry) {
           const { width: w, height: h } = obj;
           ops = this.paint(layer, obj, `${[-w / 2, -h / 2, w, h].map(num).join(" ")} re`);
-        } else if (type === "image") ops = await this.picture(layer, obj);
+        } else if (type === "ellipse") ops = this.paint(layer, obj, ellipseOps(obj.rx, obj.ry));
+        else if (type === "image") ops = await this.picture(layer, obj);
         else if (isText) ops = await this.text(layer, obj);
       } catch (err) {
         console.warn("[PDF Editor] Saving an object as a picture:", err);
@@ -702,6 +729,11 @@ function visualOrder(text: string): string[] {
     run = [];
   }
   return [...out, ...run];
+}
+
+function ellipseOps(rx: number, ry: number): string {
+  const k = 0.5522847498, x = rx * k, y = ry * k, curve = (...p: number[]) => `${p.map(num).join(" ")} c`;
+  return [`${num(-rx)} 0 m`, curve(-rx, -y, -x, -ry, 0, -ry), curve(x, -ry, rx, -y, rx, 0), curve(rx, y, x, ry, 0, ry), curve(-x, ry, -rx, y, -rx, 0), "h"].join("\n");
 }
 
 function pathOps(obj: any): string {
