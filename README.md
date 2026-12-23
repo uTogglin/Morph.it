@@ -89,10 +89,12 @@ Shortens pasted text, documents and web pages to a length of 50 to 500 words. Th
 
 ### PDF editor
 
-- **On the page:** text, drawing, highlighting, redaction and pictures.
-- **Signature:** draw it with the pen, or place a picture of it.
+<img src="docs/screenshots/pdf.webp" alt="A document open in the PDF editor" width="90%" />
+
+- **On the page:** text, drawing, highlighting, redaction, pictures, shapes and comments.
+- **Signature:** sign once and use it again. It is kept on your device.
 - **Fonts:** see the fonts of a document and replace them in the text itself. Choose from open fonts or add your own font file.
-- **Pages:** merge PDFs, add pictures or blank pages, and sort, turn, delete or extract pages.
+- **Pages:** merge PDFs, add pictures or blank pages, and copy, sort, turn, delete or extract pages.
 - **More:** watermark, export of the pictures in a PDF, and one undo history for everything.
 
 A signature here is a drawing of your signature, not a digital certificate. Changing a PDF that was signed digitally breaks that signature, and the editor asks first.
