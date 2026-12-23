@@ -4,7 +4,7 @@
 //
 // The messages are listed in photocraft/overlay/photocraft/apps/photocraft-web/src/bridge.rs.
 
-import { PICTURE_MODELS } from "./media/openrouter.ts";
+import { chooseModel, chosenModel, PICTURE_MODELS } from "./media/openrouter.ts";
 import { supported, tooSmall } from "./pages/image/handover.ts";
 import { askWhat } from "./pages/image/popups.ts";
 import { dressEditor } from "./photocraft-colours.ts";
@@ -455,6 +455,7 @@ export function createImageEditor(host: EditorHost) {
         progress("Removing the object…");
         answer = await removeObject(tools, r, progress, signal);
       } else {
+        chooseModel(r.model);
         progress(r.tool === "generate" ? "Making the picture…" : "Changing the picture…");
         answer = await (r.tool === "generate" ? generateImage : editWithPrompt)(tools, r, signal);
       }
@@ -489,7 +490,7 @@ export function createImageEditor(host: EditorHost) {
   async function begin() {
     const it = frame!;
     ready = true;
-    post({ type: "editor:hello", models: PICTURE_MODELS.map(({ id, label, edits }) => ({ id, label, edits })) });
+    post({ type: "editor:hello", models: PICTURE_MODELS.map(({ id, label, edits }) => ({ id, label, edits })), model: chosenModel() });
     const opening = openWaiting();
     // In our colours before anyone sees it, but never hidden for long
     await Promise.race([dress(), new Promise(done => setTimeout(done, 1500))]);

@@ -11,39 +11,59 @@ export interface PictureModel {
   edits: boolean;
   /** Can make pictures of about 2000 pixels */
   large: boolean;
+  /** Can't make the 21:9 shape */
+  notWide?: boolean;
 }
 
-/** Ids and abilities as in https://openrouter.ai/api/v1/images/models */
+/** Newest of each maker, ids and abilities as in https://openrouter.ai/api/v1/images/models (2026-12-23) */
 export const PICTURE_MODELS: readonly PictureModel[] = [
-  { id: "black-forest-labs/flux.2-pro", label: "FLUX.2 Pro", edits: true, large: false },
-  { id: "google/gemini-3.1-flash-image", label: "Gemini 3.1 Flash", edits: true, large: true },
-  { id: "openai/gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", edits: true, large: false },
-  { id: "black-forest-labs/flux.2-flex", label: "FLUX.2 Flex", edits: true, large: false },
-  { id: "google/gemini-3-pro-image", label: "Gemini 3 Pro", edits: true, large: true },
+  { id: "google/gemini-nano-banana-3", label: "Nano Banana 3 (Google)", edits: true, large: true },
   { id: "openai/gpt-image-2.6-sunburst", label: "GPT Image 2.6 Sunburst", edits: true, large: false },
-  { id: "google/gemini-2.5-flash-image", label: "Gemini 2.5 Flash", edits: true, large: false },
+  { id: "openai/gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", edits: true, large: false },
+  { id: "meta/muse-image-2", label: "Muse Image 2 (Meta)", edits: true, large: true },
+  { id: "black-forest-labs/flux-3-1-image", label: "FLUX 3.1", edits: true, large: true },
+  { id: "black-forest-labs/flux-3-image-klein", label: "FLUX 3 Klein", edits: true, large: true },
+  { id: "bytedance-seed/seedream-5-5", label: "Seedream 5.5", edits: true, large: true },
+  { id: "microsoft/mai-image-2.7", label: "MAI Image 2.7 (Microsoft)", edits: true, large: false, notWide: true },
+  { id: "qwen/qwen-image-3-pro", label: "Qwen Image 3 Pro", edits: true, large: true, notWide: true },
+  { id: "x-ai/grok-imagine-image-2.0", label: "Grok Imagine 2.0", edits: true, large: true },
+  { id: "sourceful/riverflow-v2.7-pro", label: "Riverflow 2.7 Pro", edits: true, large: true },
+  { id: "google/gemini-3-pro-image", label: "Nano Banana Pro (Google)", edits: true, large: true },
 ];
-export const DEFAULT_MAKER = "black-forest-labs/flux.2-pro";
-export const DEFAULT_CHANGER = "google/gemini-3.1-flash-image";
 
-/** The classic editor still asks for these. OpenRouter has replaced or removed them. */
-const RENAMED: Record<string, string> = {
-  "google/gemini-3.1-flash-image-preview": "google/gemini-3.1-flash-image",
-  "google/gemini-3-pro-image-preview": "google/gemini-3-pro-image",
-  "google/gemini-2.5-flash-image-preview": "google/gemini-2.5-flash-image",
-  "openai/gpt-5-image-mini": "openai/gpt-image-2.6-flare",
-  "openai/gpt-5-image": "openai/gpt-image-2.6-sunburst",
-};
+const CHOSEN_KEY = "convert-picture-model";
+/** The model picked last, in any of the tools */
+export function chosenModel(): string {
+  let id: string | null = null;
+  try { id = localStorage.getItem(CHOSEN_KEY); } catch { /* not allowed */ }
+  return (PICTURE_MODELS.find(m => m.id === id) ?? PICTURE_MODELS[0]).id;
+}
+export function chooseModel(id: string) {
+  try { localStorage.setItem(CHOSEN_KEY, id); } catch { /* not allowed */ }
+}
 
-/** Shapes that every model in the list can make */
+/** Shapes that the models can make; not all of them the last */
 const SHAPES: readonly [name: string, ratio: number][] =
   [["1:1", 1], ["4:3", 4 / 3], ["3:4", 3 / 4], ["3:2", 3 / 2], ["2:3", 2 / 3], ["16:9", 16 / 9], ["9:16", 9 / 16], ["21:9", 21 / 9]];
 
-function shapeFor(width: number, height: number): string {
+function shapeFor(width: number, height: number, notWide = false): string {
   if (!(width > 0 && height > 0)) return "1:1";
   const wanted = Math.log(width / height);
   const off = ([, ratio]: readonly [string, number]) => Math.abs(Math.log(ratio) - wanted);
-  return SHAPES.reduce((best, shape) => off(shape) < off(best) ? shape : best)[0];
+  return (notWide ? SHAPES.filter(([name]) => name !== "21:9") : SHAPES).reduce((best, shape) => off(shape) < off(best) ? shape : best)[0];
+}
+
+/** Some models refuse pictures with a side under 256 pixels, so a small one is sent larger */
+async function bigEnough(png: ArrayBuffer): Promise<ArrayBuffer> {
+  const image = await createImageBitmap(new Blob([png]));
+  const by = 256 / Math.min(image.width, image.height);
+  if (by <= 1) { image.close(); return png; }
+  const canvas = new OffscreenCanvas(Math.ceil(image.width * by), Math.ceil(image.height * by));
+  const ctx = canvas.getContext("2d")!;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  image.close();
+  return (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer();
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -78,16 +98,13 @@ export async function generateImageViaOpenRouter(
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   if (!settings.openrouterKey) throw new Error("Add your OpenRouter key first, in the settings under AI.");
-  model = RENAMED[model] ?? model;
+  const known = PICTURE_MODELS.find(m => m.id === model);
 
-  const body: Record<string, unknown> = { model, prompt, aspect_ratio: shapeFor(canvasWidth, canvasHeight) };
-  if (PICTURE_MODELS.find(m => m.id === model)?.large) {
-    // Half the size costs about half as much, so the editor's automatic size stays small with the cheaper model
-    body.resolution = size === "hd" ? "2K" : size === "auto" && model === "google/gemini-3.1-flash-image" ? "512" : "1K";
-  }
+  const body: Record<string, unknown> = { model, prompt, aspect_ratio: shapeFor(canvasWidth, canvasHeight, known?.notWide) };
+  if (known?.large) body.resolution = size === "hd" ? "2K" : "1K";
   if (inputImage) {
     // Every caller draws it on a canvas, so nothing of the camera is left in it
-    body.input_references = [{ type: "image_url", image_url: { url: `data:image/png;base64,${toBase64(new Uint8Array(inputImage))}` } }];
+    body.input_references = [{ type: "image_url", image_url: { url: `data:image/png;base64,${toBase64(new Uint8Array(await bigEnough(inputImage)))}` } }];
   }
 
   const resp = await fetch("https://openrouter.ai/api/v1/images", {

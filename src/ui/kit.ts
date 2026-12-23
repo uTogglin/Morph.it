@@ -89,7 +89,9 @@ export function openPopup(content: string | HTMLElement, { label = "", locked = 
     if (e.target === el && !locked || (e.target as HTMLElement).closest("[data-close]")) close();
   });
   document.addEventListener("keydown", onKey, true);
-  document.body.append(el);
+  // In full screen only what is inside that part of the page can be seen
+  const full = document.fullscreenElement;
+  (full && !/^(IFRAME|VIDEO|CANVAS|IMG)$/.test(full.tagName) ? full : document.body).append(el);
   (box.querySelector<HTMLElement>("[autofocus]") ?? box).focus({ preventScroll: true });
   return { el: box, close, closed };
 }

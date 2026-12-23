@@ -3332,16 +3332,6 @@ a:hover {
 
 		var busy = false;
 
-		/* ── Models ── */
-		var models = [
-			{ id: 'black-forest-labs/flux.2-pro', label: 'FLUX.2 Pro', imageOnly: true },
-			{ id: 'google/gemini-3.1-flash-image-preview', label: 'Gemini 3.1 Flash (Nano Banana 2)', imageOnly: false },
-			{ id: 'openai/gpt-5-image-mini', label: 'GPT-5 Image Mini', imageOnly: false },
-			{ id: 'black-forest-labs/flux.2-flex', label: 'FLUX.2 Flex', imageOnly: true },
-			{ id: 'google/gemini-3-pro-image-preview', label: 'Gemini 3 Pro (Nano Banana Pro)', imageOnly: false },
-			{ id: 'openai/gpt-5-image', label: 'GPT-5 Image', imageOnly: false },
-			{ id: 'google/gemini-2.5-flash-image-preview', label: 'Gemini 2.5 Flash (Legacy)', imageOnly: false }
-		];
 		var sizes = [
 			{ value: 'auto', label: 'Auto (matches canvas)' },
 			{ value: '1024x1024', label: '1024 \u00d7 1024' },
@@ -3364,10 +3354,6 @@ a:hover {
 		var dialog = document.createElement('div');
 		dialog.className = 'aigen-dialog';
 
-		var modelOptions = '';
-		for (var m = 0; m < models.length; m++) {
-			modelOptions += '<option value="' + models[m].id + '" data-image-only="' + models[m].imageOnly + '">' + models[m].label + '</option>';
-		}
 		var sizeOptions = '';
 		for (var s = 0; s < sizes.length; s++) {
 			sizeOptions += '<option value="' + sizes[s].value + '">' + sizes[s].label + '</option>';
@@ -3379,7 +3365,7 @@ a:hover {
 			'<div class="aigen-edit-hint" style="display:none">Send the full canvas to AI for editing</div>' +
 			'<textarea class="aigen-prompt" placeholder="Describe the image you want to generate\u2026"></textarea>' +
 			'<label>Model</label>' +
-			'<select class="aigen-model">' + modelOptions + '</select>' +
+			'<select class="aigen-model"></select>' +
 			'<label>Size</label>' +
 			'<select class="aigen-size">' + sizeOptions + '</select>' +
 			'<div class="aigen-btn-row">' +
@@ -3397,6 +3383,18 @@ a:hover {
 		var cancelBtn = dialog.querySelector('.aigen-cancel');
 		var editCheck = dialog.querySelector('.aigen-edit-check');
 		var editHint = dialog.querySelector('.aigen-edit-hint');
+
+		/* ── Models: the page around the editor knows them ── */
+		window.addEventListener('message', function(e) {
+			if (e.source !== parent || e.origin !== location.origin || !e.data || e.data.type !== 'aigen-models') return;
+			modelSelect.textContent = '';
+			e.data.models.forEach(function(m) {
+				var option = new Option(m.label, m.id, false, m.id === e.data.chosen);
+				option.setAttribute('data-image-only', String(!m.edits));
+				modelSelect.appendChild(option);
+			});
+			editCheck.dispatchEvent(new Event('change'));
+		});
 
 		/* ── Toggle edit mode: hide image-only models, change placeholder ── */
 		editCheck.addEventListener('change', function() {
@@ -3416,7 +3414,7 @@ a:hover {
 				if (!hide && firstVisible < 0) firstVisible = i;
 			}
 			/* If the currently selected model is hidden, switch to the first visible */
-			if (isEdit && modelSelect.options[modelSelect.selectedIndex].disabled && firstVisible >= 0) {
+			if (isEdit && modelSelect.selectedIndex >= 0 && modelSelect.options[modelSelect.selectedIndex].disabled && firstVisible >= 0) {
 				modelSelect.selectedIndex = firstVisible;
 			}
 		});
@@ -3431,6 +3429,7 @@ a:hover {
 
 		/* ── Open dialog ── */
 		function openDialog() {
+			parent.postMessage({ type: 'aigen-models-wanted' }, location.origin);
 			dialogOverlay.style.display = 'flex';
 			promptInput.focus();
 		}

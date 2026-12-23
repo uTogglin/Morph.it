@@ -1,7 +1,7 @@
 /** The classic editor (miniPaint) in its frame, and the messages it exchanges with this page. */
 import { removeBgLocal, removeBgViaApi } from "../../media/background.ts";
 import { runInpainting } from "../../media/inpaint.ts";
-import { generateImageViaOpenRouter } from "../../media/openrouter.ts";
+import { chooseModel, chosenModel, generateImageViaOpenRouter, PICTURE_MODELS } from "../../media/openrouter.ts";
 import { settings } from "../../settings/store.ts";
 import { look } from "../../ui/look.ts";
 import { askKey } from "../image/popups.ts";
@@ -213,6 +213,12 @@ window.addEventListener("message", async (e) => {
   }
 });
 
+// The models it offers, asked for each time its AI dialog opens
+window.addEventListener("message", e => {
+  if (e.origin !== window.location.origin || e.data?.type !== "aigen-models-wanted" || e.source !== frame.contentWindow) return;
+  frame.contentWindow!.postMessage({ type: "aigen-models", models: PICTURE_MODELS.map(({ id, label, edits }) => ({ id, label, edits })), chosen: chosenModel() }, window.location.origin);
+});
+
 // Bridge: iframe aigen tool → parent OpenRouter API → iframe result
 window.addEventListener("message", async (e) => {
   if (e.origin !== window.location.origin) return;
@@ -223,6 +229,7 @@ window.addEventListener("message", async (e) => {
   try {
     if (!settings.openrouterKey) await askKey("openrouterKey");
     const { prompt, model, size, imageOnly, canvasWidth, canvasHeight, inputImage } = e.data;
+    chooseModel(model);
     const resultBytes = await generateImageViaOpenRouter(prompt, model, size, !!imageOnly, canvasWidth || 0, canvasHeight || 0, inputImage || undefined);
     const resultBuf = resultBytes.buffer.slice(
       resultBytes.byteOffset,

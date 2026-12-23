@@ -4,7 +4,7 @@ import { saveRecentFile } from "../../app/recent.ts";
 import { openTool } from "../../app/shell.ts";
 import { state } from "../../app/state.ts";
 import { applyCutout, resizePicture, savePicture } from "../../media/images.ts";
-import { DEFAULT_CHANGER, DEFAULT_MAKER, generateImageViaOpenRouter, PICTURE_MODELS } from "../../media/openrouter.ts";
+import { chooseModel, chosenModel, generateImageViaOpenRouter, PICTURE_MODELS } from "../../media/openrouter.ts";
 import { onSetting, settings, type Settings } from "../../settings/store.ts";
 import { choice, dropdown, dropFiles, escapeHtml, html, initStart, note, progressBar, switchButton } from "../../ui/kit.ts";
 import { handover, supported, tooSmall } from "./handover.ts";
@@ -243,7 +243,6 @@ function erase(pic: Pic) {
   }, () => erase(pic));
 }
 
-let changer = DEFAULT_CHANGER;
 const wishes = new WeakMap<Pic, string>();
 async function change(pic: Pic) {
   const wish = wishes.get(pic)?.trim();
@@ -251,7 +250,7 @@ async function change(pic: Pic) {
   if (!settings.openrouterKey && !await askKey("openrouterKey")) return;
   void run(pic, "Changing the picture", "Sent to OpenRouter. This can take a minute.", async (job, step) => {
     const small = await savePicture(step.file, "image/png", step.colour, 2048);
-    const answer = await generateImageViaOpenRouter(wish, changer, `${step.w}x${step.h}`, false, step.w, step.h, await small.arrayBuffer(), job.stop.signal);
+    const answer = await generateImageViaOpenRouter(wish, chosenModel(), `${step.w}x${step.h}`, false, step.w, step.h, await small.arrayBuffer(), job.stop.signal);
     return readStep(new Blob([answer as BlobPart]), { done: "Changed with AI", tool: "ai" });
   }, () => void change(pic));
 }
@@ -571,7 +570,7 @@ const OPTIONS: Record<Tool, (pic: Pic, step: Step) => Node[]> = {
     field.value = wishes.get(pic) ?? "";
     field.addEventListener("input", () => { wishes.set(pic, field.value); drawGo(); });
     field.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !go.disabled) go.click(); });
-    const by = dropdown({ label: "Changed by", options: PICTURE_MODELS.filter(m => m.edits).map(m => [m.id, m.label] as const), value: changer, onChange: v => { changer = v; } });
+    const by = dropdown({ label: "Changed by", options: PICTURE_MODELS.filter(m => m.edits).map(m => [m.id, m.label] as const), value: chosenModel(), onChange: chooseModel });
     return [part(`What should change?<i class="st-on">Online</i><span class="to">Sent to OpenRouter</span>`, words, "grow"), part("Changed by", by.el, "by")];
   },
 };
@@ -749,20 +748,20 @@ export function onShow() {
 
 // ── Making a picture ──
 let making: AbortController | null = null;
-let maker = DEFAULT_MAKER;
+let maker = chosenModel();
 const SHAPES = { square: ["Square", 1, 1], landscape: ["Landscape", 3, 2], portrait: ["Portrait", 2, 3], large: ["Large", 3, 2] } as const;
 type Shape = keyof typeof SHAPES;
 const slide = $("make-slide"), makeState = $("make-state"), makeGo = $<HTMLButtonElement>("make-go"), want = $<HTMLTextAreaElement>("want");
 const shape = choice<Shape>({ label: "Shape and size", options: (Object.keys(SHAPES) as Shape[]).map(k => [k, SHAPES[k][0]] as const), value: "landscape", onChange: showShape });
 $("shape").replaceWith(shape.el);
 shape.el.id = "qi-shape";
-const by = dropdown({ label: "Made by", options: PICTURE_MODELS.map(m => [m.id, m.label] as const), value: maker, onChange(v) { maker = v; showLarge(); } });
+const by = dropdown({ label: "Made by", options: PICTURE_MODELS.map(m => [m.id, m.label] as const), value: maker, onChange(v) { maker = v; chooseModel(v); showLarge(); } });
 $("maker").append(by.el);
 function showShape() { const [, w, h] = SHAPES[shape.value]; slide.style.setProperty("--ar", String(w / h)); }
 function showLarge() {
   const large = PICTURE_MODELS.find(m => m.id === maker)!.large, b = shape.el.querySelector<HTMLButtonElement>("[data-v=large]")!;
   b.disabled = !large;
-  b.title = large ? "" : `Large pictures can be made by ${PICTURE_MODELS.filter(m => m.large).map(m => m.label).join(" and ")}`;
+  b.title = large ? "" : `This model makes no large pictures. ${PICTURE_MODELS.find(m => m.large)!.label} and others do`;
   if (!large && shape.value === "large") { shape.set("landscape"); showShape(); }
 }
 showShape();
