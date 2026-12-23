@@ -1046,3 +1046,80 @@ index afb861e..0d687e3 100644
                  }
                  apply(app, props, key);
              }
+diff --git a/crates/ui-egui/src/menus/view_cmds/dispatch.rs b/crates/ui-egui/src/menus/view_cmds/dispatch.rs
+index 9704216..324894f 100644
+--- a/crates/ui-egui/src/menus/view_cmds/dispatch.rs
++++ b/crates/ui-egui/src/menus/view_cmds/dispatch.rs
+@@ -126,6 +126,10 @@ pub(super) fn is_enabled_with_engine(app: &PhotocraftApp, id: &str, engine_enabl
+         }),
+         // Embedded placement reads the picker's bytes on every platform. Linked placement keeps
+         // the engine's native filesystem guard because its source must remain reachable.
++        // The browser shell has no file service; its own file dialog answers with the bytes.
++        #[cfg(target_arch = "wasm32")]
++        "file.placeEmbedded" => doc && (app.services.files.is_some() || app.services.file_dialog.is_some()),
++        #[cfg(not(target_arch = "wasm32"))]
+         "file.placeEmbedded" => doc && app.services.files.is_some(),
+         // Batch's dialog is built from an Actions-panel action. Keep it disabled until one
+         // exists instead of opening a menu item that can only report "record an action".
+diff --git a/crates/ui-egui/src/panels/region_versions.rs b/crates/ui-egui/src/panels/region_versions.rs
+index b2ed7cb..90e7194 100644
+--- a/crates/ui-egui/src/panels/region_versions.rs
++++ b/crates/ui-egui/src/panels/region_versions.rs
+@@ -101,7 +101,8 @@ pub(crate) fn status_bar(app: &PhotocraftApp) -> u64 {
+ pub(crate) fn toolbar_footer(app: &PhotocraftApp) -> u64 {
+     let quick_mask = super::toolbar::QuickMaskState::of(app);
+     let place = (app.session.active().is_some(), app.services.files.is_some(), crate::menus::is_enabled(app, super::toolbar::PLACE_IMAGE));
+-    chrome(app, (colours(app), quick_mask, app.ui.view.screen_mode, place))
++    let generate = (crate::ai_tools::available(), crate::menus::is_enabled(app, super::toolbar::GENERATE_IMAGE));
++    chrome(app, (colours(app), quick_mask, app.ui.view.screen_mode, place, generate))
+ }
+ 
+ /// The version of the toolbar's group view, which the dock keys the toolbar's column by: the rail's slots (in the
+diff --git a/crates/ui-egui/src/panels/toolbar.rs b/crates/ui-egui/src/panels/toolbar.rs
+index d3d4fcb..08c08ca 100644
+--- a/crates/ui-egui/src/panels/toolbar.rs
++++ b/crates/ui-egui/src/panels/toolbar.rs
+@@ -186,6 +186,9 @@ pub(crate) const QUICK_MASK: &str = "select.editInQuickMaskMode";
+ /// The File > Place Embedded command, which the rail footer's "Add or generate images" flyout runs (#16880).
+ pub(crate) const PLACE_IMAGE: &str = "file.placeEmbedded";
+ 
++/// The AI > Generate Image command, in the same flyout.
++pub(crate) const GENERATE_IMAGE: &str = "ai.generate";
++
+ /// The Quick Mask "Don't show again" for [`run_quick_mask`]'s warning.
+ pub(crate) const QUICK_MASK_NO_PIXELS_PREF: &str = "quickMask.noPixelsSelected";
+ 
+@@ -276,21 +279,27 @@ fn add_image_button(app: &mut PhotocraftApp, ui: &mut egui::Ui, measuring: bool)
+     if clicked(&button) || right {
+         open = !open;
+     }
+-    let mut ran = false;
++    let mut ran = None;
+     if open {
+-        let entry = [Entry::new(0_u8, tl!("Add from device")).checked(true).enabled(crate::menus::is_enabled(app, PLACE_IMAGE))];
++        let device = Entry::new(0_u8, tl!("Add from device")).enabled(crate::menus::is_enabled(app, PLACE_IMAGE));
++        // Morph.it's own generator, where the page offers it.
++        let entry = if crate::ai_tools::available() {
++            vec![Entry::new(1_u8, tl!("Generate Image…")).enabled(crate::menus::is_enabled(app, GENERATE_IMAGE)), device]
++        } else {
++            vec![device.checked(true)]
++        };
+         let shown = Popover::new(tip.to_owned(), Bind::bound(&mut open))
+             .opened_by(&button)
+             .overlay(|overlay| overlay.place(Place::anchored(Anchor::Response, FLYOUTS_OPEN, Align::Start)))
+             .show(ui, |ui, _| Menu::inline(tip.to_owned()).pick(ui, &entry).picked);
+-        if shown.inner.flatten().is_some() {
+-            (ran, open) = (true, false);
++        if let Some(picked) = shown.inner.flatten() {
++            (ran, open) = (Some(if picked == 1 { GENERATE_IMAGE } else { PLACE_IMAGE }), false);
+         }
+     }
+     ui.ctx().data_mut(|d| d.insert_temp(key, open));
+-    if ran {
++    if let Some(command) = ran {
+         let ctx = ui.ctx().clone();
+-        if let Err(e) = crate::menus::invoke(app, &ctx, PLACE_IMAGE, json!({})) {
++        if let Err(e) = crate::menus::invoke(app, &ctx, command, json!({})) {
+             app.ui.status = e;
+             app.ui.status_error = true;
+         }

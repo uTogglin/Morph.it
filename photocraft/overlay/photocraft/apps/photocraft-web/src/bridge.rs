@@ -3,7 +3,7 @@
 //! Both sides post plain objects with a `type` that starts with `editor:`. A message counts only
 //! when it comes from this page's own parent window and origin, and is posted only to that origin.
 //!
-//! Page → editor: `hello {models}`, `open {id, name, bytes}`, `export {id, kind}`,
+//! Page → editor: `hello {models, model}`, `open {id, name, bytes}`, `export {id, kind}`,
 //! `insert {id, name, width, height, x, y, rgba, clip}`, `run {id, command, params}`,
 //! `ai-progress {id, text, fraction}`, `ai-image {id, width, height, x, y, rgba}`,
 //! `ai-mask {id, mask}`, `ai-error {id, message}`, `fonts {families | error}`,
@@ -182,6 +182,7 @@ impl Bridge {
                         .iter()
                         .filter_map(|m| Some(Model { id: text(m, "id")?, label: text(m, "label")?, edits: flag(m, "edits") }))
                         .collect(),
+                    text(&message, "model").unwrap_or_default(),
                 ),
                 "ai-progress" => {
                     ai_tools::progress(id(&message), &text(&message, "text").unwrap_or_default(), number(&message, "fraction").map(|f| f as f32));

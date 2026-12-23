@@ -78,6 +78,8 @@ struct Pending {
 struct State {
     available: bool,
     models: Vec<Model>,
+    /// The model picked last; the dialogs start with it.
+    chosen: String,
     last: u64,
     pending: Option<Pending>,
     requests: Vec<Request>,
@@ -85,7 +87,7 @@ struct State {
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { available: false, models: Vec::new(), last: 0, pending: None, requests: Vec::new(), cancelled: Vec::new() });
+    Mutex::new(State { available: false, models: Vec::new(), chosen: String::new(), last: 0, pending: None, requests: Vec::new(), cancelled: Vec::new() });
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -93,11 +95,17 @@ fn state() -> MutexGuard<'static, State> {
 
 // ── the page's side ─────────────────────────────────────────────────────────
 
-/// A page that runs the tools is there, offering `models`.
-pub fn connect(models: Vec<Model>) {
+/// A page that runs the tools is there, offering `models`; `chosen` was picked the last time.
+pub fn connect(models: Vec<Model>, chosen: String) {
     let mut s = state();
     s.available = true;
     s.models = models;
+    s.chosen = chosen;
+}
+
+/// Whether there is a page that runs the tools.
+pub(crate) fn available() -> bool {
+    state().available
 }
 
 /// The jobs waiting to be sent to the page.
@@ -332,9 +340,10 @@ fn open(app: &mut PhotocraftApp, command: &'static str) -> Result<(), String> {
         (_, Some(true)) => (tl!("Edit the Selection with a Prompt"), tl!("Describe the change:")),
         (_, Some(false)) => (tl!("Edit the Image with a Prompt"), tl!("Describe the change:")),
     };
+    let chosen = state().chosen.clone();
     let models: Vec<(String, Label)> =
         state().models.iter().filter(|m| command == GENERATE || m.edits).map(|m| (m.id.clone(), Label::from(m.label.clone()))).collect();
-    let first = models.first().map(|(id, _)| id.clone());
+    let first = models.iter().find(|(id, _)| *id == chosen).or(models.first()).map(|(id, _)| id.clone());
     params::open_param(app, command, DialogFields::new(), Value::Null, move |fields: &mut DialogFields| {
         let mut rows = vec![Param::new("prompt", prompt, ParamKind::text("")).multiline(4)];
         if !models.is_empty() {
@@ -369,6 +378,7 @@ pub(crate) fn run(app: &mut PhotocraftApp, _ctx: &egui::Context, result: ParamRe
     let command = if result.key == GENERATE { GENERATE } else { EDIT };
     let text = |key: &str| result.fields.text(key).map(str::trim).unwrap_or_default().to_owned();
     let params = json!({"prompt": text("prompt"), "model": text("model"), "size": text("size")});
+    state().chosen = text("model");
     if let Err(e) = start(app, command, &params) {
         crate::notices::error(app, e);
     }
