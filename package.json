@@ -66,6 +66,7 @@
     "@ffmpeg/util": "^0.12.2",
     "@flo-audio/reflo": "^0.1.2",
     "@imagemagick/magick-wasm": "^0.0.47",
+    "@mediabunny/aac-encoder": "^1.66.8",
     "@sqlite.org/sqlite-wasm": "^3.55.0-build1",
     "@stringsync/vexml": "^0.1.8",
     "@toon-format/toon": "^4.4.0",

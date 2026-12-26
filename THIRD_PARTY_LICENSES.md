@@ -37,6 +37,7 @@ This is a summary and not legal advice. [Open questions](#open-questions) lists 
 | [jszip](https://github.com/Stuk/jszip) | 3.10.2 | MIT | Offered as MIT or GPL-3.0-or-later |
 | [kokoro-js](https://github.com/hexgrad/kokoro) | 1.2.1 | Apache-2.0 | Uses phonemizer 1.2.1 (Apache-2.0), which contains eSpeak NG (GPL-3.0-or-later) |
 | [less](https://github.com/less/less.js) | 4.9.1 | Apache-2.0 |  |
+| [@mediabunny/aac-encoder](https://github.com/Vanilagy/mediabunny) | 1.66.8 | MPL-2.0 | Contains FFmpeg's AAC encoder, LGPL-2.1-or-later |
 | [mediabunny](https://github.com/Vanilagy/mediabunny) | 1.66.8 | MPL-2.0 |  |
 | [meyda](https://github.com/meyda/meyda) | 5.6.3 | MIT |  |
 | [mime](https://github.com/broofa/mime) | 4.1.2 | MIT |  |

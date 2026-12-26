@@ -1,6 +1,7 @@
 import type { FileData } from "./FormatHandler.ts";
+import { canEncodeSound } from "./aac-low.ts";
 import type { CompressionWatch } from "./compress.ts";
-import { fitToBitrate, CannotFit, canFit, audioFor, MIN_BITS_PER_PIXEL, TIGHT_AUDIO_BPS } from "./fit-size.ts";
+import { fitToBitrate, shrinkFit, CannotFit, canFit, audioFor, MIN_BITS_PER_PIXEL, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 import {
   Input, Output, Conversion, BufferSource, BlobSource, BufferTarget,
   Mp4OutputFormat, WebMOutputFormat, MkvOutputFormat,
@@ -212,13 +213,15 @@ export async function compressVideoWebCodecs(
     // ── Bitrate calculation ──
     let videoBitrate: number;
     const sizing: Pick<ConversionOptions, "width" | "height" | "frameRate"> = {};
+    /** Every pixel gets enough bits: the picture was made smaller for it, or was sharp enough as it is */
+    let fitted = false;
     let generousBitrate = 0; // target bitrate without efficiency penalty (for VP9 first-pass)
     if (targetBytes > 0) {
       const safeTarget = targetBytes * 0.97;
       const totalBitrate = (safeTarget * 8) / duration;
       let audioBits = audioFor(totalBitrate, hasAudio);
-      // Some browsers (Chrome on Windows) have no AAC below 96 kb/s: plan with what will really be used
-      if (audioBits && audioBits < 96000 && !await canEncodeAudio(audioCodec as "aac" | "opus", { bitrate: audioBits })) {
+      // Without any AAC below 96 kb/s: plan with what will really be used
+      if (audioBits && audioBits < 96000 && !await canEncodeSound(audioCodec as "aac" | "opus", { bitrate: audioBits })) {
         audioBits = 96000;
         // Too much here, but FFmpeg's AAC goes lower
         if (!canFit(limit, duration, true, audioBits * audioPart)) return null;
@@ -234,8 +237,6 @@ export async function compressVideoWebCodecs(
       const originalVideoBitrate = Math.max(((size - audioBytesEstimate) * 8) / duration, 50000);
       const compressionRatio = targetVideoBitrate / originalVideoBitrate;
 
-      /** Every pixel gets enough bits: the picture was made smaller for it, or was sharp enough as it is */
-      let fitted = false;
       if (watch.fit && videoTrack) {
         Object.assign(sizing, fitToBitrate(displayWidth, displayHeight, await originalFps(), targetVideoBitrate));
         if (sizing.height) console.log(`[compress] ${displayWidth}x${displayHeight} → ${sizing.width}x${sizing.height}${sizing.frameRate ? ` at ${sizing.frameRate} fps` : ""} to stay sharp`);
@@ -318,7 +319,7 @@ export async function compressVideoWebCodecs(
 
     // ── Overshot target — enter escalating strategy loop ──
     // 1. Calibrated bitrate, same encoder (HW retry if first was HW)
-    // 2. Software encoder + lower audio (64kbps)
+    // 2. Software encoder + lower audio (64kbps), or for a fitted picture the same encoder again
     // 3. Re-compress closest result
     // Then: ffmpeg fallback (in compress.ts), then VP9 last resort (changes format)
 
@@ -347,12 +348,28 @@ export async function compressVideoWebCodecs(
       lastSize = res.byteLength;
     };
 
+    // Helper: the bitrate for the next try. A fitted picture that is already as coarse as the encoder makes it
+    // doesn't get smaller from asking for less, so it gets fewer frames or pixels and the bitrate the target allows.
+    const next = async (sound: number) => {
+      if (fitted) {
+        const got = lastSize * 8 / duration - (hasAudio ? audioBitrate * audioPart : 0);
+        const room = targetBytes * 0.95 * 8 / duration - (hasAudio ? sound * audioPart : 0);
+        const smaller = shrinkFit(displayWidth, displayHeight, await originalFps(), sizing, got, room);
+        if (smaller) {
+          Object.assign(sizing, smaller);
+          return { bitrate: Math.max(Math.floor(room * 0.85), 50000), smaller: true };
+        }
+      }
+      return { bitrate: calibrate(lastBitrate, lastSize), smaller: false };
+    };
+
     // Strategy 1: Calibrated bitrate, same encoder (skipped when it would repeat the first try exactly,
     // or when the first try was in software already: strategy 2 is that and more)
     let tries = 1;
-    if (hwAccel === "prefer-hardware" && calibrate(lastBitrate, lastSize) < lastBitrate) {
+    const plan = hwAccel === "prefer-hardware" ? await next(audioBitrate) : null;
+    if (plan && (plan.smaller || plan.bitrate < lastBitrate)) {
       watch.onStep?.("again");
-      const br = calibrate(lastBitrate, lastSize);
+      const br = plan.bitrate;
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel, ...sizing, audioBitrate,
       }, watch).catch(e => { watch.signal?.throwIfAborted(); console.warn("[compress] hardware retry failed:", e); return null; });
@@ -363,21 +380,24 @@ export async function compressVideoWebCodecs(
 
     // Strategy 2: Software encoder + lower audio (64kbps) + subtle fps drop
     // (96 where the browser has no AAC that low)
-    const tightAudio = !hasAudio || await canEncodeAudio(audioCodec as "aac" | "opus", { bitrate: TIGHT_AUDIO_BPS }) ? TIGHT_AUDIO_BPS : 96000;
+    const tightAudio = !hasAudio || await canEncodeSound(audioCodec as "aac" | "opus", { bitrate: TIGHT_AUDIO_BPS }) ? TIGHT_AUDIO_BPS : 96000;
     const fps = await originalFps();
     // (not below film speed: a low average is mostly a screen recording that stands still now and then, and a
     // fixed low rate would make its moving parts stutter)
     const reducedFps = fps > 23 ? Math.round(fps) - 2 : 0; // e.g. 60→58, 30→28
+    // The software encoder overshoots far more at low bitrates: a fitted picture stays with the encoder it has
+    const lastAccel: ConversionOptions["hwAccel"] = fitted ? hwAccel : "prefer-software";
+    const { bitrate: s2Bitrate, smaller: s2Smaller } = await next(tightAudio);
     const s2Rate = reducedFps > 0 ? Math.min(reducedFps, sizing.frameRate ?? Infinity) : sizing.frameRate;
     // Skipped when it would be the same encode as the last one (software already, floor bitrate, same sound and rate)
-    const sameAsLast = hwAccel === "prefer-software" && calibrate(lastBitrate, lastSize) >= lastBitrate
+    const sameAsLast = hwAccel === lastAccel && !s2Smaller && s2Bitrate >= lastBitrate
       && (!hasAudio || audioBitrate <= tightAudio) && s2Rate === sizing.frameRate;
     if (!sameAsLast) {
       watch.onStep?.("again");
-      const br = calibrate(lastBitrate, lastSize);
+      const br = s2Bitrate;
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio,
-        hwAccel: "prefer-software", audioBitrate: tightAudio,
+        hwAccel: lastAccel, audioBitrate: tightAudio,
         ...sizing,
         ...(reducedFps > 0 ? { frameRate: Math.min(reducedFps, sizing.frameRate ?? Infinity) } : {}),
       }, watch);
@@ -398,7 +418,7 @@ export async function compressVideoWebCodecs(
       const reBitrate = Math.min(Math.max(Math.floor((reTotalBitrate - reAudioBits * audioPart) * reSafety), 50000), calibrate(lastBitrate, lastSize));
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: reBitrate, audioCodec, hasAudio,
-        hwAccel: "prefer-software", audioBitrate: tightAudio,
+        hwAccel: lastAccel, audioBitrate: tightAudio,
         ...sizing,
         ...(reducedFps > 0 ? { frameRate: Math.min(reducedFps, sizing.frameRate ?? Infinity) } : {}),
       }, watch);
@@ -479,10 +499,10 @@ async function runConversion(
     videoConfig.height = Math.max(2, srcTrack.displayHeight & ~1);
     videoConfig.fit = "fill";
   }
-  // Chrome on Windows has no AAC encoder below 96 kbps
+  // Only when there is no AAC encoder that goes this low
   let audioBitrate = opts.audioBitrate ?? 96000;
   if (opts.hasAudio && audioBitrate < 96000 &&
-      !await canEncodeAudio(opts.audioCodec as "aac" | "opus", { bitrate: audioBitrate })) {
+      !await canEncodeSound(opts.audioCodec as "aac" | "opus", { bitrate: audioBitrate })) {
     audioBitrate = 96000;
   }
   let privacy = false;
