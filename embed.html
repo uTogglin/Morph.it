@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!--
+    Morph.it for another page to put in a hidden frame: only the converter (src/embed.ts), none of the site.
+    The policy below holds that page's promise to its user: nothing here can reach any other server, and only
+    this site's own scripts run (a script that a proxy adds to the page doesn't).
+  -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' blob: data:; img-src 'self' blob: data:; media-src 'self' blob: data:; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="robots" content="noindex">
+  <title>Morph.it converter</title>
+  <script type="module" src="/src/embed.ts"></script>
+</head>
+<body></body>
+</html>

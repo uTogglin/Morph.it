@@ -17,5 +17,7 @@ if (!isEmbedded) showCachePrompt();
 
 // Most people come to convert something, so that page gets ready while they look for their file
 const prepare = () => void import("./pages/convert/index.ts").catch(error => console.error("[convert] could not be prepared:", error));
-if ("requestIdleCallback" in window) requestIdleCallback(prepare, { timeout: 1500 });
+// (a page that still frames the whole site only wants the converter)
+if (isEmbedded) void import("./compress.ts").catch(() => {});
+else if ("requestIdleCallback" in window) requestIdleCallback(prepare, { timeout: 1500 });
 else setTimeout(prepare, 300);

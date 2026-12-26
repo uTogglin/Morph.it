@@ -1,5 +1,6 @@
 /** The home page: drop a file, or pick a tool. The picture above comes when the page has nothing else to do. */
 import "./home.css";
+import { isEmbedded } from "../../app/embed-api.ts";
 import { onHome, openTool } from "../../app/shell.ts";
 import { initStart } from "../../ui/kit.ts";
 import { drawLamp } from "../../ui/shapes.ts";
@@ -15,7 +16,8 @@ initStart(document.getElementById("home-start")!, {
 let drawn = false;
 let picture: Promise<unknown> | undefined;
 onHome(shown => {
-  if (!shown) return;
+  // Nobody sees it in a hidden frame
+  if (!shown || isEmbedded) return;
   if (!drawn) {
     drawn = true;
     page.querySelectorAll<HTMLElement>(".wv i").forEach((el, i) => drawLamp(el, TOOLS[i].shape, TOOLS[i].colour));

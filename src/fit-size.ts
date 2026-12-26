@@ -26,18 +26,27 @@ export function audioFor(totalBps: number, hasAudio: boolean): number {
 export interface FitSize { width?: number; height?: number; frameRate?: number }
 
 /** Bits per pixel per frame below which H.264 starts to smear; under it a smaller picture looks better */
-const MIN_BITS_PER_PIXEL = 0.06;
+export const MIN_BITS_PER_PIXEL = 0.06;
+/**
+ * The same for a video that is only converted: one that looks good with few bits (a screen recording, slides) needs
+ * few in H.264 too, about half as many again as in a newer codec, and shouldn't be made smaller for nothing.
+ */
+export function bitsForSame(width: number, height: number, fps: number, sourceBps: number): number {
+  const own = sourceBps / (width * height * (fps > 0 ? fps : 30));
+  return own > 0 ? Math.min(own * 1.5, MIN_BITS_PER_PIXEL) : MIN_BITS_PER_PIXEL;
+}
 const SHORT_SIDES = [2160, 1440, 1080, 720, 540, 480, 360];
 
 /**
  * The frame rate and size that keep a video sharp at this bitrate: above 30 fps goes to 30 first,
  * then the picture steps down (1080p → 720p → 540p…) until each pixel gets enough bits. Never below 360p.
+ * @param minBits What is enough, per pixel per frame
  */
-export function fitToBitrate(width: number, height: number, fps: number, bitrate: number): FitSize {
+export function fitToBitrate(width: number, height: number, fps: number, bitrate: number, minBits = MIN_BITS_PER_PIXEL): FitSize {
   if (!(width > 0 && height > 0 && bitrate > 0)) return {};
   const fit: FitSize = {};
   let rate = fps > 0 ? fps : 30;
-  const enough = (w: number, h: number) => bitrate / (w * h * rate) >= MIN_BITS_PER_PIXEL;
+  const enough = (w: number, h: number) => bitrate / (w * h * rate) >= minBits;
   if (rate > 31 && !enough(width, height)) fit.frameRate = rate = 30;
   if (enough(width, height)) return fit;
 

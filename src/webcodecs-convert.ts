@@ -20,7 +20,7 @@ import {
 import { changesVideo, type ConvertSettings } from "./convert-settings/model.ts";
 import { chosenAudioOptions, chosenVideoOptions, keepsVideo } from "./convert-settings/webcodecs.ts";
 import { inTurn } from "./media-queue.ts";
-import { audioFor, canFit, CannotFit, TIGHT_AUDIO_BPS } from "./fit-size.ts";
+import { audioFor, bitsForSame, canFit, CannotFit, fitToBitrate, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 
 // Not ALL_FORMATS: that includes HLS playlists, which would load files from the network.
 const INPUT_FORMATS = [MP4, QTFF, MATROSKA, WEBM, MPEG_TS, MP3, WAVE, OGG, ADTS, FLAC];
@@ -199,12 +199,14 @@ async function planSound(budgetBytes: number, size: number, duration: number, au
   const bps = Math.min(Math.max(room, TIGHT_AUDIO_BPS), 160_000);
   const numberOfChannels = await audio.getNumberOfChannels(), sampleRate = await audio.getSampleRate();
   const works = bps >= 96_000 || target.audio !== "aac" || await canEncodeAudio("aac", { numberOfChannels, sampleRate, bitrate: bps });
+  // This browser's lowest AAC is too much, but FFmpeg can copy the picture just as well and has lower ones
+  if (!works && room >= TIGHT_AUDIO_BPS) throw new Unsupported("sound too big for the size limit");
   return { ...plan, audio: works ? bps : 96_000, copiesAudio: true };
 }
 
 async function videoOptions(
   track: InputVideoTrack, target: Target, container: OutputFormat, hardwareAcceleration: Acceleration,
-  settings?: ConvertSettings, makePlan?: () => Promise<SizePlan | undefined>
+  settings?: ConvertSettings, makePlan?: () => Promise<SizePlan | undefined>, fit?: { wholeRate: boolean }
 ): Promise<ConversionVideoOptions> {
   const codec = await track.getCodec();
   if (!codec || !target.video) throw new Unsupported("unknown video codec");
@@ -262,13 +264,22 @@ async function videoOptions(
       bitrate = Math.min(bitrate, plan.video);
     }
   }
+  // Too few bits to keep every pixel sharp: a smaller picture or 30 fps instead, as when compressing
+  let frameRate: number | undefined;
+  if (fit && plan) {
+    const fps = (await track.computePacketStats(fit.wholeRate ? undefined : 600)).averagePacketRate;
+    const sizing = fitToBitrate(width, height, fps, plan.video, bitsForSame(width, height, fps, averageBitrate));
+    width = sizing.width ?? width;
+    height = sizing.height ?? height;
+    frameRate = sizing.frameRate;
+  }
   // Constant quality, like FFmpeg's default. H.264 encoders without it aim for a bitrate instead.
   // With a size limit the bitrate is a real cap: a quantizer alone (which encoders prefer when they have one) has none
   const quality = target.video === "vp9" ? new Quality(0.8) : new Quality(plan ? { bitrate } : { quantizer, bitrate });
   if (!await canEncodeVideo(target.video, { width, height, quality, hardwareAcceleration })) throw new Unsupported("video encoder missing", true);
 
   return {
-    codec: target.video, quality, width, height, fit: "fill", hardwareAcceleration,
+    codec: target.video, quality, width, height, fit: "fill", hardwareAcceleration, ...(frameRate ? { frameRate } : {}),
     alpha: target.video === "vp9" && await track.canBeTransparent() ? "keep" : "discard",
   };
 }
@@ -374,6 +385,7 @@ async function checkWavLength(bytes: Uint8Array, track: InputAudioTrack) {
  * @param onProgress Called with a number from 0 to 1.
  * @param settings What the user chose, if anything.
  * @param budgetBytes The size the result should fit; `maxBytes` is the most that is still acceptable. Throws {@link CannotFit} when no encode could be that small.
+ * @param fit Lower the resolution and frame rate when `budgetBytes` is too tight to keep them sharp.
  * @param source The file, read piece by piece, when `file.bytes` is empty because it wasn't read into memory.
  */
 export async function convertWithWebCodecs(
@@ -385,7 +397,8 @@ export async function convertWithWebCodecs(
   settings?: ConvertSettings,
   budgetBytes?: number,
   source?: Blob,
-  maxBytes = budgetBytes
+  maxBytes = budgetBytes,
+  fit = false
 ): Promise<FileData | null> {
   const target = TARGETS[to.format];
   // FFmpeg applies settings to these, as the panel describes what it can do
@@ -393,7 +406,7 @@ export async function convertWithWebCodecs(
 
   const run = (acceleration: Acceleration) => () => isCancelled()
     ? Promise.resolve<Outcome>("unsupported")
-    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings, budgetBytes, source, maxBytes);
+    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings, budgetBytes, source, maxBytes, fit);
   let { result, hadCompany } = await inTurn(run(hardwareAcceleration));
   // Hardware codecs can run out of room, so try again with nothing else going on
   const again = hadCompany && (result === "failed" || result === "busy");
@@ -410,7 +423,7 @@ type Outcome = FileData | "unsupported" | "busy" | "failed";
 
 async function tryConversion(
   file: FileData, to: FileFormat, target: Target, isCancelled: () => boolean, onProgress: ((progress: number) => void) | undefined,
-  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined, budgetBytes?: number, source?: Blob, maxBytes = budgetBytes
+  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined, budgetBytes?: number, source?: Blob, maxBytes = budgetBytes, fit = false
 ): Promise<Outcome> {
   const input = new Input({ formats: INPUT_FORMATS, source: source ? new BlobSource(source) : new BufferSource(file.bytes) });
   let conversion: Conversion | undefined;
@@ -458,7 +471,9 @@ async function tryConversion(
         if (plan && !canFit(maxBytes ?? budgetBytes, duration, !!mainAudio, plan.audioShare)) throw new Unsupported("sound too big for the size limit");
         return plan;
       };
-      picture = await videoOptions(mainVideo!, target, container, hardwareAcceleration, settings, makePlan);
+      picture = await videoOptions(mainVideo!, target, container, hardwareAcceleration, settings, makePlan,
+        // A small file is read through for its frame rate; of a big one the first seconds tell it
+        fit ? { wholeRate: size < 50 * 1024 * 1024 } : undefined);
       const codec = await mainAudio?.getCodec();
       if (!picture.codec && budgetBytes && mainAudio && codec && !await canCopyAudio(mainAudio, codec, target)) {
         plan = await planSound(budgetBytes, size, await lengthOf(), mainAudio, target);
@@ -486,7 +501,7 @@ async function tryConversion(
     // Never drop a track that FFmpeg would keep. An invalid conversion or one without its
     // video would otherwise still "succeed".
     const lost = conversion.discardedTracks.find(t => t.reason !== "discarded_by_user");
-    if (lost) throw new Unsupported(`${lost.track.type} track: ${lost.reason}`, /^(undecodable|no_encodable)/.test(lost.reason));
+    if (lost) throw new Unsupported(`${lost.track.type} track: ${lost.reason}`, lost.track.type === "video" && /^(undecodable|no_encodable)/.test(lost.reason));
     if (!conversion.isValid || (audioTracks.length > 0 && !conversion.utilizedTracks.some(t => t.isAudioTrack()))) {
       throw new Unsupported("audio codec unknown");
     }

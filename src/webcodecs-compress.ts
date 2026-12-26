@@ -1,6 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import type { CompressionWatch } from "./compress.ts";
-import { fitToBitrate, CannotFit, canFit, audioFor, TIGHT_AUDIO_BPS } from "./fit-size.ts";
+import { fitToBitrate, CannotFit, canFit, audioFor, MIN_BITS_PER_PIXEL, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 import {
   Input, Output, Conversion, BufferSource, BlobSource, BufferTarget,
   Mp4OutputFormat, WebMOutputFormat, MkvOutputFormat,
@@ -54,7 +54,10 @@ function openInput(file: FileData, watch: CompressionWatch): Input {
 /** The video itself: read piece by piece from the asker's Blob when there is one, so it's never whole in memory */
 const sourceOf = (file: FileData, watch: CompressionWatch) => watch.source ? new BlobSource(watch.source) : new BufferSource(file.bytes);
 
-const SUPPORTED_EXTS = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ts"]);
+/** Containers read here, by the names they go by (Mediabunny itself goes by the content) */
+const SUPPORTED_EXTS = new Set(["mp4", "m4v", "mov", "qt", "3gp", "3g2", "f4v", "webm", "mkv", "ts", "mts", "m2ts"]);
+/** Those with an index of all their packets */
+const INDEXED_EXTS = new Set(["mp4", "m4v", "mov", "qt", "3gp", "3g2", "f4v"]);
 
 function updatePopupHeading(text: string) {
   const popup = document.getElementById("popup");
@@ -165,20 +168,19 @@ export async function compressVideoWebCodecs(
     const copyableAvc = !!codecString && [0x42, 0x4D, 0x58, 0x64].includes(parseInt(codecString.slice(5, 7), 16));
     // Sound may end long before the picture does: the part of the length it is there for
     const audioPart = audioTrack ? Math.min(Math.max((await audioTrack.computeDuration() - Math.max(await audioTrack.getFirstTimestamp(), 0)) / duration, 0), 1) : 0;
-    const soundNow = audioTrack && copyableAvc && targetBytes > 0 ? (await audioTrack.computePacketStats(500)).averageBitrate * audioPart : 0;
-    const extraTracks = (await probe.getTracks()).length > (hasAudio ? 2 : 1);
     // MP4 and MOV list their packets in an index, so all of them can be looked at. Elsewhere that means reading
     // the whole file: the first ones tell the frame rate, and the rest only when it's worth it. Read when needed.
-    const indexed = ext === "mp4" || ext === "m4v" || ext === "mov";
+    const indexed = INDEXED_EXTS.has(ext);
     const scan = async (packets?: number) => {
       // The probe is still open for the first look
       const own = probe ? null : makeInput();
       try {
         const stats = await (own ? await own.getPrimaryVideoTrack() : videoTrack)?.computePacketStats(packets);
-        return { fps: stats?.averagePacketRate ?? 0, bitrate: stats?.averageBitrate ?? 0, all: packets === undefined || (stats?.packetCount ?? 0) < packets };
+        const fps = stats?.averagePacketRate ?? 0, bitrate = stats?.averageBitrate ?? 0, count = stats?.packetCount ?? 0;
+        return { fps, bitrate, bytes: fps > 0 ? bitrate / 8 * count / fps : 0, all: packets === undefined || count < packets };
       } catch {
         watch.signal?.throwIfAborted();
-        return { fps: 0, bitrate: 0, all: true };
+        return { fps: 0, bitrate: 0, bytes: 0, all: true };
       } finally {
         dispose(own);
       }
@@ -232,11 +234,14 @@ export async function compressVideoWebCodecs(
       const originalVideoBitrate = Math.max(((size - audioBytesEstimate) * 8) / duration, 50000);
       const compressionRatio = targetVideoBitrate / originalVideoBitrate;
 
+      /** Every pixel gets enough bits: the picture was made smaller for it, or was sharp enough as it is */
+      let fitted = false;
       if (watch.fit && videoTrack) {
         Object.assign(sizing, fitToBitrate(displayWidth, displayHeight, await originalFps(), targetVideoBitrate));
         if (sizing.height) console.log(`[compress] ${displayWidth}x${displayHeight} → ${sizing.width}x${sizing.height}${sizing.frameRate ? ` at ${sizing.frameRate} fps` : ""} to stay sharp`);
+        const pixels = displayWidth * displayHeight * (await originalFps() || 30);
+        fitted = sizing.height != null || sizing.frameRate != null || (pixels > 0 && targetVideoBitrate / pixels >= MIN_BITS_PER_PIXEL);
       }
-      const fitted = sizing.height != null || sizing.frameRate != null;
 
       // Adaptive efficiency curve based on compression difficulty. A fitted picture already gets enough
       // bits per pixel, so it can use most of the budget instead of a guess made for the full size.
@@ -248,7 +253,7 @@ export async function compressVideoWebCodecs(
         hwAccel = "prefer-software";
       }
 
-      videoBitrate = Math.max(Math.floor(targetVideoBitrate * efficiency), 50000);
+      videoBitrate = Math.max(Math.floor(targetVideoBitrate * efficiency / Math.max(watch.overshot ?? 1, 1)), 50000);
     } else if (crf !== undefined) {
       const inputBitrate = (size * 8) / duration;
       const crfScale = Math.pow(2, (23 - crf) / 6);
@@ -262,10 +267,19 @@ export async function compressVideoWebCodecs(
     if (!effectiveWebM && targetBytes > 0 && videoCodec === "avc" && copyableAvc) {
       const sound = hasAudio ? audioBitrate : 0;
       const fits = (bitrate: number, slack = 1) => bitrate > 0 && (bitrate + sound * audioPart) * duration / 8 <= targetBytes * 0.97 * slack;
-      // The file less its sound is what the picture weighs (unless there are more tracks), so a whole read
-      // is only done when a copy looks likely
-      const first = indexed || extraTracks || fits(size * 8 / duration - soundNow, 1.1) ? await sample() : null;
-      const bitrate = !first ? 0 : first.all ? first.bitrate : (await scan()).bitrate;
+      // Without an index, the exact figure takes a read of the whole file, so that is only done when a copy looks
+      // likely: the file less all its sound is what the picture weighs, and the first packets alone must fit
+      const likely = async () => {
+        if (!probe || (await probe.getVideoTracks()).length > 1) return true;
+        let sounds = 0;
+        for (const track of await probe.getAudioTracks()) {
+          const lasts = await track.computeDuration() - Math.max(await track.getFirstTimestamp(), 0);
+          sounds += (await track.computePacketStats(500)).averageBitrate * Math.max(lasts, 0) / duration;
+        }
+        return fits(size * 8 / duration - sounds, 1.1);
+      };
+      const first = indexed || await likely() ? await sample() : null;
+      const bitrate = !first ? 0 : first.all ? first.bitrate : first.bytes <= targetBytes ? (await scan()).bitrate : 0;
       if (fits(bitrate)) {
         closeProbe();
         const copied = await attemptConversion(makeInput(), makeOutput(), {
@@ -351,8 +365,9 @@ export async function compressVideoWebCodecs(
     // (96 where the browser has no AAC that low)
     const tightAudio = !hasAudio || await canEncodeAudio(audioCodec as "aac" | "opus", { bitrate: TIGHT_AUDIO_BPS }) ? TIGHT_AUDIO_BPS : 96000;
     const fps = await originalFps();
-    // (a recording may start slower than it goes on: a low rate counts only when every frame was looked at)
-    const reducedFps = fps > ((await sample()).all ? 4 : 23) ? Math.round(fps) - 2 : 0; // e.g. 60→58, 30→28
+    // (not below film speed: a low average is mostly a screen recording that stands still now and then, and a
+    // fixed low rate would make its moving parts stutter)
+    const reducedFps = fps > 23 ? Math.round(fps) - 2 : 0; // e.g. 60→58, 30→28
     const s2Rate = reducedFps > 0 ? Math.min(reducedFps, sizing.frameRate ?? Infinity) : sizing.frameRate;
     // Skipped when it would be the same encode as the last one (software already, floor bitrate, same sound and rate)
     const sameAsLast = hwAccel === "prefer-software" && calibrate(lastBitrate, lastSize) >= lastBitrate

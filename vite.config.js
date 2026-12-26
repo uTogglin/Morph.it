@@ -26,6 +26,12 @@ export default defineConfig({
     ]
   },
   base: "/",
+  build: {
+    rollupOptions: {
+      // embed.html is the converter alone, for pages that have Morph.it in a hidden frame
+      input: ["index.html", "embed.html"],
+    },
+  },
   worker: {
     format: "es",
   },

@@ -1,6 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { fitToBitrate, CannotFit, canFit, audioFor } from "./fit-size.ts";
+import { bitsForSame, fitToBitrate, CannotFit, canFit, audioFor } from "./fit-size.ts";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload, cdnFetch } from "./cdn.ts";
 import { cachedFetch, getCachePref } from "./cached-fetch.ts";
@@ -33,6 +33,8 @@ export interface CompressionWatch {
    * target a little under it). A result between the two is kept rather than encoded again.
    */
   maxBytes?: number;
+  /** How far over the target an encode of this file came out just now (1.2: a fifth too big), so the next aims lower */
+  overshot?: number;
   /** Encode even a file that is under the target already: as it is, it can't be played */
   required?: boolean;
   /**
@@ -418,7 +420,7 @@ function isAnimated(bytes: Uint8Array, ext: string): boolean {
 // ── File type detection ──
 
 /** Containers WebCodecs reads here (see LOCAL_FORMATS): their size isn't bound by FFmpeg's memory */
-const WEBCODECS_EXTS = new Set(["mp4", "m4v", "mov", "mkv", "webm", "ts"]);
+const WEBCODECS_EXTS = new Set(["mp4", "m4v", "mov", "qt", "3gp", "3g2", "f4v", "mkv", "webm", "ts", "mts", "m2ts"]);
 
 /** Whether this file can be processed here at all, from its size and name alone (before reading it into memory) */
 export function withinMemory(name: string, size: number): boolean {
@@ -459,6 +461,23 @@ function mainStream(log: string, kind: "Video" | "Audio"): { map: string; info: 
     .map(m => ({ map: `0:${m[1]}`, info: m[2], details: log.slice(m.index, (log.indexOf("Stream #", m.index + 8) + 1 || log.length + 1) - 1) }))
     .filter(s => !s.info.includes("(attached pic)"));
   return all.find(s => s.info.includes("(default)")) ?? all[0] ?? null;
+}
+
+/** FFmpeg's arguments that make a video small enough to stay sharp at this bitrate, from what it says about the stream */
+function sizeArgsFor(about: string, bitrate: number, sourceBps?: number): string[] {
+  const dims = about.match(/Video:.*?\b(\d{2,5})x(\d{2,5})\b/);
+  if (!dims) return [];
+  const fps = Number((about.match(/Video:.*?([\d.]+) fps/) ?? about.match(/Video:.*?([\d.]+) tbr/))?.[1] ?? 0);
+  // FFmpeg turns a portrait phone video upright before scaling: size it the way it is shown
+  const turned = /rotation of -?(90|270)(\.0+)? degrees/.test(about);
+  const [w, h] = turned ? [Number(dims[2]), Number(dims[1])] : [Number(dims[1]), Number(dims[2])];
+  const sizing = fitToBitrate(w, h, fps, bitrate, sourceBps ? bitsForSame(w, h, fps, sourceBps) : undefined);
+  const args = [
+    ...(sizing.width && sizing.height ? ["-vf", `scale=${sizing.width}:${sizing.height}:flags=lanczos`] : []),
+    ...(sizing.frameRate ? ["-r", String(sizing.frameRate)] : []),
+  ];
+  if (args.length) console.log(`[compress] ${w}x${h} → ${args.join(" ")} to stay sharp`);
+  return args;
 }
 
 /** Seconds in a "00:01:23.45" that was matched in four parts */
@@ -506,7 +525,8 @@ async function fitDecoded(img: MagickImg, fmt: unknown, limit: number, step: () 
       lo = 6; hi = 49;
     }
     if (best) {
-      for (let i = 0; i < 6 && hi >= lo; i++) {
+      // (within 3% of the limit, a finer quality would hardly show and costs another encode)
+      for (let i = 0; i < 6 && hi >= lo && best.length < limit * 0.97; i++) {
         const mid = Math.round((lo + hi) / 2);
         const out = await tryAt(mid);
         if (out) { best = out; lo = mid + 1; } else hi = mid - 1;
@@ -517,7 +537,7 @@ async function fitDecoded(img: MagickImg, fmt: unknown, limit: number, step: () 
     // Quality alone isn't enough: a smaller picture at quality 70
     const w = img.width as number, h = img.height as number;
     let small = 0.1, large = 1.0, found: Uint8Array | null = null;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 6 && !(found && found.length >= limit * 0.97); i++) {
       const scale = (small + large) / 2;
       const out = await tryAt(70, { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) });
       if (out) { found = out; small = scale; } else large = scale;
@@ -577,20 +597,24 @@ async function compressImage(engine: Engine, file: FileData, targetBytes: number
         img.settings.setDefine(MagickFormat.WebP, "lossless", "true");
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const lossless = img.write(MagickFormat.WebP, (out: any) => out.length <= limit ? new Uint8Array(out) : null) as Uint8Array | null;
-        img.settings.removeDefine(MagickFormat.WebP, "lossless");
         if (lossless) return { name: file.name, bytes: lossless };
-      } catch { /* fall through */ }
+      } catch { engine.watch.signal?.throwIfAborted(); /* fall through */ }
+      // Also when that failed: the lossy tries below must not be lossless
+      finally { img.settings.removeDefine(MagickFormat.WebP, "lossless"); }
     }
 
-    // Lossless first (auto mode): a PNG of a BMP or TIFF is often far smaller and loses nothing
-    if (mode === "auto" && losslessFormats.has(ext)) {
+    // Lossless first (auto mode): a PNG of a BMP or TIFF is often far smaller and loses nothing. A PNG that is packed
+    // already (under 2.5 bytes a pixel) never shrinks to two thirds, and trying costs as much as several lossy tries.
+    const packed = ext === "png" && file.bytes.length < img.width * img.height * 2.5 && file.bytes.length > limit * 1.5;
+    if (mode === "auto" && losslessFormats.has(ext) && !packed) {
       try {
         await step();
-        img.quality = 100;
+        // Strongest packing, with the best filter for each line
+        img.quality = 95;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const png = img.write(MagickFormat.Png, (out: any) => out.length <= limit ? new Uint8Array(out) : null) as Uint8Array | null;
         if (png) return { name: ext === "png" ? file.name : baseName + ".png", bytes: png };
-      } catch { /* fall through */ }
+      } catch { engine.watch.signal?.throwIfAborted(); /* fall through */ }
     }
 
     const [fmt, outExt] = lossy[ext] ?? (losslessFormats.has(ext) ? [MagickFormat.WebP, "webp"] : [null, ""]);
@@ -610,9 +634,10 @@ async function compressGif(engine: Engine, file: FileData, targetBytes: number, 
   const paletteName = "gif_palette.png";
   const limit = ceilingOf(targetBytes, engine.watch);
 
-  /** One encode. The palette in a pass of its own: in one filter graph every decoded frame waits in memory for it. */
-  const encode = async (filters: string, colors: number) => {
-    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-vf", `${filters},palettegen=max_colors=${colors}`, paletteName]);
+  /** The palette, in a pass of its own: in one filter graph every decoded frame waits in memory for it */
+  const makePalette = (filters: string, colors: number) =>
+    engine.exec(["-hide_banner", "-y", "-i", inputName, "-vf", `${filters},palettegen=max_colors=${colors}`, paletteName]);
+  const encode = async (filters: string) => {
     await engine.exec(["-hide_banner", "-y", "-i", inputName, "-i", paletteName, "-lavfi", `${filters}[x];[x][1:v]paletteuse`, ...privacyArgs(), outputName]);
     return engine.read(outputName);
   };
@@ -624,62 +649,69 @@ async function compressGif(engine: Engine, file: FileData, targetBytes: number, 
     if (targetBytes === 0) {
       const { fps, colors, scale } = QUALITY_PRESETS[quality].gif;
       engine.watch.onProgress?.(null);
-      return { name: file.name, bytes: await encode(`fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos`, colors) };
+      const filters = `fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos`;
+      await makePalette(filters, colors);
+      return { name: file.name, bytes: await encode(filters) };
     }
 
-    const fpsOptions = [15, 10, 8];
-    let bestBytes: Uint8Array | null = null;
-    let totalAttempts = 0;
-    const maxAttempts = fpsOptions.length * 4; // rough estimate for progress
+    const MIN_SCALE = 0.25;
+    let bestBytes = null as Uint8Array | null;
+    let attempts = 0;
+    /**
+     * What the palette in FFmpeg was made from. Full size has its own; the smaller sizes share one, as resizing
+     * mixes in shades that the full picture doesn't have (the grey edges of black and white line art).
+     */
+    let palette: "full" | "smaller" | null = null;
 
     const tryEncode = async (fps: number, scale: number): Promise<Uint8Array | null> => {
-      totalAttempts++;
-      engine.watch.onProgress?.(Math.min((totalAttempts - 1) / maxAttempts, .99));
+      engine.watch.onProgress?.(Math.min(attempts++ / 6, .99));
       // Never more frames than the GIF has
-      const filters = `fps='min(${fps},source_fps)'${scale < 1 ? `,scale=iw*${scale}:ih*${scale}:flags=lanczos` : ""}`;
+      const rate = `fps='min(${fps},source_fps)'`;
+      const filters = scale < 1 ? `${rate},scale=iw*${scale.toFixed(4)}:ih*${scale.toFixed(4)}:flags=lanczos` : rate;
+      const kind = scale < 1 ? "smaller" : "full";
       try {
-        return await encode(filters, 128);
+        if (palette !== kind) { palette = null; await makePalette(filters, 128); palette = kind; }
+        const bytes = await encode(filters);
+        if (bytes.length > limit && (!bestBytes || bytes.length < bestBytes.length)) bestBytes = bytes;
+        return bytes;
       } catch {
         engine.watch.signal?.throwIfAborted();
+        // A crash took FFmpeg's files with it, and only the input comes back by itself
+        palette = null;
         return null;
       }
     };
 
-    let minFailed = false;
-    // For each fps tier, binary-search the scale factor (most impactful parameter)
-    for (const fps of fpsOptions) {
-      let lo = 0.25, hi = 1.0;
-
-      // Quick check: does full scale already fit?
-      const fullScaleBytes = minFailed ? null : await tryEncode(fps, 1.0);
-      if (fullScaleBytes) {
-        if (!bestBytes || fullScaleBytes.length < bestBytes.length) bestBytes = fullScaleBytes;
-        if (fullScaleBytes.length <= limit) return { name: file.name, bytes: fullScaleBytes };
-      }
-
-      // Quick check: does minimum scale fit?
-      const minScaleBytes = await tryEncode(fps, lo);
-      if (minScaleBytes) {
-        if (minScaleBytes.length <= limit) {
-          bestBytes = minScaleBytes;
-          // Binary search for the largest scale that still fits
-          for (let step = 0; step < 3; step++) {
-            const mid = (lo + hi) / 2;
-            const midBytes = await tryEncode(fps, mid);
-            if (midBytes && midBytes.length <= limit) {
-              bestBytes = midBytes;
-              lo = mid;
-            } else {
-              hi = mid;
-            }
-          }
-          return { name: file.name, bytes: bestBytes };
+    // Fewer frames only when even the smallest picture doesn't fit
+    for (const fps of [15, 10, 8]) {
+      /** The largest scale known to fit and the smallest known not to, with their sizes */
+      let fits: { scale: number; bytes: Uint8Array } | null = null, over: { scale: number; size: number } | null = null;
+      // A quarter size didn't fit at a higher rate: full size can't at this one
+      let scale = attempts ? MIN_SCALE : 1;
+      // How the size grows with the scale: near its square, and measured once there are two sizes to compare
+      let power = 1.8;
+      for (let i = 0; i < 5; i++) {
+        const bytes = await tryEncode(fps, scale);
+        if (!bytes) {
+          // Too much for FFmpeg at this size: the smallest may still work
+          if (fits || scale <= MIN_SCALE) break;
+          scale = MIN_SCALE;
+          continue;
         }
-        if (!bestBytes || minScaleBytes.length < bestBytes.length) bestBytes = minScaleBytes;
-        // Full size can't fit at a lower frame rate if a quarter size didn't fit at this one
-        minFailed = true;
+        const known: { scale: number; size: number } | null = fits ? { scale: fits.scale, size: fits.bytes.length } : over;
+        if (known && known.scale !== scale) power = Math.min(Math.max(Math.log(bytes.length / known.size) / Math.log(scale / known.scale), 1), 2.5);
+        if (bytes.length <= limit) fits = { scale, bytes }; else over = { scale, size: bytes.length };
+        // Everything there is, or near enough to the limit that a bigger picture would hardly show
+        if (fits && (fits.scale === 1 || fits.bytes.length >= limit * 0.88)) break;
+        if (over && over.scale <= MIN_SCALE) break;
+        const next: number = scale * (limit * 0.95 / bytes.length) ** (1 / power);
+        const low = fits ? fits.scale * 1.03 : MIN_SCALE, high = over ? over.scale * 0.97 : 1;
+        // What lies between them isn't worth another try
+        if (fits && low > high) break;
+        // The last try is the smallest picture when nothing has fitted yet
+        scale = low > high || (!fits && i === 3) ? MIN_SCALE : Math.min(Math.max(next, low), high);
       }
-      // This fps tier can't hit target even at min scale — try lower fps
+      if (fits) return { name: file.name, bytes: fits.bytes };
     }
 
     // Return best effort
@@ -749,7 +781,7 @@ async function compressVideo(
   await engine.write(inputName, file.bytes, watch.source);
 
   // Probe duration and audio presence
-  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName, "-t", "0", "-f", "null", "-"]);
+  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName]);
   const duration = parseDuration(probeLog);
   const hasAudio = probeLog.includes("Audio:");
   // For playback the streams a player picks; otherwise FFmpeg's own pick
@@ -822,28 +854,16 @@ async function compressVideo(
     : ["-an"];
 
   // Heavy squeeze: drop to 30 fps / a smaller picture rather than smear every frame
-  const sizeArgs: string[] = [];
-  if (watch.fit) {
-    // Of the picture that is kept, not of a thumbnail or another angle before it
-    const about = maps.length ? video!.details : probeLog;
-    const dims = about.match(/Video:.*?\b(\d{2,5})x(\d{2,5})\b/);
-    const fps = Number((about.match(/Video:.*?([\d.]+) fps/) ?? about.match(/Video:.*?([\d.]+) tbr/))?.[1] ?? 0);
-    if (dims) {
-      // FFmpeg turns a portrait phone video upright before scaling: size it the way it is shown
-      const turned = /rotation of -?(90|270)(\.0+)? degrees/.test(about);
-      const [w, h] = turned ? [Number(dims[2]), Number(dims[1])] : [Number(dims[1]), Number(dims[2])];
-      const sizing = fitToBitrate(w, h, fps, videoBitrate);
-      if (sizing.width && sizing.height) sizeArgs.push("-vf", `scale=${sizing.width}:${sizing.height}:flags=lanczos`);
-      if (sizing.frameRate) sizeArgs.push("-r", String(sizing.frameRate));
-      if (sizeArgs.length) console.log(`[compress] ${w}x${h} → ${sizeArgs.join(" ")} to stay sharp`);
-    }
-  }
+  // (of the picture that is kept, not of a thumbnail or another angle before it)
+  const sizeArgs = watch.fit ? sizeArgsFor(maps.length ? video!.details : probeLog, videoBitrate) : [];
 
-  // Single-pass ABR: direct bitrate targeting for tight size control
+  // Single-pass ABR: direct bitrate targeting for tight size control. Rate control evens out over some 40 seconds:
+  // a short clip gets less slack, or it overshoots and has to be encoded again
+  const slack = Math.min(duration / 40, 1);
   const encodeAt = (bitrate: number) => engine.execWithProgress([
     "-hide_banner", "-y", "-i", inputName, ...maps,
     "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs,
-    "-b:v", String(bitrate), "-maxrate", String(Math.floor(bitrate * 1.5)), "-bufsize", String(bitrate * 2),
+    "-b:v", String(bitrate), "-maxrate", String(Math.floor(bitrate * (1.2 + 0.3 * slack))), "-bufsize", String(Math.floor(bitrate * Math.max(2 * slack, 0.5))),
     ...sizeArgs,
     ...audioArgs,
     ...containerArgs,
@@ -911,7 +931,7 @@ async function compressAudio(engine: Engine, file: FileData, targetBytes: number
   try {
 
   // Get duration
-  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName, "-t", "0", "-f", "null", "-"]);
+  const probeLog = await engine.execWithLog(["-hide_banner", "-i", inputName]);
   const duration = parseDuration(probeLog);
 
   if (duration <= 0) {
@@ -921,8 +941,8 @@ async function compressAudio(engine: Engine, file: FileData, targetBytes: number
 
   // Lossless: WAV → FLAC. How small it gets depends on the recording (hours of near silence pack very small), so
   // it is always tried, but FFmpeg stops (-fs) as soon as it is over the limit
-  // (APE and WavPack are packed as tight as FLAC already)
-  const isLossless = ["wav", "aiff", "aif"].includes(ext) || (ext === "caf" && /Audio: (pcm_|alac)/.test(probeLog));
+  // (judged by the codec: a CAF or M4A may hold either kind, and WavPack or ALAC may have been packed quickly)
+  const isLossless = /^(pcm_|alac|wavpack|ape|tta)/.test(mainStream(probeLog, "Audio")?.info ?? "");
   if (mode === "auto" && isLossless) {
     try {
       await engine.execWithProgress(["-hide_banner", "-y", "-i", inputName, "-vn", "-c:a", "flac", ...privacyArgs(), "-fs", String(limit + 65536), flacName], duration);
@@ -1188,16 +1208,21 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
       const encodeVideo = ["-c:v", "libx264", "-preset", "veryfast",
         // Room to spare: a finer encode, capped so it still fits
         ...(room > 0 ? ["-crf", "17", "-maxrate", String(videoRoom), "-bufsize", String(buffer)] : ["-crf", "20"]),
-        "-pix_fmt", "yuv420p"];
-      const encodeAudio = ["-c:a", "aac", "-b:a", String(audioBps || 160_000)];
+        "-pix_fmt", "yuv420p",
+        ...(watch.fit && room > 0 && video ? sizeArgsFor(video.details, videoRoom, sizeOf(file, watch) * 8 / duration) : [])];
+      // Next to a picture that is copied, the sound gets what that leaves (the file less its sound, where FFmpeg knows it)
+      const soundNow = Number(firstAudio.match(/(\d+) kb\/s/)?.[1] ?? 0) * 1000;
+      const left = copyVideo && room ? Math.floor((budgetBytes * 0.97 - sizeOf(file, watch)) * 8 / duration) + soundNow : 0;
+      const encodeAudio = (bps: number) => ["-c:a", "aac", "-b:a", String(bps || 160_000)];
       if (target === "mp3" && ceiling && 32_000 * duration / 8 > ceiling * 1.02) throw new CannotFit("too long to fit under the size limit");
       const mp3Kbps = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320].filter(r => r * 1000 <= room * 0.97).at(-1) ?? 32;
       const codec = target === "mp4"
-        ? [...(copyVideo ? ["-c:v", "copy"] : encodeVideo), ...(copyAudio ? ["-c:a", "copy"] : encodeAudio), "-movflags", "+faststart"]
+        ? [...(copyVideo ? ["-c:v", "copy"] : encodeVideo), ...(copyAudio ? ["-c:a", "copy"] : encodeAudio(copyVideo && room ? Math.min(Math.max(left, 64_000), 160_000) : audioBps)), "-movflags", "+faststart"]
         : target === "mp3"
           // With a limit the sound can't afford, a fixed bitrate that fits, so it isn't encoded twice
           ? ["-vn", "-c:a", "libmp3lame", ...(room > 0 && room < 260_000 ? ["-b:a", `${mp3Kbps}k`] : ["-q:a", room > 0 && roomy(280_000) ? "0" : "2"])]
-          : ["-vn", "-c:a", "flac", "-compression_level", "8"];
+          // (no further than the limit: past it the file is of no use)
+          : ["-vn", "-c:a", "flac", "-compression_level", "8", ...(ceiling ? ["-fs", String(ceiling + 65536)] : [])];
       // Subtitles and data streams often can't go into the new container
       // The main picture (when converting video) and the main sound, as a player would pick
       const sound = ["-map", audio?.map ?? "0:a:0?"];
@@ -1209,7 +1234,8 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
         watch.signal?.throwIfAborted();
         if (!copyVideo) throw e;
         // The stream couldn't be copied into an MP4 after all: encode it
-        await run([...encodeVideo, ...encodeAudio, "-movflags", "+faststart"]);
+        if (ceiling && !canFit(ceiling, duration, !!firstAudio)) throw new CannotFit("too long to fit under the size limit");
+        await run([...encodeVideo, ...encodeAudio(audioBps), "-movflags", "+faststart"]);
       }
       const bytes = await engine.read(output);
       if (!bytes.length) throw new Error("empty output");
@@ -1226,7 +1252,7 @@ async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch, budgetB
     const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
     // The playback target: only H.264/AV1 copied, everything else (10-bit HEVC included) encoded to H.264
     const mp4 = { name: "MPEG-4 Part 14", format: "mp4-playback", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
-    return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part), "no-preference", undefined, budgetBytes || undefined, file.bytes.length ? undefined : watch.source, ceilingOf(budgetBytes, watch) || undefined);
+    return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part), "no-preference", undefined, budgetBytes || undefined, file.bytes.length ? undefined : watch.source, ceilingOf(budgetBytes, watch) || undefined, watch.fit);
   } catch (e) {
     watch.signal?.throwIfAborted();
     if (e instanceof CannotFit) throw e;

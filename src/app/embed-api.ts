@@ -17,6 +17,8 @@
  *
  * Videos, pictures and sound are compressed as on the Compress page. A ZIP is packed again at the strongest level.
  *
+ * Frame embed.html: it has this and nothing else of the site. The site itself (/?embed) answers too.
+ *
  * Answers go only to the window that asked, at its own origin. Nothing here uses the network, and in a
  * frame the encoders come from this site only (see useOwnAssetsOnly in cdn.ts).
  */
@@ -267,7 +269,7 @@ async function listedEntries(file: Blob): Promise<number | null> {
  * Worth it for a ZIP that was made quickly or stored without compression; files inside that are
  * already compressed (videos, JPEGs) barely shrink. Null when it can't be done safely or gets no smaller.
  */
-async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: number) => void, ceiling = 0): Promise<Blob | null> {
+async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: number) => void, touch: () => void, ceiling = 0): Promise<Blob | null> {
   // Past this the result is no use: no smaller than the original, or over what the asker can accept
   const stopAt = ceiling > 0 ? Math.min(file.size, ceiling + 1) : file.size;
   // Counted from the last bytes before anything is opened: ZIP64 (which can't be counted here), damaged
@@ -325,6 +327,8 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
     let shown = 0;
     stream
       .on("data", (data: Uint8Array, meta: { percent: number }) => {
+        // One big entry among many small ones hardly moves the percentage: any output counts as a sign of work
+        touch();
         chunks.push(data);
         length += data.length;
         // Already as big as the original: it can't come out smaller, so stop here
@@ -340,15 +344,15 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
   });
 }
 
-/** Compresses bytes already here, as on the Compress page */
-async function compressBytes(name: string, bytes: Uint8Array, options: CompressOptions, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch?: () => void, source?: Blob, required = false) {
+/** Compresses bytes already here, as on the Compress page. "lossy": lossless was tried and is too big. */
+async function compressBytes(name: string, bytes: Uint8Array, options: CompressOptions, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch?: () => void, source?: Blob, required = false, mode: "auto" | "lossy" = "auto", overshot?: number) {
   const { applyFileCompression, QUALITY_PRESETS } = await import("../compress.ts");
   const quality = pick(options.quality, ["small", "balanced", "best"] as const, "balanced");
   const notes: CompressionNote[] = [];
   const [out] = await applyFileCompression(
     [{ name, bytes }],
     Math.floor(Number(options.targetBytes)),
-    "auto",
+    mode,
     pick(options.speed, ["fast", "balanced", "quality"] as const, "balanced"),
     QUALITY_PRESETS[quality].crf,
     pick(options.codec, ["h264", "h265"] as const, "h264"),
@@ -356,7 +360,7 @@ async function compressBytes(name: string, bytes: Uint8Array, options: CompressO
     quality,
     notes,
     {
-      signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, required, ...(source ? { source } : {}),
+      signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, required, overshot, ...(source ? { source } : {}),
       fit: options.fit === true, ...(options.container === "mp4" ? { container: "mp4" as const } : {}),
       ...(Number(options.maxBytes) > 0 ? { maxBytes: Math.floor(Number(options.maxBytes)) } : {}),
     },
@@ -391,7 +395,7 @@ async function compress(request: CompressRequest, reply: Reply, signal: AbortSig
     // JSZip holds the whole archive and its new copy: as for other files, nothing past what fits in memory
     await admitSize(zipName, request.file);
     const ceiling = Math.max(Math.floor(Number(request.targetBytes)) || 0, Math.floor(Number(request.maxBytes)) || 0);
-    const out = await repackZip(request.file, signal, progress, ceiling);
+    const out = await repackZip(request.file, signal, progress, touch, ceiling);
     const target = Math.floor(Number(request.targetBytes));
     reply({
       type: "morph:done",
@@ -428,7 +432,7 @@ async function convert(request: ConvertRequest, reply: Reply, signal: AbortSigna
   let input: { bytes: Uint8Array; source?: Blob } | null = await openFile(name, request.file, signal);
   // A picture that has to fit is fitted from the picture decoded here, not from a lossy copy afterwards
   let out = await convertForPlayback({ name, bytes: input.bytes }, request.target, {
-    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, ...(maxBytes > budget ? { maxBytes } : {}),
+    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, fit: request.compress?.fit === true, ...(maxBytes > budget ? { maxBytes } : {}),
   }, budget, picture && !!request.compress).catch(e => {
     if (e instanceof CannotFit) return null;
     throw e;
@@ -446,9 +450,10 @@ async function convert(request: ConvertRequest, reply: Reply, signal: AbortSigna
   if (budget > 0 && out.bytes.length > maxBytes && request.compress) {
     const options = { ...request.compress, targetBytes: budget, maxBytes };
     const again = source ? { name, bytes: new Uint8Array() } : out;
+    const overshot = out.bytes.length / budget;
     // Too big to be of use: its memory goes before the next encode takes some
     out = null;
-    const squeezed = await compressBytes(again.name, again.bytes, source && request.target === "mp4" ? { ...options, container: "mp4" } : options, signal, progress, step, touch, source, !!source);
+    const squeezed = await compressBytes(again.name, again.bytes, source && request.target === "mp4" ? { ...options, container: "mp4" } : options, signal, progress, step, touch, source, !!source, request.target === "flac" ? "lossy" : "auto", overshot);
     if (squeezed.kept || !squeezed.out.bytes.length) return tooBig(squeezed.out.bytes.length || request.file.size);
     out = squeezed.out;
   }
