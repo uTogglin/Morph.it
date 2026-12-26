@@ -48,6 +48,8 @@ interface CompressOptions {
   quality?: CompressQuality;
   /** Lower resolution and frame rate when the size is too tight to keep them sharp */
   fit?: boolean;
+  /** false: H.264 even where AV1 would look much better at the size (with `fit`, codec h264) */
+  av1?: boolean;
   /** Write video as MP4 whatever it came in */
   container?: "mp4";
   /** The size the asker can still accept (its hard limit), when above targetBytes */
@@ -361,7 +363,7 @@ async function compressBytes(name: string, bytes: Uint8Array, options: CompressO
     notes,
     {
       signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, required, overshot, ...(source ? { source } : {}),
-      fit: options.fit === true, ...(options.container === "mp4" ? { container: "mp4" as const } : {}),
+      fit: options.fit === true, av1: options.av1 !== false, ...(options.container === "mp4" ? { container: "mp4" as const } : {}),
       ...(Number(options.maxBytes) > 0 ? { maxBytes: Math.floor(Number(options.maxBytes)) } : {}),
     },
   );
@@ -432,7 +434,7 @@ async function convert(request: ConvertRequest, reply: Reply, signal: AbortSigna
   let input: { bytes: Uint8Array; source?: Blob } | null = await openFile(name, request.file, signal);
   // A picture that has to fit is fitted from the picture decoded here, not from a lossy copy afterwards
   let out = await convertForPlayback({ name, bytes: input.bytes }, request.target, {
-    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, fit: request.compress?.fit === true, ...(maxBytes > budget ? { maxBytes } : {}),
+    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, fit: request.compress?.fit === true, av1: request.compress?.av1 !== false && request.compress?.codec !== "h265", ...(maxBytes > budget ? { maxBytes } : {}),
   }, budget, picture && !!request.compress).catch(e => {
     if (e instanceof CannotFit) return null;
     throw e;

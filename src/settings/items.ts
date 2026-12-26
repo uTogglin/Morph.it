@@ -115,7 +115,7 @@ export const SECTIONS: Section[] = [
       isDefault: () => true, // "Aim for" puts it back
     }),
     of("compressSpeed", { type: "pick", columns: 3, label: "Speed", hint: "Slower makes a better picture at the same size", options: [["fast", "Fast"], ["balanced", "Balanced"], ["quality", "Best quality"]], words: "preset" }),
-    of("compressCodec", { type: "pick", columns: 2, label: "Video type", options: [["h264", "Plays everywhere", "H.264"], ["h265", "Smaller files", "H.265"]], off: () => settings.compressWebm ? "WebM is on, so this is only used if WebM doesn’t work" : "", words: "codec hevc avc mp4" }),
+    of("compressCodec", { type: "pick", columns: 2, label: "Video type", options: [["h264", "Plays everywhere", "H.264"], ["h265", "Smaller files", "H.265"], ["av1", "Best picture", "AV1"]], off: () => settings.compressWebm ? "WebM is on, so this is only used if WebM doesn’t work" : "", words: "codec hevc avc av1 mp4" }),
     of("compressWebm", { type: "switch", label: "Save as WebM", hint: "For websites. Takes the place of the video type.", words: "vp9" }),
   ] },
   { id: "image", name: "Image tools", icon: "image", about: "Backgrounds, objects, resizing", tools: ["quick-image", "image"], items: [

@@ -22,6 +22,8 @@ export interface CompressionWatch {
   onStep?(step: CompressionStep): void;
   /** Lower the resolution and frame rate when the size limit is too tight to keep them sharp */
   fit?: boolean;
+  /** With `fit` and `playback`: false keeps to H.264 even where AV1 would look much better at the size */
+  av1?: boolean;
   /** Write video as MP4 whatever it came in (for apps that only play MP4 inline) */
   container?: "mp4";
   /** For playback in a chat app: only the main picture and sound are kept (and counted in the size plan) */
@@ -737,18 +739,39 @@ async function loadWebCodecs() {
   });
 }
 
+/** AV1 for a tight limit, or null to go on with H.264 */
+async function tryAv1(file: FileData, targetBytes: number, speed: "fast" | "balanced" | "quality", watch: CompressionWatch, always = false, crf?: number): Promise<FileData | null> {
+  try {
+    const { compressVideoAv1 } = await import("./webcodecs-av1.ts");
+    let started = false;
+    const result = await compressVideoAv1(file, targetBytes, speed, { ...watch, onStep: step => { started = true; watch.onStep?.(step); } }, always, crf);
+    if (!result && started) watch.onStep?.("encoding");
+    return result;
+  } catch (e) {
+    watch.signal?.throwIfAborted();
+    console.warn("[av1] could not start:", e);
+    return null;
+  }
+}
+const picksAv1 = (watch: CompressionWatch) => !!watch.fit && !!watch.playback && watch.av1 !== false;
+
 async function compressVideo(
   engine: Engine,
   file: FileData,
   targetBytes: number,
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
   crf?: number,
-  codec: "h264" | "h265" = "h264",
+  codec: "h264" | "h265" | "av1" = "h264",
   webmMode?: boolean,
   audioBitrate = 96000
 ): Promise<FileData> {
   const { watch } = engine;
   const limit = ceilingOf(targetBytes, watch);
+  if (!webmMode && (codec === "av1" || codec === "h264" && targetBytes > 0 && picksAv1(watch))) {
+    const result = await tryAv1(file, targetBytes, encoderSpeed, watch, codec === "av1", crf);
+    if (result) return result;
+  }
+  if (codec === "av1") codec = "h264";
   // ── WebCodecs fast path (hardware-accelerated) ──
   const webCodecs = await loadWebCodecs();
   if (webCodecs) {
@@ -1070,7 +1093,7 @@ export function applyFileCompression(
   mode: "auto" | "lossy",
   encoderSpeed: "fast" | "balanced" | "quality" = "balanced",
   crf?: number,
-  codec: "h264" | "h265" = "h264",
+  codec: "h264" | "h265" | "av1" = "h264",
   webmMode?: boolean,
   quality: CompressQuality = "balanced",
   notes: CompressionNote[] = [],
@@ -1086,7 +1109,7 @@ async function compressAll(
   mode: "auto" | "lossy",
   encoderSpeed: "fast" | "balanced" | "quality",
   crf: number | undefined,
-  codec: "h264" | "h265",
+  codec: "h264" | "h265" | "av1",
   webmMode: boolean | undefined,
   quality: CompressQuality,
   notes: CompressionNote[]
@@ -1175,6 +1198,11 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
     watch.onStep?.("encoding");
     watch.onProgress?.(0);
     if (target === "mp4") {
+      // Over the limit as it is, so it can't just be copied
+      if (budgetBytes > 0 && picksAv1(watch) && sizeOf(file, watch) > ceilingOf(budgetBytes, watch)) {
+        const small = await tryAv1(file, budgetBytes, "balanced", watch);
+        if (small) return { name, bytes: small.bytes };
+      }
       const fast = await mp4WithWebCodecs(file, watch, budgetBytes);
       if (fast) return { name, bytes: fast.bytes };
     }

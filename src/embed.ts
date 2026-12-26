@@ -9,5 +9,6 @@ void requestPersistentStorage();
 for (const load of [
   () => import("./compress.ts"),
   () => import("./webcodecs-compress.ts"),
+  () => import("./webcodecs-av1.ts"),
   () => import("./webcodecs-convert.ts"),
 ]) load().catch(() => { /* asked for again by the job, which reports it */ });

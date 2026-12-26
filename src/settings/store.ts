@@ -52,7 +52,7 @@ const kinds = {
   /** In MB, 0 for none */
   compressTarget: number("convert-compress-target"),
   compressMode: choice<"auto" | "lossy">("convert-compress-mode", "auto", "lossy"),
-  compressCodec: choice<"h264" | "h265">("convert-compress-codec", "h264", "h265"),
+  compressCodec: choice<"h264" | "h265" | "av1">("convert-compress-codec", "h264", "h265", "av1"),
   compressSpeed: choice<"fast" | "balanced" | "quality">("convert-compress-speed", "balanced", "fast", "quality"),
   compressWebm: flag("convert-compress-webm"),
   /** Used when there is no target size */

@@ -25,7 +25,7 @@ const QUALITY = {
   balanced: ["Balanced", "Right for most videos"],
   best: ["Best", "Looks the same, but saves the least"],
 } as const;
-const LIMITS = [[10, "Discord"], [50, "Discord Basic"], [500, "Discord Nitro"], [15, "X"], [512, "X Premium"]] as const;
+const LIMITS = [[20, "Discord"], [50, "Discord Basic"], [500, "Discord Nitro"], [15, "X"], [512, "X Premium"]] as const;
 const VIDEO_EXTS = new Set(["mp4", "webm", "avi", "mov", "mkv", "flv", "wmv", "ogv", "m4v", "3gp", "ts", "mts", "hevc", "h265", "gif"]);
 
 const many = () => videos.length > 1;
@@ -157,7 +157,7 @@ own.addEventListener("input", () => {
 own.addEventListener("keydown", e => { if (e.key === "Enter") $("compress-button").click(); });
 type.addEventListener("change", () => {
   settings.compressWebm = type.value === "webm";
-  if (type.value !== "webm") settings.compressCodec = type.value as "h264" | "h265";
+  if (type.value !== "webm") settings.compressCodec = type.value as typeof settings.compressCodec;
 });
 speed.addEventListener("change", () => { settings.compressSpeed = speed.value as typeof settings.compressSpeed; });
 
@@ -172,7 +172,7 @@ function drawChoice() {
 
   drawPile();
   const gifs = videos.filter(v => isGif(v.file)).length;
-  const hint = [type.value === "h265" ? "May not play on older devices." : "", gifs ? gifs === videos.length ? "A GIF stays a GIF." : "GIFs stay GIFs." : ""].filter(Boolean).join(" ");
+  const hint = [type.value === "h265" || type.value === "av1" ? "May not play on older devices." : "", gifs ? gifs === videos.length ? "A GIF stays a GIF." : "GIFs stay GIFs." : ""].filter(Boolean).join(" ");
   $("cz-hint").textContent = hint;
   $("cz-hint").hidden = !hint;
   const sizes = videos.map(v => v.file.size), all = sum(sizes), stay = videos.every(v => fits(v.file));

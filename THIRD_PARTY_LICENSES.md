@@ -55,6 +55,7 @@ This is a summary and not legal advice. [Open questions](#open-questions) lists 
 | [pdf-lib](https://github.com/Hopding/pdf-lib) | 1.17.1 | MIT |  |
 | [pdfjs-dist](https://github.com/mozilla/pdf.js) | 6.5.438 | Apache-2.0 |  |
 | [pe-library](https://github.com/jet2jet/pe-library-js) | 2.0.3 | MIT |  |
+| [Pare](https://github.com/x1xhlol/pare)'s build of [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1) | commit b856a86 | GPL-2.0-or-later (Pare), BSD-3-Clause-Clear with the AOM Patent License 1.0 (SVT-AV1) | Not an npm package: `src/av1/`, see the README there |
 | [@pixagram/vtracer](https://www.npmjs.com/package/@pixagram/vtracer) | 0.1.1 | Apache-2.0 | Derived from VTracer, visioncortex and flo_curves, see its NOTICE |
 | [sass](https://github.com/sass/dart-sass) | 1.109.0 | MIT |  |
 | [@sqlite.org/sqlite-wasm](https://github.com/sqlite/sqlite-wasm) | 3.55.0-build1 | Apache-2.0 | SQLite itself is in the public domain |
