@@ -81,13 +81,21 @@ const CDN_MAP: Record<AssetKey, string[]> = {
 /** Same-origin copies only: no request to a CDN run by someone else */
 let ownAssetsOnly = false;
 /** For when another page frames this one and has promised its user that nothing goes to a third party */
-export function useOwnAssetsOnly() { ownAssetsOnly = true; }
+export function useOwnAssetsOnly() {
+  if (ownAssetsOnly) return;
+  ownAssetsOnly = true;
+  // Anything resolved before may point at a CDN
+  resolvedUrls.clear();
+  inflightResolves.clear();
+}
+/** The mirrors allowed now. With own assets only and no same-origin copy, none: fail rather than ask a CDN. */
 const mirrorsOf = (key: AssetKey): string[] => {
   const urls = CDN_MAP[key];
-  if (!ownAssetsOnly) return urls;
-  const own = urls.filter(url => url.startsWith("/"));
-  return own.length ? own : urls;
+  return ownAssetsOnly ? urls.filter(isOwn) : urls;
 };
+const isOwn = (url: string) => url.startsWith("/") && !url.startsWith("//");
+/** Asked again right before each request: the policy may have changed while an earlier one was under way */
+const allowedNow = (url: string) => !ownAssetsOnly || isOwn(url);
 
 /**
  * Fetch an asset, trying each CDN mirror in order.
@@ -96,6 +104,7 @@ const mirrorsOf = (key: AssetKey): string[] => {
 export async function cdnFetch(key: AssetKey): Promise<Response> {
   const urls = mirrorsOf(key);
   for (let i = 0; i < urls.length; i++) {
+    if (!allowedNow(urls[i])) continue;
     try {
       const response = await cachedFetch(urls[i]);
       if (response.ok) return response;
@@ -114,16 +123,20 @@ export async function cdnFetch(key: AssetKey): Promise<Response> {
  */
 export async function cdnUrl(key: AssetKey): Promise<string> {
   const urls = mirrorsOf(key);
+  if (!urls.length) throw new Error(`No same-origin copy of "${key}"`);
   for (let i = 0; i < urls.length - 1; i++) {
+    if (!allowedNow(urls[i])) continue;
     try {
       const response = await fetch(urls[i], { method: "HEAD" });
-      if (response.ok) return urls[i];
+      if (response.ok && allowedNow(urls[i])) return urls[i];
     } catch {
       // try next mirror
     }
   }
   // Always return the local fallback as last resort
-  return urls[urls.length - 1];
+  const last = urls[urls.length - 1];
+  if (!allowedNow(last)) throw new Error(`No same-origin copy of "${key}"`);
+  return last;
 }
 
 /**
@@ -137,7 +150,10 @@ const resolvedUrls = new Map<AssetKey, string>();
  * from a prior cdnUrl() call, or the local fallback if not yet resolved.
  */
 export function cdnUrlSync(key: AssetKey): string {
-  return resolvedUrls.get(key) ?? mirrorsOf(key).at(-1)!;
+  const resolved = resolvedUrls.get(key);
+  const url = resolved && allowedNow(resolved) ? resolved : mirrorsOf(key).at(-1);
+  if (!url) throw new Error(`No same-origin copy of "${key}"`);
+  return url;
 }
 
 /** In-flight resolution promises, so concurrent preloads share one HEAD probe. */
@@ -153,18 +169,22 @@ const inflightResolves = new Map<AssetKey, Promise<string>>();
  */
 export async function cdnUrlPreload(key: AssetKey): Promise<string> {
   const cached = resolvedUrls.get(key);
-  if (cached) return cached;
+  if (cached && allowedNow(cached)) return cached;
 
   let inflight = inflightResolves.get(key);
   if (!inflight) {
+    const policy = ownAssetsOnly;
     inflight = cdnUrl(key).then((url) => {
-      resolvedUrls.set(key, url);
-      inflightResolves.delete(key);
+      // A resolution that started under the other policy isn't kept
+      if (policy === ownAssetsOnly) resolvedUrls.set(key, url);
+      if (inflightResolves.get(key) === inflight) inflightResolves.delete(key);
       return url;
-    });
+    }, (e) => { if (inflightResolves.get(key) === inflight) inflightResolves.delete(key); throw e; });
     inflightResolves.set(key, inflight);
   }
-  return inflight;
+  const url = await inflight;
+  // Resolved under the other policy: resolve again under this one
+  return allowedNow(url) ? url : cdnUrlPreload(key);
 }
 
 /**
@@ -172,8 +192,9 @@ export async function cdnUrlPreload(key: AssetKey): Promise<string> {
  * Tries each mirror URL as the script src until one loads successfully.
  */
 export async function cdnScript(key: AssetKey): Promise<void> {
-  const urls = CDN_MAP[key];
+  const urls = mirrorsOf(key);
   for (let i = 0; i < urls.length; i++) {
+    if (!allowedNow(urls[i])) continue;
     try {
       await new Promise<void>((resolve, reject) => {
         const script = document.createElement("script");

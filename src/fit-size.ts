@@ -1,3 +1,25 @@
+/** A video that can't fit the size limit even at the lowest bitrate: no encode is tried */
+export class CannotFit extends Error {}
+
+/** The least sound gets when space is tight, in every encoder (AAC and Opus) */
+export const TIGHT_AUDIO_BPS = 64_000;
+/**
+ * Lowest average video bitrate worth trying. Still pictures (slides, a screen with little motion) can come out
+ * below the bitrate asked for, so this is well under the encoders' own 50 kb/s floor.
+ */
+const VIDEO_FLOOR_BPS = 25_000;
+
+/** Whether a video this long can fit `targetBytes` at all: the sound at its tightest plus the least video */
+export function canFit(targetBytes: number, duration: number, hasAudio: boolean): boolean {
+  return !(targetBytes > 0 && duration > 0) || (VIDEO_FLOOR_BPS + (hasAudio ? TIGHT_AUDIO_BPS : 0)) * duration / 8 <= targetBytes * 1.05;
+}
+
+/** The sound's bitrate for a total budget: the usual 96 kb/s, or 64 kb/s when the picture would starve */
+export function audioFor(totalBps: number, hasAudio: boolean): number {
+  if (!hasAudio) return 0;
+  return totalBps - 96_000 >= 300_000 ? 96_000 : TIGHT_AUDIO_BPS;
+}
+
 export interface FitSize { width?: number; height?: number; frameRate?: number }
 
 /** Bits per pixel per frame below which H.264 starts to smear; under it a smaller picture looks better */

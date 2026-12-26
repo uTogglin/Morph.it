@@ -1,11 +1,19 @@
 import type { FileData } from "./FormatHandler.ts";
 import type { CompressionWatch } from "./compress.ts";
-import { fitToBitrate } from "./fit-size.ts";
+import { fitToBitrate, CannotFit, canFit, audioFor, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 import {
   Input, Output, Conversion, BufferSource, BufferTarget,
   Mp4OutputFormat, WebMOutputFormat, MkvOutputFormat,
-  ALL_FORMATS, canEncodeAudio,
+  MP4, QTFF, MATROSKA, WEBM, MPEG_TS, canEncodeAudio,
 } from "mediabunny";
+
+// Not ALL_FORMATS: that includes HLS playlists, which would load files from the network
+const LOCAL_FORMATS = [MP4, QTFF, MATROSKA, WEBM, MPEG_TS];
+
+/** No progress from WebCodecs for this long means the encoder hangs */
+const ENCODE_STALL_MS = 45_000;
+
+const dispose = (input: Input | null | undefined) => { try { input?.dispose(); } catch { /* already gone */ } };
 
 const SUPPORTED_EXTS = new Set(["mp4", "m4v", "mov", "webm", "mkv", "ts"]);
 
@@ -60,6 +68,8 @@ interface ConversionOptions {
   frameRate?: number;
   width?: number;
   height?: number;
+  /** Copy the video as it is and encode only the sound */
+  copyVideo?: boolean;
 }
 
 export async function compressVideoWebCodecs(
@@ -77,8 +87,10 @@ export async function compressVideoWebCodecs(
   const ext = (file.name.split(".").pop() ?? "").toLowerCase();
   if (!SUPPORTED_EXTS.has(ext)) return null;
 
-  const isWebM = ext === "webm";
-  const isMkv = ext === "mkv";
+  // Asked for MP4 whatever came in (an MKV or TS that has to play inline)
+  const forceMp4 = watch.container === "mp4" && !webmMode;
+  const isWebM = ext === "webm" && !forceMp4;
+  const isMkv = ext === "mkv" && !forceMp4;
   // WebM mode: treat non-WebM files as if targeting WebM output
   const useWebmMode = webmMode && !isWebM;
   const effectiveWebM = isWebM || useWebmMode;
@@ -89,32 +101,53 @@ export async function compressVideoWebCodecs(
   }
 
   function makeInput() {
-    return new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) });
+    return new Input({ formats: LOCAL_FORMATS, source: new BufferSource(file.bytes) });
   }
 
-  // Output filename: swap extension to .webm when webmMode overrides format
-  const outputName = useWebmMode ? file.name.replace(/\.[^.]+$/, ".webm") : file.name;
+  // Output filename: the extension of the container that is actually written (MOV and TS inputs become MP4)
+  const outputName = useWebmMode ? file.name.replace(/\.[^.]+$/, ".webm")
+    : !isWebM && !isMkv && ext !== "mp4" && ext !== "m4v" ? file.name.replace(/\.[^.]+$/, ".mp4")
+    : file.name;
 
+  let probe: Input | null = null;
   try {
-    const input = makeInput();
-    const duration = await input.computeDuration();
+    probe = makeInput();
+    const duration = await probe.computeDuration();
     if (!duration || duration <= 0) return null;
 
-    const audioTrack = await input.getPrimaryAudioTrack();
+    const audioTrack = await probe.getPrimaryAudioTrack();
     const hasAudio = audioTrack !== null;
 
-    // Probe original framerate for subtle fps drop in later strategies
-    const videoTrack = await input.getPrimaryVideoTrack();
-    const packetStats = videoTrack ? await videoTrack.computePacketStats() : null;
-    const originalFps = packetStats?.averagePacketRate ?? 0;
-    const reducedFps = originalFps > 4 ? Math.round(originalFps) - 2 : 0; // e.g. 60→58, 30→28
+    const videoTrack = await probe.getPrimaryVideoTrack();
+    const displayWidth = videoTrack?.displayWidth ?? 0, displayHeight = videoTrack?.displayHeight ?? 0;
+    // 8-bit H.264 (Baseline, Main, Extended, High) plays everywhere and can be copied as it is
+    const codecString = videoTrack?.codec === "avc" ? await videoTrack.getCodecParameterString().catch(() => null) : null;
+    const copyableAvc = !!codecString && [0x42, 0x4D, 0x58, 0x64].includes(parseInt(codecString.slice(5, 7), 16));
+    // Frame rate and bitrate take a scan of every packet, so they are only read when something needs them (once)
+    let statsRead: Promise<{ fps: number; bitrate: number }> | null = null;
+    const videoStats = () => statsRead ??= (async () => {
+      const own = makeInput();
+      try {
+        const stats = await (await own.getPrimaryVideoTrack())?.computePacketStats();
+        return { fps: stats?.averagePacketRate ?? 0, bitrate: stats?.averageBitrate ?? 0 };
+      } catch { return { fps: 0, bitrate: 0 }; } finally { dispose(own); }
+    })();
+    const originalFps = async () => (await videoStats()).fps;
+    dispose(probe);
+    probe = null;
+
+    // Impossible even at the lowest bitrate: no encode, and no FFmpeg or VP9 after it either
+    if (targetBytes > 0 && !canFit(targetBytes, duration, hasAudio)) throw new CannotFit("too long to fit under the size limit");
+    // A result up to the caller's hard limit is kept, though the bitrate aims for the target
+    const limit = Math.max(targetBytes, watch.maxBytes ?? 0);
 
     // Video codec selection
     const videoCodec = effectiveWebM ? "vp9" : codec === "h265" ? "hevc" : "avc";
     const audioCodec = effectiveWebM ? "opus" : "aac";
 
-    // Skip WebCodecs entirely if the browser can't encode the needed audio codec
+    // Skip WebCodecs entirely if the browser can't encode the needed codecs (before any packet scan)
     if (hasAudio && !await canEncodeAudio(audioCodec as "aac" | "opus")) return null;
+    // (the video encoder is checked after the copy below, which needs none)
 
     // Speed preset → hardware acceleration preference
     let hwAccel: "prefer-hardware" | "prefer-software" = encoderSpeed === "quality"
@@ -127,29 +160,38 @@ export async function compressVideoWebCodecs(
     let generousBitrate = 0; // target bitrate without efficiency penalty (for VP9 first-pass)
     if (targetBytes > 0) {
       const safeTarget = targetBytes * 0.97;
-      const audioBits = hasAudio ? 96000 : 0;
       const totalBitrate = (safeTarget * 8) / duration;
-      const targetVideoBitrate = totalBitrate - audioBits;
+      let audioBits = audioFor(totalBitrate, hasAudio);
+      // Some browsers (Chrome on Windows) have no AAC below 96 kb/s: plan with what will really be used
+      if (audioBits && audioBits < 96000 && !await canEncodeAudio(audioCodec as "aac" | "opus", { bitrate: audioBits })) audioBits = 96000;
+      // The sound gets exactly what the plan set aside for it
+      if (audioBits) audioBitrate = audioBits;
+      // Long videos at small limits leave little or nothing after the sound: never plan with less than the floor
+      const targetVideoBitrate = Math.max(totalBitrate - audioBits, 50000);
       generousBitrate = Math.max(Math.floor(targetVideoBitrate * 0.95), 50000);
 
       // Estimate original video bitrate to gauge compression difficulty
-      const audioBytesEstimate = hasAudio ? (96000 / 8) * duration : 0;
-      const originalVideoBitrate = ((file.bytes.length - audioBytesEstimate) * 8) / duration;
+      const audioBytesEstimate = hasAudio ? (audioBits / 8) * duration : 0;
+      const originalVideoBitrate = Math.max(((file.bytes.length - audioBytesEstimate) * 8) / duration, 50000);
       const compressionRatio = targetVideoBitrate / originalVideoBitrate;
 
-      // Adaptive efficiency curve based on compression difficulty
-      const efficiency = Math.min(0.40 + compressionRatio * 0.75, 0.92);
+      if (watch.fit && videoTrack) {
+        Object.assign(sizing, fitToBitrate(displayWidth, displayHeight, await originalFps(), targetVideoBitrate));
+        if (sizing.height) console.log(`[compress] ${displayWidth}x${displayHeight} → ${sizing.width}x${sizing.height}${sizing.frameRate ? ` at ${sizing.frameRate} fps` : ""} to stay sharp`);
+      }
+      const fitted = sizing.height != null || sizing.frameRate != null;
 
-      // Skip hardware for very aggressive compression
-      if (compressionRatio < 0.4 && hwAccel === "prefer-hardware") {
+      // Adaptive efficiency curve based on compression difficulty. A fitted picture already gets enough
+      // bits per pixel, so it can use most of the budget instead of a guess made for the full size.
+      const efficiency = fitted ? 0.85 : Math.min(0.40 + compressionRatio * 0.75, 0.92);
+
+      // Skip hardware for very aggressive compression, unless the picture was fitted to the bitrate:
+      // then the hardware encoder isn't starved, and it is many times faster
+      if (compressionRatio < 0.4 && hwAccel === "prefer-hardware" && !fitted) {
         hwAccel = "prefer-software";
       }
 
       videoBitrate = Math.max(Math.floor(targetVideoBitrate * efficiency), 50000);
-      if (watch.fit && videoTrack) {
-        Object.assign(sizing, fitToBitrate(videoTrack.displayWidth, videoTrack.displayHeight, originalFps, targetVideoBitrate));
-        if (sizing.height) console.log(`[compress] ${videoTrack.displayWidth}x${videoTrack.displayHeight} → ${sizing.width}x${sizing.height}${sizing.frameRate ? ` at ${sizing.frameRate} fps` : ""} to stay sharp`);
-      }
     } else if (crf !== undefined) {
       const inputBitrate = (file.bytes.length * 8) / duration;
       const crfScale = Math.pow(2, (23 - crf) / 6);
@@ -158,16 +200,26 @@ export async function compressVideoWebCodecs(
       return null;
     }
 
-    // Verify the chosen codec is supported before attempting
-    const primaryCodecKey = videoCodec === "vp9" ? "vp9" : videoCodec === "hevc" ? "hevc" : "avc";
-    if (!await isCodecEncodingSupported(primaryCodecKey as "vp9" | "avc" | "hevc")) return null;
+    // When the H.264 in it already fits with the sound made smaller, only the sound is encoded and every
+    // frame stays exactly as it was (an MKV made MP4, or a camera MOV with uncompressed sound)
+    if (!effectiveWebM && targetBytes > 0 && videoCodec === "avc" && copyableAvc) {
+      const { bitrate } = await videoStats();
+      const sound = hasAudio ? audioBitrate : 0;
+      if (bitrate > 0 && (bitrate + sound) * duration / 8 <= targetBytes * 0.97) {
+        const copied = await attemptConversion(makeInput(), makeOutput(), {
+          videoCodec, videoBitrate: bitrate, audioCodec, hasAudio, hwAccel, audioBitrate: sound || undefined, copyVideo: true,
+        }, watch).catch(e => { watch.signal?.throwIfAborted(); console.warn("[compress] copying the video failed:", e); return null; });
+        if (copied && copied.byteLength <= limit) return { name: outputName, bytes: new Uint8Array(copied) };
+      }
+    }
+
+    if (!await isCodecEncodingSupported(videoCodec as "vp9" | "avc" | "hevc")) return null;
 
     // ── First attempt ──
     const firstAttempt = () => attemptConversion(makeInput(), makeOutput(), {
-      videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel, ...sizing,
-      ...(targetBytes > 0 ? {} : { audioBitrate }),
+      videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel, ...sizing, audioBitrate,
     }, watch);
-    const result = await firstAttempt().catch(e => {
+    let result: ArrayBuffer | null = await firstAttempt().catch(e => {
       watch.signal?.throwIfAborted();
       // Hardware encoders refuse some sizes (e.g. very small videos)
       if (hwAccel !== "prefer-hardware") throw e;
@@ -178,7 +230,7 @@ export async function compressVideoWebCodecs(
     if (!result) return null;
 
     // Success: under target
-    if (targetBytes > 0 && result.byteLength <= targetBytes) {
+    if (targetBytes > 0 && result.byteLength <= limit) {
       return { name: outputName, bytes: new Uint8Array(result) };
     }
 
@@ -195,9 +247,9 @@ export async function compressVideoWebCodecs(
 
     let lastBitrate = videoBitrate;
     let lastSize = result.byteLength;
-    let bestResult: ArrayBuffer | null = result;
     let bestSize = result.byteLength;
-    let bestName = outputName;
+    // Only the size of a miss is needed from here on: let its bytes go
+    result = null;
 
     // Helper: calibrate bitrate from last measured result
     // Safety factor scales with overshoot: gentle for near-misses, aggressive for big misses
@@ -210,89 +262,76 @@ export async function compressVideoWebCodecs(
     };
 
     // Helper: update tracking after an attempt
-    const track = (res: ArrayBuffer | null, usedBitrate: number, name: string) => {
+    const track = (res: ArrayBuffer | null, usedBitrate: number) => {
       if (!res) return;
-      if (res.byteLength <= targetBytes) return;
-      if (res.byteLength < bestSize) {
-        bestResult = res;
-        bestSize = res.byteLength;
-        bestName = name;
-      }
+      if (res.byteLength <= limit) return;
+      bestSize = Math.min(bestSize, res.byteLength);
       lastBitrate = usedBitrate;
       lastSize = res.byteLength;
     };
 
-    // Strategy 1: Calibrated bitrate, same encoder
-    {
+    // Strategy 1: Calibrated bitrate, same encoder (skipped when it would repeat the first try exactly,
+    // or when the first try was in software already: strategy 2 is that and more)
+    let tries = 1;
+    if (hwAccel === "prefer-hardware" && calibrate(lastBitrate, lastSize) < lastBitrate) {
       watch.onStep?.("again");
       const br = calibrate(lastBitrate, lastSize);
       const res = await attemptConversion(makeInput(), makeOutput(), {
-        videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel, ...sizing,
+        videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel, ...sizing, audioBitrate,
       }, watch);
-      if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
-      track(res, br, outputName);
+      tries++;
+      if (res && res.byteLength <= limit) return { name: outputName, bytes: new Uint8Array(res) };
+      track(res, br);
     }
 
     // Strategy 2: Software encoder + lower audio (64kbps) + subtle fps drop
-    {
+    const fps = await originalFps();
+    const reducedFps = fps > 4 ? Math.round(fps) - 2 : 0; // e.g. 60→58, 30→28
+    const s2Rate = reducedFps > 0 ? Math.min(reducedFps, sizing.frameRate ?? Infinity) : sizing.frameRate;
+    // Skipped when it would be the same encode as the last one (software already, floor bitrate, same sound and rate)
+    const sameAsLast = hwAccel === "prefer-software" && calibrate(lastBitrate, lastSize) >= lastBitrate
+      && (!hasAudio || audioBitrate <= TIGHT_AUDIO_BPS) && s2Rate === sizing.frameRate;
+    if (!sameAsLast) {
       watch.onStep?.("again");
       const br = calibrate(lastBitrate, lastSize);
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio,
-        hwAccel: "prefer-software", audioBitrate: 64000,
+        hwAccel: "prefer-software", audioBitrate: TIGHT_AUDIO_BPS,
         ...sizing,
         ...(reducedFps > 0 ? { frameRate: Math.min(reducedFps, sizing.frameRate ?? Infinity) } : {}),
       }, watch);
-      if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
-      track(res, br, outputName);
+      tries++;
+      if (res && res.byteLength <= limit) return { name: outputName, bytes: new Uint8Array(res) };
+      track(res, br);
     }
 
-    // ── Strategy 3: Re-compress the closest result ──
-    if (bestResult && bestSize < targetBytes * 1.5) {
+    // ── Strategy 3: once more from the source, with a bitrate from the whole target. At most three
+    // encodes here in all: after that FFmpeg's steadier rate control has a better chance than a fourth ──
+    const reCap = calibrate(lastBitrate, lastSize);
+    if (tries < 3 && bestSize < targetBytes * 1.5 && reCap < lastBitrate) {
       watch.onStep?.("again");
-
-      const bestBytes = new Uint8Array(bestResult);
-      const bestExt = (bestName.split(".").pop() ?? "").toLowerCase();
-      const reIsWebM = bestExt === "webm";
-      const reIsMkv = bestExt === "mkv";
-
-      const reInput = new Input({ formats: ALL_FORMATS, source: new BufferSource(bestBytes) });
-      const reDuration = await reInput.computeDuration();
-
-      if (reDuration && reDuration > 0) {
-        const reAudioTrack = await reInput.getPrimaryAudioTrack();
-        const reHasAudio = reAudioTrack !== null;
-        const reVideoCodec = reIsWebM ? "vp9" : videoCodec;
-        const reAudioCodec = reIsWebM ? "opus" : audioCodec;
-
-        const reAudioBits = reHasAudio ? 64000 : 0;
-        const reTotalBitrate = (targetBytes * 0.95 * 8) / reDuration;
-        const reOvershoot = bestSize / targetBytes;
-        const reSafety = reOvershoot > 1.5 ? 0.78 : reOvershoot > 1.2 ? 0.85 : 0.93;
-        const reBitrate = Math.max(Math.floor((reTotalBitrate - reAudioBits) * reSafety), 50000);
-
-        const reOutput = new Output({
-          format: reIsWebM ? new WebMOutputFormat() : reIsMkv ? new MkvOutputFormat() : new Mp4OutputFormat(),
-          target: new BufferTarget(),
-        });
-
-        const res = await attemptConversion(reInput, reOutput, {
-          videoCodec: reVideoCodec, videoBitrate: reBitrate,
-          audioCodec: reAudioCodec, hasAudio: reHasAudio,
-          hwAccel: "prefer-software", audioBitrate: 64000,
-        }, watch);
-
-        if (res && res.byteLength <= targetBytes) {
-          return { name: bestName, bytes: new Uint8Array(res) };
-        }
-      }
+      const reAudioBits = hasAudio ? 64000 : 0;
+      const reTotalBitrate = (targetBytes * 0.95 * 8) / duration;
+      const reOvershoot = bestSize / targetBytes;
+      const reSafety = reOvershoot > 1.5 ? 0.78 : reOvershoot > 1.2 ? 0.85 : 0.93;
+      const reBitrate = Math.min(Math.max(Math.floor((reTotalBitrate - reAudioBits) * reSafety), 50000), calibrate(lastBitrate, lastSize));
+      const res = await attemptConversion(makeInput(), makeOutput(), {
+        videoCodec, videoBitrate: reBitrate, audioCodec, hasAudio,
+        hwAccel: "prefer-software", audioBitrate: TIGHT_AUDIO_BPS,
+        ...sizing,
+        ...(reducedFps > 0 ? { frameRate: Math.min(reducedFps, sizing.frameRate ?? Infinity) } : {}),
+      }, watch);
+      if (res && res.byteLength <= limit) return { name: outputName, bytes: new Uint8Array(res) };
     }
 
     return null; // All strategies exhausted, fall back to ffmpeg
   } catch (e) {
     watch.signal?.throwIfAborted();
+    if (e instanceof CannotFit) throw e;
     console.warn(`WebCodecs compression failed for "${file.name}":`, e);
     return null;
+  } finally {
+    dispose(probe);
   }
 }
 
@@ -316,7 +355,21 @@ async function decodableHwAccel(
   }
 }
 
+/** One encode. The input is always disposed when it ends, however it ends. */
 async function attemptConversion(
+  input: Input,
+  output: Output,
+  opts: ConversionOptions,
+  watch?: CompressionWatch
+): Promise<ArrayBuffer | null> {
+  try {
+    return await runConversion(input, output, opts, watch);
+  } finally {
+    dispose(input);
+  }
+}
+
+async function runConversion(
   input: Input,
   output: Output,
   opts: ConversionOptions,
@@ -325,16 +378,18 @@ async function attemptConversion(
   watch?.signal?.throwIfAborted();
   watch?.onProgress?.(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const videoConfig: any = {
+  const videoConfig: any = opts.copyVideo ? { codec: opts.videoCodec as "avc" } : {
     codec: opts.videoCodec as "avc" | "hevc" | "vp9",
     bitrate: opts.videoBitrate,
     hardwareAcceleration: await decodableHwAccel(input, opts.hwAccel),
     forceTranscode: true,
   };
-  if (opts.frameRate) videoConfig.frameRate = opts.frameRate;
+  if (opts.frameRate && !opts.copyVideo) videoConfig.frameRate = opts.frameRate;
   // H.264 and H.265 can't encode odd dimensions, so round down by a pixel
   const srcTrack = await input.getPrimaryVideoTrack();
-  if (opts.width && opts.height) {
+  if (opts.copyVideo) {
+    // Nothing that would make mediabunny decode the picture
+  } else if (opts.width && opts.height) {
     videoConfig.width = opts.width;
     videoConfig.height = opts.height;
     videoConfig.fit = "fill";
@@ -355,6 +410,8 @@ async function attemptConversion(
   const conversion = await Conversion.init({
     input,
     output,
+    // The main picture and sound only: the bitrate plan counts one of each
+    tracks: "primary",
     video: videoConfig,
     ...(privacy ? { tags: {} } : {}),
     audio: opts.hasAudio
@@ -363,7 +420,8 @@ async function attemptConversion(
   });
 
   // If audio was expected but got discarded, bail out so ffmpeg can handle it
-  if (opts.hasAudio && conversion.discardedTracks.some(t => t.track.isAudioTrack())) {
+  // (judged by what is used: other tracks are left out on purpose)
+  if (opts.hasAudio && !conversion.utilizedTracks.some(t => t.isAudioTrack())) {
     try { input.dispose(); } catch { /* ignore */ }
     return null;
   }
@@ -397,10 +455,29 @@ async function attemptConversion(
   const cancel = () => { void conversion.cancel().catch(() => {}).then(() => input.dispose()); };
   if (watch?.signal?.aborted) { cancel(); watch.signal.throwIfAborted(); }
   watch?.signal?.addEventListener("abort", cancel, { once: true });
+  // A hardware encoder can hang without an error: no progress for this long ends the try, so the next one runs
+  let last = performance.now(), watchdog: ReturnType<typeof setInterval> | undefined;
+  const onProgress = conversion.onProgress;
+  conversion.onProgress = (progress: number, processedTime: number) => { last = performance.now(); onProgress?.(progress, processedTime); };
+  let onAbort: (() => void) | undefined;
   try {
-    await conversion.execute();
+    const run = conversion.execute();
+    run.catch(() => {});
+    await Promise.race([run, new Promise<never>((_, reject) => {
+      watchdog = setInterval(() => {
+        if (performance.now() - last < ENCODE_STALL_MS) return;
+        clearInterval(watchdog);
+        void conversion.cancel().catch(() => {});
+        reject(new Error("encoder stalled"));
+      }, 1000);
+      // Cancelled: stop waiting at once, even if the encoder takes its time to close
+      onAbort = () => reject(watch?.signal?.reason ?? new DOMException("Cancelled", "AbortError"));
+      watch?.signal?.addEventListener("abort", onAbort, { once: true });
+    })]);
   } finally {
+    clearInterval(watchdog);
     watch?.signal?.removeEventListener("abort", cancel);
+    if (onAbort) watch?.signal?.removeEventListener("abort", onAbort);
   }
   watch?.signal?.throwIfAborted();
   return (output.target as BufferTarget).buffer;
@@ -421,13 +498,23 @@ export async function compressVideoVP9(
   if (ext === "webm") return null; // Already WebM, VP9 won't help
 
   if (!await isCodecEncodingSupported("vp9")) return null;
+  const limit = Math.max(targetBytes, watch.maxBytes ?? 0);
 
+  let input: Input | null = null;
   try {
-    const input = new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) });
+    input = new Input({ formats: LOCAL_FORMATS, source: new BufferSource(file.bytes) });
     const duration = await input.computeDuration();
     if (!duration || duration <= 0) return null;
 
     const hasAudio = (await input.getPrimaryAudioTrack()) !== null;
+    const videoTrack = await input.getPrimaryVideoTrack();
+    // The same fit as the earlier tries, so the last resort isn't full size in software
+    const sizing = watch.fit && videoTrack
+      ? fitToBitrate(videoTrack.displayWidth, videoTrack.displayHeight, (await videoTrack.computePacketStats())?.averagePacketRate ?? 0,
+          Math.max((targetBytes * 0.95 * 8) / duration - (hasAudio ? 64000 : 0), 50000))
+      : {};
+    dispose(input);
+    input = null;
     if (hasAudio && !await canEncodeAudio("opus")) return null;
     const audioBits = hasAudio ? 64000 : 0;
     const totalBitrate = (targetBytes * 0.95 * 8) / duration;
@@ -438,28 +525,32 @@ export async function compressVideoVP9(
     // Up to 2 calibrated attempts
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await attemptConversion(
-        new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) }),
+        new Input({ formats: LOCAL_FORMATS, source: new BufferSource(file.bytes) }),
         new Output({ format: new WebMOutputFormat(), target: new BufferTarget() }),
         {
           videoCodec: "vp9", videoBitrate: bitrate, audioCodec: "opus", hasAudio,
-          hwAccel: "prefer-software", audioBitrate: 64000,
+          hwAccel: "prefer-software", audioBitrate: 64000, ...sizing,
         },
         watch,
       );
 
       if (!res) return null;
-      if (res.byteLength <= targetBytes) return { name: vp9Name, bytes: new Uint8Array(res) };
+      if (res.byteLength <= limit) return { name: vp9Name, bytes: new Uint8Array(res) };
 
       // Calibrate for next attempt — scale safety with overshoot
       const vp9Overshoot = res.byteLength / targetBytes;
       const vp9Safety = vp9Overshoot > 1.5 ? 0.78 : vp9Overshoot > 1.2 ? 0.85 : 0.93;
-      bitrate = Math.max(Math.floor(bitrate * (targetBytes / res.byteLength) * vp9Safety), 50000);
+      const next = Math.max(Math.floor(bitrate * (targetBytes / res.byteLength) * vp9Safety), 50000);
+      if (next >= bitrate) break; // at the floor: the same encode again would give the same result
+      bitrate = next;
     }
 
     return null;
   } catch {
     watch.signal?.throwIfAborted();
     return null;
+  } finally {
+    dispose(input);
   }
 }
 
@@ -503,13 +594,16 @@ export async function reencodeVideo(
   }
 
   try {
-    // Probe file once, then dispose to free VideoSamples
-    const probeInput = new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) });
-    const duration = await probeInput.computeDuration();
-    if (!duration || duration <= 0) { probeInput.dispose(); return null; }
-
-    const hasAudio = (await probeInput.getPrimaryAudioTrack()) !== null;
-    probeInput.dispose();
+    // Probe file once, then dispose to free VideoSamples (however the probe ends)
+    const probeInput = new Input({ formats: LOCAL_FORMATS, source: new BufferSource(file.bytes) });
+    let duration = 0, hasAudio = false;
+    try {
+      duration = await probeInput.computeDuration();
+      hasAudio = (await probeInput.getPrimaryAudioTrack()) !== null;
+    } finally {
+      dispose(probeInput);
+    }
+    if (!duration || duration <= 0) return null;
 
     // Match original bitrate (no quality loss)
     const audioBitsEstimate = hasAudio ? (128000 / 8) * duration : 0;
@@ -531,7 +625,7 @@ export async function reencodeVideo(
 
       let input: Input | null = null;
       try {
-        input = new Input({ formats: ALL_FORMATS, source: new BufferSource(file.bytes) });
+        input = new Input({ formats: LOCAL_FORMATS, source: new BufferSource(file.bytes) });
         const fmt = targetFormat === "webm" ? new WebMOutputFormat()
                   : targetFormat === "mkv" ? new MkvOutputFormat()
                   : new Mp4OutputFormat();

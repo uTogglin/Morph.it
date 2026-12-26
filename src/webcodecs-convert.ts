@@ -38,6 +38,8 @@ interface Target {
   copiesVideoOnly?: boolean;
   /** Only for inputs in {@link READABLE}, because other tools read the rest better than FFmpeg */
   onlyReadable?: boolean;
+  /** Must play inline: no copying a codec outside copyVideo, and high bit depth is encoded down rather than refused */
+  playback?: boolean;
 }
 
 /** MIME types of the inputs that {@link INPUT_FORMATS} covers */
@@ -55,9 +57,16 @@ const MOV_TARGET: Target = {
   copyVideo: ["avc"], copyAudio: ["aac", "mp3", ...PCM], video: "avc", audio: "aac",
 };
 
+/**
+ * MP4 that chat apps play inline: only H.264 or AV1 is copied. Anything else, 10-bit HEVC (iPhone HDR)
+ * included, is encoded to 8-bit H.264, because copying would keep the codec that couldn't be played.
+ */
+const PLAYBACK_MP4_TARGET: Target = { ...MP4_TARGET, playback: true };
+
 /** Targets by the `format` name of the output {@link FileFormat}, as FFmpeg's handler lists it. */
 const TARGETS: Record<string, Target> = {
   mp4: MP4_TARGET,
+  "mp4-playback": PLAYBACK_MP4_TARGET,
   m4v: MP4_TARGET,
   mov: MOV_TARGET,
   matroska: {
@@ -145,7 +154,7 @@ async function videoOptions(
     // Few players open the 10-bit, 4:2:2 and 4:4:4 profiles in MP4, but MKV players do
     const isCommonProfile = /^avc[13]\.(42|4d|58|64)/i.test(await track.getCodecParameterString() ?? "");
     copyable &&= isCommonProfile || container instanceof MkvOutputFormat;
-  } else if (highBitDepth && !target.copiesVideoOnly) {
+  } else if (highBitDepth && !target.copiesVideoOnly && !target.playback) {
     // Copying is the only way to keep all colors
     copyable = container.getSupportedVideoCodecs().includes(codec);
   }
@@ -153,7 +162,7 @@ async function videoOptions(
   const isRotated = await track.getRotation() !== 0 || await track.getFlip();
   if (copyable && (!isRotated || container.supportsVideoTransformationMetadata)) return { alpha: "keep" };
 
-  if (highBitDepth) throw new Unsupported("10-bit or HDR video");
+  if (highBitDepth && !target.playback) throw new Unsupported("10-bit or HDR video");
   if (target.copiesVideoOnly) throw new Unsupported(`${codec} video needs re-encoding`);
 
   // Encode at the display size. Pixels that are all but square stay as they are.
@@ -184,7 +193,8 @@ async function videoOptions(
   // Plenty of room under a size limit: spend it on a finer encode, so the copy is as close to the source as possible
   if (budgetBytes && budgetBytes > 0) {
     const duration = await track.computeDuration();
-    const room = duration > 0 ? Math.floor(budgetBytes * 8 * 0.92 / duration) - 192_000 : 0;
+    // Never below 200 kb/s, so a long video at a small limit keeps a cap instead of losing it
+    const room = duration > 0 ? Math.max(Math.floor(budgetBytes * 8 * 0.92 / duration) - 192_000, 200_000) : 0;
     if (room >= averageBitrate * 2) {
       quantizer = 17;
       bitrate = Math.min(Math.max(Math.round(averageBitrate * 3), 200_000), room);
@@ -193,7 +203,8 @@ async function videoOptions(
     }
   }
   // Constant quality, like FFmpeg's default. H.264 encoders without it aim for a bitrate instead.
-  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality({ quantizer, bitrate });
+  // With a size limit the bitrate is a real cap: a quantizer alone (which encoders prefer when they have one) has none
+  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality(budgetBytes && budgetBytes > 0 ? { bitrate } : { quantizer, bitrate });
   if (!await canEncodeVideo(target.video, { width, height, quality, hardwareAcceleration })) throw new Unsupported("video encoder missing", true);
 
   return {
@@ -375,7 +386,8 @@ async function tryConversion(
       video: track => !target.video || track.id !== mainVideo?.id
         ? { discard: true }
         : videoOptions(track, target, container, hardwareAcceleration, settings, budgetBytes),
-      audio: track => audioOptions(track, target, settings),
+      // A playback copy keeps the main sound only (what players play); the size plan counts that one
+      audio: track => target.playback && track.id !== mainAudio?.id ? { discard: true } : audioOptions(track, target, settings),
       // Audio often starts a few milliseconds early (encoder delay), which some containers can't store
       copy: { mode: copiesSound ? "forced" : "preferred", shiftTolerance: 0.1 },
       ...(end ? { trim: { end } } : {}),
@@ -406,8 +418,11 @@ async function tryConversion(
   };
 
   try {
+    const work = convert();
+    // The watchdog may win the race; the conversion's own failure after that is expected
+    work.catch(() => {});
     const bytes = await Promise.race([
-      convert(),
+      work,
       new Promise<never>((_, reject) => {
         // Counts ticks instead of reading the clock, so that a sleeping computer isn't a stall
         watchdog = setInterval(() => {

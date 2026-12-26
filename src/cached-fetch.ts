@@ -32,24 +32,52 @@ export { getCachePref };
  * If the user opted in → check cache first, store on miss.
  * If the user opted out (or hasn't decided yet) → plain fetch.
  */
+/**
+ * This site's own copies have no version in their name, and a cached entry is never checked again: they are
+ * stored under a key with the package version, so a deploy with a new encoder never meets an old WASM.
+ * Keep in step with package.json (as the CDN URLs in cdn.ts are).
+ */
+const OWN_ASSET_VERSIONS: Record<string, string> = {
+  "/wasm/ffmpeg-core.js": "0.13.0",
+  "/wasm/ffmpeg-core.wasm": "0.13.0",
+  "/wasm/magick.wasm": "0.0.47",
+};
+
+function cacheKeyOf(url: string): string {
+  try {
+    const parsed = new URL(url, location.href);
+    const version = parsed.origin === location.origin ? OWN_ASSET_VERSIONS[parsed.pathname] : undefined;
+    return version ? `${parsed.origin}${parsed.pathname}?v=${version}` : url;
+  } catch {
+    return url;
+  }
+}
+
 export async function cachedFetch(url: string): Promise<Response> {
   if (getCachePref() !== "yes") return fetch(url);
+  const key = cacheKeyOf(url);
+  let cache: Cache;
   try {
-    const cache = await caches.open(ASSET_CACHE_NAME);
-    const cached = await cache.match(url);
+    cache = await caches.open(ASSET_CACHE_NAME);
+    const cached = await cache.match(key);
     if (cached) {
       console.log(`[Cache] Hit: ${url}`);
       return cached;
     }
-    const response = await fetch(url);
-    if (response.ok) {
-      await cache.put(url, response.clone());
-      console.log(`[Cache] Stored: ${url}`);
-    }
-    return response;
   } catch {
     return fetch(url);
   }
+  const response = await fetch(url);
+  if (response.ok) {
+    // A full or refused cache only means it is downloaded again next time, not now
+    try {
+      await cache.put(key, response.clone());
+      console.log(`[Cache] Stored: ${url}`);
+    } catch (e) {
+      console.warn(`[Cache] Could not store ${url}:`, e);
+    }
+  }
+  return response;
 }
 
 /**

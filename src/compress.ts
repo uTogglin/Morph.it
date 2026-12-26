@@ -1,6 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { fitToBitrate } from "./fit-size.ts";
+import { fitToBitrate, CannotFit, canFit, audioFor } from "./fit-size.ts";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload, cdnFetch } from "./cdn.ts";
 import { cachedFetch, getCachePref } from "./cached-fetch.ts";
@@ -22,7 +22,27 @@ export interface CompressionWatch {
   onStep?(step: CompressionStep): void;
   /** Lower the resolution and frame rate when the size limit is too tight to keep them sharp */
   fit?: boolean;
+  /** Write video as MP4 whatever it came in (for apps that only play MP4 inline) */
+  container?: "mp4";
+  /** Called whenever the encoder shows any sign of work (also when it gives no progress), so it isn't taken for stuck */
+  onActivity?(): void;
+  /**
+   * The size that is still acceptable, when it is above the size aimed for (e.g. a hard upload limit with the
+   * target a little under it). A result between the two is kept rather than encoded again.
+   */
+  maxBytes?: number;
 }
+
+/** The largest result that is kept: the target, or the caller's hard limit when that is higher */
+export const ceilingOf = (targetBytes: number, watch: CompressionWatch) =>
+  targetBytes > 0 ? Math.max(targetBytes, watch.maxBytes ?? 0) : 0;
+
+/** FFmpeg runs in 32-bit WebAssembly: past this it would run out of memory partway, so it isn't tried */
+export const FFMPEG_MAX_INPUT = 512 * 1024 * 1024;
+/** No progress (or, without progress, no output at all) from an encoder for this long means it hangs */
+const STALL_MS = 90_000;
+/** Getting FFmpeg's 34 MB core and starting it: longer than this means the network or the worker is stuck */
+const LOAD_MS = 180_000;
 
 /** Coerce FFmpeg readFile result to Uint8Array without unnecessary copies */
 function ensureUint8Array(data: Uint8Array | string): Uint8Array {
@@ -35,7 +55,18 @@ function privacyArgs(): string[] {
 }
 
 /** Let the page react and draw. A timer, because animation frames stop in a tab that is in the background. */
-const yieldToBrowser = () => new Promise<void>(r => setTimeout(r, 20));
+const yieldToBrowser = () => new Promise<void>(r => setTimeout(r, 0));
+
+/** The promise, or a rejection as soon as the signal is aborted (for work that can't be stopped, like a download) */
+function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Cancelled", "AbortError"));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
 
 // ── FFmpeg ──
 
@@ -45,16 +76,47 @@ class Engine {
   /** The input being processed, so it can be restored after a crash wipes FFmpeg's files */
   private input: { name: string; bytes: Uint8Array } | null = null;
   watch: CompressionWatch = {};
+  /** Set when a job failed or held a big file: this worker is ended afterwards instead of kept */
+  spent = false;
+  /** Whether the current job used FFmpeg at all (one that didn't can't have left anything in it) */
+  used = false;
 
   private async get(): Promise<FFmpeg> {
     this.watch.signal?.throwIfAborted();
+    this.used = true;
     // Not loaded: first use, a failed download, or a crash that killed the worker
     if (!this.ff.loaded) {
       this.watch.onStep?.("loading");
       this.watch.onProgress?.(null);
-      const coreURL = await cdnUrlPreload("ffmpegCore");
-      this.watch.signal?.throwIfAborted();
-      await this.ff.load(await ffmpegUrls(coreURL));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // Set when this attempt was given up (timed out or cancelled): it must not start a worker afterwards
+      let abandoned = false;
+      const signal = this.watch.signal;
+      const load = (async () => {
+        const coreURL = await cdnUrlPreload("ffmpegCore");
+        const urls = await ffmpegUrls(coreURL);
+        // Given up while the core was on its way: don't start a worker no one waits for
+        if (abandoned) throw new Error("abandoned");
+        await this.ff.load(urls);
+      })();
+      load.catch(() => {});
+      try {
+        await abortable(Promise.race([load, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            this.spent = true;
+            // A download that hangs is let go, so the next load starts afresh
+            cachedCore = null;
+            reject(new Error("FFmpeg took too long to load"));
+          }, LOAD_MS);
+        })]), signal);
+      } catch (e) {
+        abandoned = true;
+        this.ff.terminate();
+        throw e;
+      } finally {
+        clearTimeout(timer);
+      }
+      this.watch.onStep?.("encoding");
     }
     return this.ff;
   }
@@ -67,6 +129,9 @@ class Engine {
 
   /** Copy a file into FFmpeg. By default writeFile() moves the bytes, leaving the original empty. */
   async write(name: string, bytes: Uint8Array): Promise<void> {
+    if (bytes.length > FFMPEG_MAX_INPUT) throw new Error("too large for FFmpeg on this device");
+    // WebAssembly memory never shrinks: a worker that held a big file gives it back by ending
+    if (bytes.length > 64 * 1024 * 1024) this.spent = true;
     const ff = await this.get();
     this.input = { name, bytes };
     await ff.writeFile(name, bytes, { transfer: false });
@@ -78,7 +143,8 @@ class Engine {
 
   async remove(...names: string[]): Promise<void> {
     for (const name of names) if (this.ff.loaded) await this.ff.deleteFile(name).catch(() => {});
-    this.input = null;
+    // Still needed for crash recovery unless it is the input that went
+    if (this.input && names.includes(this.input.name)) this.input = null;
   }
 
   async exec(args: string[]): Promise<void> {
@@ -87,14 +153,41 @@ class Engine {
     };
     const ff = await this.get();
     try {
-      checkExit(await ff.exec(args));
+      checkExit(await this.guarded(ff, args));
     } catch (e) {
       this.watch.signal?.throwIfAborted();
       if (!isCrash(e)) throw e;
       const input = this.input;
       ff.terminate();
       if (input) await this.write(input.name, input.bytes);
-      checkExit(await (await this.get()).exec(args));
+      checkExit(await this.guarded(await this.get(), args));
+    }
+  }
+
+  /**
+   * One FFmpeg run that can't hang: FFmpeg writes a status line every half second while it works, so
+   * {@link STALL_MS} without a line means it is stuck, and the worker is ended.
+   */
+  private async guarded(ff: FFmpeg, args: string[]): Promise<number | void> {
+    let last = performance.now(), watchdog: ReturnType<typeof setInterval> | undefined;
+    const onLog = () => { last = performance.now(); this.watch.onActivity?.(); };
+    ff.on("log", onLog);
+    try {
+      const run = ff.exec(args);
+      // When the watchdog wins, the run's own failure that follows is expected
+      run.catch(() => {});
+      return await Promise.race([run, new Promise<never>((_, reject) => {
+        watchdog = setInterval(() => {
+          if (performance.now() - last < STALL_MS) return;
+          clearInterval(watchdog);
+          this.spent = true;
+          ff.terminate();
+          reject(new Error("FFmpeg stopped responding"));
+        }, 1000);
+      })]);
+    } finally {
+      clearInterval(watchdog);
+      ff.off("log", onLog);
     }
   }
 
@@ -114,13 +207,20 @@ class Engine {
     return log;
   }
 
-  /** Runs FFmpeg and reports its progress. Fails when nothing has moved after `stallTimeout` ms. */
+  /**
+   * Runs FFmpeg and reports its progress. Fails when nothing has moved after `stallTimeout` ms at the
+   * start, or when progress stops for {@link STALL_MS} at any point (the worker is then ended).
+   */
   async execWithProgress(args: string[], duration: number, stallTimeout = -1): Promise<void> {
     const ff = await this.get();
-    let moved = false, stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let moved = false, last = performance.now(), watchdog: ReturnType<typeof setInterval> | undefined;
+    // Only real advance counts: the same value said again doesn't keep a stuck encode alive
+    let furthest = 0, furthestTime = 0;
     const report = (part: number) => {
-      if (!(part > 0)) return;
+      if (!(part > furthest)) return;
+      furthest = part;
       moved = true;
+      last = performance.now();
       this.watch.onProgress?.(Math.min(part, .99));
     };
     this.watch.onProgress?.(0);
@@ -128,18 +228,28 @@ class Engine {
     // Also parse time= from the log as fallback (some FFmpeg builds)
     const onLog = (e: LogEvent) => {
       const seconds = parseTime(e.message.match(/time=\s*(\d+):(\d+):(\d+)\.(\d+)/));
-      if (seconds > 0) moved = true;
+      if (seconds > furthestTime) { furthestTime = seconds; moved = true; last = performance.now(); }
       if (duration > 0) report(seconds / duration);
     };
     ff.on("progress", onProgress);
     ff.on("log", onLog);
     try {
       const run = this.exec(args);
-      await (stallTimeout > 0 ? Promise.race([run, new Promise<never>((_, reject) => {
-        stallTimer = setTimeout(() => { if (!moved) reject(new Error("FFmpeg stall timeout")); }, stallTimeout);
-      })]) : run);
+      // When the watchdog wins, the run's own failure that follows is expected
+      run.catch(() => {});
+      await Promise.race([run, new Promise<never>((_, reject) => {
+        watchdog = setInterval(() => {
+          const idle = performance.now() - last;
+          if ((!moved && stallTimeout > 0 && idle > stallTimeout) || idle > STALL_MS) {
+            clearInterval(watchdog);
+            this.spent = true;
+            this.ff.terminate();
+            reject(new Error("FFmpeg stall timeout"));
+          }
+        }, 1000);
+      })]);
     } finally {
-      clearTimeout(stallTimer);
+      clearInterval(watchdog);
       ff.off("progress", onProgress);
       ff.off("log", onLog);
     }
@@ -159,10 +269,16 @@ async function ffmpegUrls(coreURL: string): Promise<{ coreURL: string; wasmURL?:
     const blobUrl = async (url: string, type: string) => {
       const response = await cachedFetch(url);
       if (!response.ok) throw new Error(`${url}: ${response.status}`);
-      return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+      // A Blob straight from the response, without a copy through JavaScript memory
+      const blob = await response.blob();
+      return URL.createObjectURL(blob.type === type ? blob : blob.slice(0, blob.size, type));
     };
-    const [core, wasm] = await Promise.all([blobUrl(js, "text/javascript"), blobUrl(js.replace(/\.js$/, ".wasm"), "application/wasm")]);
-    return { coreURL: core, wasmURL: wasm };
+    const parts = await Promise.allSettled([blobUrl(js, "text/javascript"), blobUrl(js.replace(/\.js$/, ".wasm"), "application/wasm")]);
+    const [core, wasm] = parts;
+    if (core.status === "fulfilled" && wasm.status === "fulfilled") return { coreURL: core.value, wasmURL: wasm.value };
+    // One half alone is no use: give its memory back (the WASM is 34 MB)
+    for (const part of parts) if (part.status === "fulfilled") URL.revokeObjectURL(part.value);
+    throw (core.status === "rejected" ? core.reason : (wasm as PromiseRejectedResult).reason);
   })();
   try {
     return await cachedCore;
@@ -187,14 +303,21 @@ async function withEngine<T>(watch: CompressionWatch, job: (engine: Engine) => P
   watch.signal?.throwIfAborted();
   const engine = idle.pop() ?? new Engine();
   engine.watch = watch;
+  engine.used = false;
   const stop = () => engine.stop();
   watch.signal?.addEventListener("abort", stop, { once: true });
+  let clean = false;
   try {
-    return await job(engine);
+    const result = await job(engine);
+    clean = true;
+    return result;
   } finally {
     watch.signal?.removeEventListener("abort", stop);
     engine.watch = {};
-    if (watch.signal?.aborted || idle.length) engine.stop();
+    // A job that failed may have left its files in FFmpeg, and one that held a big file keeps its memory:
+    // either way the next job gets a fresh worker
+    // (a job that never touched FFmpeg leaves a warm worker as it found it)
+    if ((!clean && engine.used) || engine.spent || (watch.signal?.aborted && engine.used) || idle.length) engine.stop();
     else idle.push(engine);
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => { for (const e of idle.splice(0)) e.stop(); }, IDLE_MS);
@@ -205,7 +328,7 @@ async function withEngine<T>(watch: CompressionWatch, job: (engine: Engine) => P
 
 let magickReady: Promise<void> | null = null;
 
-async function ensureMagick(): Promise<void> {
+async function ensureMagick(signal?: AbortSignal): Promise<void> {
   if (!magickReady) {
     magickReady = (async () => {
       const { initializeImageMagick } = await import("@imagemagick/magick-wasm");
@@ -214,13 +337,49 @@ async function ensureMagick(): Promise<void> {
       await initializeImageMagick(wasmBytes);
     })();
   }
-  await magickReady;
+  const ready = magickReady;
+  try {
+    // Cancelling stops the wait at once; the download itself goes on and is used next time
+    await abortable(ready, signal);
+  } catch (e) {
+    signal?.throwIfAborted();
+    // A failed download shouldn't break pictures until the page reloads: the next one tries again
+    if (magickReady === ready) magickReady = null;
+    throw e;
+  }
+}
+
+/** Whether a WebP, PNG (APNG) or AVIF holds an animation, which ImageMagick would cut down to its first frame */
+function isAnimated(bytes: Uint8Array, ext: string): boolean {
+  const tag = (at: number) => String.fromCharCode(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
+  if (ext === "webp") return tag(12) === "VP8X" && (bytes[20] & 0x02) !== 0;
+  if (ext === "png") {
+    // acTL comes before the first IDAT in an animated PNG
+    for (let at = 8; at + 8 <= bytes.length;) {
+      const type = tag(at + 4);
+      if (type === "acTL") return true;
+      if (type === "IDAT") return false;
+      at += 12 + (((bytes[at] << 24) >>> 0) + (bytes[at + 1] << 16) + (bytes[at + 2] << 8) + bytes[at + 3]);
+    }
+    return false;
+  }
+  if (ext === "avif") return tag(4) === "ftyp" && tag(8) === "avis";
+  return false;
 }
 
 // ── File type detection ──
 
+/** Containers WebCodecs reads here (see LOCAL_FORMATS): their size isn't bound by FFmpeg's memory */
+const WEBCODECS_EXTS = new Set(["mp4", "m4v", "mov", "mkv", "webm", "ts"]);
+
+/** Whether this file can be processed here at all, from its size and name alone (before reading it into memory) */
+export function withinMemory(name: string, size: number): boolean {
+  if (size <= FFMPEG_MAX_INPUT) return true;
+  return getMediaType(name) === "video" && WEBCODECS_EXTS.has(getExt(name));
+}
+
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif", "avif", "ico", "heif", "heic"]);
-const VIDEO_EXTS = new Set(["mp4", "webm", "avi", "mov", "mkv", "flv", "wmv", "ogv", "m4v", "3gp", "ts", "mts", "hevc", "h265"]);
+const VIDEO_EXTS = new Set(["mp4", "webm", "avi", "mov", "qt", "mkv", "flv", "f4v", "wmv", "asf", "ogv", "m4v", "3gp", "3g2", "ts", "mts", "m2ts", "mpg", "mpeg", "vob", "rm", "rmvb", "hevc", "h265"]);
 const AUDIO_EXTS = new Set(["mp3", "ogg", "wav", "flac", "aac", "wma", "m4a", "opus", "oga", "weba"]);
 
 function getExt(name: string): string {
@@ -247,243 +406,208 @@ const parseDuration = (log: string) => parseTime(log.match(/Duration:\s*(\d+):(\
 
 // ── Image compression ──
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MagickImg = any;
+
+/**
+ * Encodes a picture that is decoded already until it fits `limit`: the highest quality that fits, else a
+ * smaller picture. Null when nothing fits. Every try encodes from the same decoded picture.
+ */
+async function fitDecoded(img: MagickImg, fmt: unknown, limit: number, step: () => Promise<void>, prepare?: (pic: MagickImg) => void): Promise<Uint8Array | null> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const write = (pic: any, quality: number) => { pic.quality = quality; prepare?.(pic); return pic.write(fmt, (out: any) => new Uint8Array(out)) as Uint8Array; };
+  const encodeAt = (quality: number, resize?: { w: number; h: number }): Uint8Array =>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    resize ? img.clone((copy: any) => { copy.resize(resize.w, resize.h); return write(copy, quality); }) : write(img, quality);
+  const tryAt = async (quality: number, resize?: { w: number; h: number }) => {
+    await step();
+    const out = encodeAt(quality, resize);
+    return out.length <= limit ? out : null;
+  };
+
+  try {
+    // Quality: halfway first; when that is too big, the floor at once, so a hopeless search costs one more encode
+    let lo = 5, hi = 95, best: Uint8Array | null = null;
+    const middle = await tryAt(50);
+    if (middle) { best = middle; lo = 51; }
+    else {
+      best = await tryAt(5);
+      lo = 6; hi = 49;
+    }
+    if (best) {
+      // Within 3 quality points is as good as exact, and saves the last encodes
+      for (let i = 0; i < 6 && hi - lo >= 3; i++) {
+        const mid = Math.round((lo + hi) / 2);
+        const out = await tryAt(mid);
+        if (out) { best = out; lo = mid + 1; } else hi = mid - 1;
+      }
+      return best;
+    }
+
+    // Quality alone isn't enough: a smaller picture at quality 70
+    const w = img.width as number, h = img.height as number;
+    let small = 0.1, large = 1.0, found: Uint8Array | null = null;
+    for (let i = 0; i < 6; i++) {
+      const scale = (small + large) / 2;
+      const out = await tryAt(70, { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) });
+      if (out) { found = out; small = scale; } else large = scale;
+    }
+    return found;
+  } catch (e) {
+    console.warn("[compress] picture encode failed:", e);
+    return null;
+  }
+}
+
 async function compressImage(engine: Engine, file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
   const ext = getExt(file.name);
+  const limit = ceilingOf(targetBytes, engine.watch);
   // ImageMagick.read() only sees the first frame, which would drop the animation
   if (ext === "gif") return compressGif(engine, file, targetBytes);
+  if (isAnimated(file.bytes, ext)) {
+    console.warn(`"${file.name}" is animated; kept as it is rather than cut to one frame`);
+    return file;
+  }
+  // Icons are tiny by nature: nothing here would help
+  if (ext === "ico") return file;
 
-  await ensureMagick();
+  await ensureMagick(engine.watch.signal);
+  engine.watch.signal?.throwIfAborted();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
 
   const baseName = file.name.replace(/\.[^.]+$/, "");
   const losslessFormats = new Set(["png", "bmp", "tiff", "tif"]);
-  const qualityFormats = new Set(["jpg", "jpeg", "webp", "avif", "heif", "heic"]);
-
-  const extToFmt: Record<string, typeof MagickFormat[keyof typeof MagickFormat]> = {
-    png: MagickFormat.Png, jpg: MagickFormat.Jpeg, jpeg: MagickFormat.Jpeg,
-    webp: MagickFormat.WebP, gif: MagickFormat.Gif, bmp: MagickFormat.Bmp,
-    tiff: MagickFormat.Tiff, tif: MagickFormat.Tiff, ico: MagickFormat.Ico,
-    avif: MagickFormat.Avif,
+  // HEIC can be read but not written here: it becomes a JPG
+  const lossy: Record<string, [unknown, string]> = {
+    jpg: [MagickFormat.Jpeg, "jpg"], jpeg: [MagickFormat.Jpeg, "jpeg"], webp: [MagickFormat.WebP, "webp"],
+    avif: [MagickFormat.Avif, "avif"], heic: [MagickFormat.Jpeg, "jpg"], heif: [MagickFormat.Jpeg, "jpg"],
   };
 
-  const updateProgress = async (step: number, total: number) => {
+  let tries = 0;
+  const step = async () => {
     engine.watch.signal?.throwIfAborted();
-    engine.watch.onProgress?.(step / total);
+    engine.watch.onProgress?.(Math.min(++tries / 14, .99));
     await yieldToBrowser();
   };
 
-  // Helper: encode image at given quality
+  // The picture is decoded once, turned upright and stripped, and every try encodes from that
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const encodeAt = (quality: number, fmt: any, resize?: { w: number; h: number }): Uint8Array => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return ImageMagick.read(file.bytes as any, (img: any) => {
-      img.strip();
-      if (resize) img.resize(resize.w, resize.h);
-      img.quality = quality;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      return img.write(fmt, (out: any) => new Uint8Array(out));
-    });
-  };
+  return ImageMagick.read(file.bytes as any, async (img: MagickImg): Promise<FileData> => {
+    img.autoOrient();
+    // Everything private goes, but the colour profile stays: without it a Display P3 photo shows wrong colours
+    const icc = img.getProfile("icc");
+    img.strip();
+    if (icc) img.setProfile(icc);
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const getDims = (): { w: number; h: number } => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return ImageMagick.read(file.bytes as any, (img: any) => ({
-      w: img.width as number, h: img.height as number,
-    }));
-  };
-
-  // Lossless attempt (auto mode): strip metadata and re-export
-  if (mode === "auto") {
-    const fmt = extToFmt[ext] ?? MagickFormat.Png;
-    try {
-      const optimized = encodeAt(100, fmt);
-      if (optimized && optimized.length <= targetBytes) {
-        return { name: file.name, bytes: optimized };
-      }
-    } catch { /* fall through */ }
-  }
-
-  // Lossy: binary search on quality for formats that support it
-  if (qualityFormats.has(ext)) {
-    const fmt = extToFmt[ext]!;
-    let lo = 5, hi = 95;
-    let bestBytes: Uint8Array = file.bytes;
-    let found = false;
-
-    for (let i = 0; i < 8; i++) {
-      await updateProgress(i + 1, 8);
-      const mid = Math.round((lo + hi) / 2);
+    // Lossless first (auto mode): a PNG of a BMP or TIFF is often far smaller and loses nothing
+    if (mode === "auto" && losslessFormats.has(ext)) {
       try {
-        const result = encodeAt(mid, fmt);
-        if (result.length <= targetBytes) {
-          bestBytes = result;
-          found = true;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      } catch { break; }
+        await step();
+        img.quality = 100;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const png = img.write(MagickFormat.Png, (out: any) => new Uint8Array(out)) as Uint8Array;
+        if (png.length <= limit) return { name: ext === "png" ? file.name : baseName + ".png", bytes: png };
+      } catch { /* fall through */ }
     }
 
-    if (found) return { name: file.name, bytes: bestBytes };
-
-    // Quality alone wasn't enough — resize + quality
-    const dims = getDims();
-    return await resizeToFit(file, targetBytes, ext, fmt, dims, encodeAt, updateProgress);
-  }
-
-  // Lossless format (PNG/BMP/TIFF) that's still too big → convert to WebP lossy
-  if (losslessFormats.has(ext)) {
-    let lo = 5, hi = 95;
-    let bestBytes: Uint8Array | null = null;
-
-    for (let i = 0; i < 8; i++) {
-      await updateProgress(i + 1, 8);
-      const mid = Math.round((lo + hi) / 2);
-      try {
-        const result = encodeAt(mid, MagickFormat.WebP);
-        if (result.length <= targetBytes) {
-          bestBytes = result;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      } catch { break; }
+    const [fmt, outExt] = lossy[ext] ?? (losslessFormats.has(ext) ? [MagickFormat.WebP, "webp"] : [null, ""]);
+    if (!fmt) return file;
+    const bytes = await fitDecoded(img, fmt, limit, step);
+    if (!bytes) {
+      console.warn(`Could not compress "${file.name}" to target size.`);
+      return file;
     }
-
-    if (bestBytes) return { name: baseName + ".webp", bytes: bestBytes };
-
-    // Resize too
-    const dims = getDims();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const resized = await resizeToFit(file, targetBytes, "webp", MagickFormat.WebP, dims, encodeAt);
-    return { name: baseName + ".webp", bytes: resized.bytes };
-  }
-
-  return file;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function resizeToFit(
-  file: FileData, targetBytes: number, outExt: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  outFmt: any, dims: { w: number; h: number },
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  encodeAt: (quality: number, fmt: any, resize?: { w: number; h: number }) => Uint8Array,
-  progressFn?: (step: number, total: number) => Promise<void> | void
-): Promise<FileData> {
-  const baseName = file.name.replace(/\.[^.]+$/, "");
-  let lo = 0.1, hi = 1.0;
-  let bestBytes: Uint8Array = file.bytes;
-  let found = false;
-
-  for (let i = 0; i < 6; i++) {
-    if (progressFn) await progressFn(i + 1, 6);
-    const scale = (lo + hi) / 2;
-    const w = Math.round(dims.w * scale);
-    const h = Math.round(dims.h * scale);
-
-    try {
-      const result = encodeAt(70, outFmt, { w, h });
-      if (result.length <= targetBytes) {
-        bestBytes = result;
-        found = true;
-        lo = scale;
-      } else {
-        hi = scale;
-      }
-    } catch { break; }
-  }
-
-  if (!found) {
-    console.warn(`Could not compress "${file.name}" to target size.`);
-  }
-
-  return { name: baseName + "." + outExt, bytes: bestBytes };
+    return { name: outExt === ext ? file.name : `${baseName}.${outExt}`, bytes };
+  });
 }
 
 async function compressGif(engine: Engine, file: FileData, targetBytes: number, quality: CompressQuality = "balanced"): Promise<FileData> {
   const inputName = "compress_input.gif";
   const outputName = "compress_output.gif";
+  const paletteName = "gif_palette.png";
+  const limit = ceilingOf(targetBytes, engine.watch);
+
+  /** One encode. The palette in a pass of its own: in one filter graph every decoded frame waits in memory for it. */
+  const encode = async (filters: string, colors: number) => {
+    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-vf", `${filters},palettegen=max_colors=${colors}`, paletteName]);
+    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-i", paletteName, "-lavfi", `${filters}[x];[x][1:v]paletteuse`, ...privacyArgs(), outputName]);
+    return engine.read(outputName);
+  };
 
   await engine.write(inputName, file.bytes);
-
-  // No target size: one pass with the preset's settings
-  if (targetBytes === 0) {
-    const { fps, colors, scale } = QUALITY_PRESETS[quality].gif;
-    const vf = `fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=${colors}[p];[s1][p]paletteuse`;
-    await engine.execWithProgress(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName], 0);
-    const bytes = await engine.read(outputName);
-    await engine.remove(inputName, outputName);
-    return { name: file.name, bytes };
-  }
-
-  const fpsOptions = [15, 10, 8];
-  let bestBytes: Uint8Array | null = null;
-  let totalAttempts = 0;
-  const maxAttempts = fpsOptions.length * 4; // rough estimate for progress
-
-  async function tryEncode(fps: number, scale: number): Promise<Uint8Array | null> {
-    totalAttempts++;
-    engine.watch.onProgress?.(Math.min((totalAttempts - 1) / maxAttempts, .99));
-    const vf = scale < 1
-      ? `fps=${fps},scale=iw*${scale}:ih*${scale}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse`
-      : `fps=${fps},split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse`;
-    try {
-      await engine.exec(["-hide_banner", "-y", "-i", inputName, "-vf", vf, ...privacyArgs(), outputName]);
-      return await engine.read(outputName);
-    } catch {
-      engine.watch.signal?.throwIfAborted();
-      return null;
+  try {
+    // No target size: one pass with the preset's settings
+    if (targetBytes === 0) {
+      const { fps, colors, scale } = QUALITY_PRESETS[quality].gif;
+      engine.watch.onProgress?.(null);
+      return { name: file.name, bytes: await encode(`fps='min(${fps},source_fps)',scale=iw*${scale}:-1:flags=lanczos`, colors) };
     }
-  }
 
-  // For each fps tier, binary-search the scale factor (most impactful parameter)
-  for (const fps of fpsOptions) {
-    let lo = 0.25, hi = 1.0;
+    const fpsOptions = [15, 10, 8];
+    let bestBytes: Uint8Array | null = null;
+    let totalAttempts = 0;
+    const maxAttempts = fpsOptions.length * 4; // rough estimate for progress
 
-    // Quick check: does full scale already fit?
-    const fullScaleBytes = await tryEncode(fps, 1.0);
-    if (fullScaleBytes) {
-      bestBytes = fullScaleBytes;
-      if (fullScaleBytes.length <= targetBytes) {
-        await engine.remove(inputName, outputName);
-        return { name: file.name, bytes: fullScaleBytes };
+    const tryEncode = async (fps: number, scale: number): Promise<Uint8Array | null> => {
+      totalAttempts++;
+      engine.watch.onProgress?.(Math.min((totalAttempts - 1) / maxAttempts, .99));
+      // Never more frames than the GIF has
+      const filters = `fps='min(${fps},source_fps)'${scale < 1 ? `,scale=iw*${scale}:ih*${scale}:flags=lanczos` : ""}`;
+      try {
+        return await encode(filters, 128);
+      } catch {
+        engine.watch.signal?.throwIfAborted();
+        return null;
       }
-    }
+    };
 
-    // Quick check: does minimum scale fit?
-    const minScaleBytes = await tryEncode(fps, lo);
-    if (minScaleBytes) {
-      if (minScaleBytes.length <= targetBytes) {
-        bestBytes = minScaleBytes;
-        // Binary search for the largest scale that still fits
-        for (let step = 0; step < 3; step++) {
-          const mid = (lo + hi) / 2;
-          const midBytes = await tryEncode(fps, mid);
-          if (midBytes && midBytes.length <= targetBytes) {
-            bestBytes = midBytes;
-            lo = mid;
-          } else {
-            hi = mid;
+    let minFailed = false;
+    // For each fps tier, binary-search the scale factor (most impactful parameter)
+    for (const fps of fpsOptions) {
+      let lo = 0.25, hi = 1.0;
+
+      // Quick check: does full scale already fit?
+      const fullScaleBytes = minFailed ? null : await tryEncode(fps, 1.0);
+      if (fullScaleBytes) {
+        if (!bestBytes || fullScaleBytes.length < bestBytes.length) bestBytes = fullScaleBytes;
+        if (fullScaleBytes.length <= limit) return { name: file.name, bytes: fullScaleBytes };
+      }
+
+      // Quick check: does minimum scale fit?
+      const minScaleBytes = await tryEncode(fps, lo);
+      if (minScaleBytes) {
+        if (minScaleBytes.length <= limit) {
+          bestBytes = minScaleBytes;
+          // Binary search for the largest scale that still fits
+          for (let step = 0; step < 3; step++) {
+            const mid = (lo + hi) / 2;
+            const midBytes = await tryEncode(fps, mid);
+            if (midBytes && midBytes.length <= limit) {
+              bestBytes = midBytes;
+              lo = mid;
+            } else {
+              hi = mid;
+            }
           }
+          return { name: file.name, bytes: bestBytes };
         }
-        await engine.remove(inputName, outputName);
-        return { name: file.name, bytes: bestBytes };
+        if (!bestBytes || minScaleBytes.length < bestBytes.length) bestBytes = minScaleBytes;
+        // Full size can't fit at a lower frame rate if a quarter size didn't fit at this one
+        minFailed = true;
       }
-      bestBytes = minScaleBytes;
+      // This fps tier can't hit target even at min scale — try lower fps
     }
-    // This fps tier can't hit target even at min scale — try lower fps
-  }
 
-  // Return best effort
-  await engine.remove(inputName, outputName);
-  if (bestBytes) {
-    console.warn(`Could not compress GIF "${file.name}" to target size.`);
-    return { name: file.name, bytes: bestBytes };
+    // Return best effort
+    if (bestBytes) {
+      console.warn(`Could not compress GIF "${file.name}" to target size.`);
+      return { name: file.name, bytes: bestBytes };
+    }
+    throw new Error("GIF could not be encoded");
+  } finally {
+    // Every way out leaves the reused worker empty
+    await engine.remove(inputName, outputName, paletteName);
   }
-  throw new Error("GIF could not be encoded");
 }
 
 // ── Video compression ──
@@ -508,6 +632,7 @@ async function compressVideo(
   audioBitrate = 96000
 ): Promise<FileData> {
   const { watch } = engine;
+  const limit = ceilingOf(targetBytes, watch);
   // ── WebCodecs fast path (hardware-accelerated) ──
   const webCodecs = await loadWebCodecs();
   if (webCodecs) {
@@ -520,7 +645,7 @@ async function compressVideo(
   {
   const ext = getExt(file.name);
   const inputName = "compress_input." + ext;
-  const outExt = webmMode ? "webm" : ext;
+  const outExt = webmMode ? "webm" : watch.container === "mp4" ? "mp4" : ext;
   const outputName = "compress_output." + outExt;
   const isWebM = outExt === "webm";
   const resultName = outExt === ext ? file.name : file.name.replace(/\.[^.]+$/, "." + outExt);
@@ -529,7 +654,10 @@ async function compressVideo(
   const videoCodec = isWebM ? "libvpx-vp9" : (codec === "h265" ? "libx265" : "libx264");
   const audioCodec = isWebM ? "libopus" : "aac";
   // libx265 in ffmpeg.wasm only supports 10-bit pixel format
-  const pixFmtArgs: string[] = (!isWebM && codec === "h265") ? ["-pix_fmt", "yuv420p10le"] : [];
+  // and H.264 is kept 8-bit 4:2:0, the only kind every player (Discord's included) plays
+  const pixFmtArgs: string[] = isWebM ? [] : codec === "h265" ? ["-pix_fmt", "yuv420p10le"] : ["-pix_fmt", "yuv420p"];
+  // A new container may not hold the old one's subtitles or data streams; an MP4 plays while it loads
+  const containerArgs: string[] = [...(outExt !== ext ? ["-sn", "-dn"] : []), ...(outExt === "mp4" ? ["-movflags", "+faststart"] : [])];
   // Stall detection: if progress stays at 0% for 15s, codec likely unsupported in this WASM build
   const stallTimeout = (codec === "h265" && !isWebM) ? 15000 : -1;
 
@@ -557,6 +685,7 @@ async function compressVideo(
       "-hide_banner", "-y", "-i", inputName,
       "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs, ...crfArgs,
       ...(!hasAudio ? ["-an"] : outExt === ext ? ["-c:a", "copy"] : ["-c:a", audioCodec, "-b:a", String(audioBitrate)]),
+      ...containerArgs,
       ...privacyArgs(),
       outputName,
     ];
@@ -587,15 +716,20 @@ async function compressVideo(
     await engine.remove(inputName);
     throw new Error("could not determine duration");
   }
+  if (!canFit(targetBytes, duration, hasAudio)) {
+    await engine.remove(inputName);
+    throw new CannotFit("too long to fit under the size limit");
+  }
 
   // Calculate target bitrate (3% safety margin for container overhead)
   const safeTarget = targetBytes * 0.97;
-  const audioBits = hasAudio ? 96000 : 0;
   const totalBitrate = (safeTarget * 8) / duration;
+  // Tight: the sound gives up a little so the picture isn't starved
+  const audioBits = audioFor(totalBitrate, hasAudio);
   const videoBitrate = Math.max(Math.floor(totalBitrate - audioBits), 50000);
 
   const audioArgs = hasAudio
-    ? ["-c:a", audioCodec, "-b:a", "96k"]
+    ? ["-c:a", audioCodec, "-b:a", String(audioBits)]
     : ["-an"];
 
   // Heavy squeeze: drop to 30 fps / a smaller picture rather than smear every frame
@@ -604,10 +738,13 @@ async function compressVideo(
     const dims = probeLog.match(/Video:.*?\b(\d{2,5})x(\d{2,5})\b/);
     const fps = Number((probeLog.match(/Video:.*?([\d.]+) fps/) ?? probeLog.match(/Video:.*?([\d.]+) tbr/))?.[1] ?? 0);
     if (dims) {
-      const sizing = fitToBitrate(Number(dims[1]), Number(dims[2]), fps, videoBitrate);
+      // FFmpeg turns a portrait phone video upright before scaling: size it the way it is shown
+      const turned = /rotation of -?(90|270)(\.0+)? degrees/.test(probeLog);
+      const [w, h] = turned ? [Number(dims[2]), Number(dims[1])] : [Number(dims[1]), Number(dims[2])];
+      const sizing = fitToBitrate(w, h, fps, videoBitrate);
       if (sizing.width && sizing.height) sizeArgs.push("-vf", `scale=${sizing.width}:${sizing.height}:flags=lanczos`);
       if (sizing.frameRate) sizeArgs.push("-r", String(sizing.frameRate));
-      if (sizeArgs.length) console.log(`[compress] ${dims[1]}x${dims[2]} → ${sizeArgs.join(" ")} to stay sharp`);
+      if (sizeArgs.length) console.log(`[compress] ${w}x${h} → ${sizeArgs.join(" ")} to stay sharp`);
     }
   }
 
@@ -618,6 +755,7 @@ async function compressVideo(
     "-b:v", String(bitrate), "-maxrate", String(Math.floor(bitrate * 1.5)), "-bufsize", String(bitrate * 2),
     ...sizeArgs,
     ...audioArgs,
+    ...containerArgs,
     ...privacyArgs(),
     outputName,
   ], duration, stallTimeout);
@@ -627,7 +765,7 @@ async function compressVideo(
     bytes = await engine.read(outputName);
     // Single-pass rate control can overshoot (VP9 realtime especially): up to two corrected retries
     let bitrate = videoBitrate;
-    for (let attempt = 0; attempt < 2 && bytes.length > targetBytes && bitrate > 50000; attempt++) {
+    for (let attempt = 0; attempt < 2 && bytes.length > limit && bitrate > 50000; attempt++) {
       bitrate = Math.max(Math.floor(bitrate * (safeTarget / bytes.length) * 0.95), 50000);
       console.log(`[compress] ${(bytes.length / 1048576).toFixed(2)} MB overshot, retrying at ${Math.round(bitrate / 1000)} kb/s`);
       watch.signal?.throwIfAborted();
@@ -650,9 +788,9 @@ async function compressVideo(
 
   await engine.remove(inputName, outputName);
 
-  if (bytes.length > targetBytes) {
-    // ffmpeg couldn't hit target — try VP9 as last resort (changes format to WebM)
-    if (targetBytes > 0 && webCodecs) {
+  if (bytes.length > limit) {
+    // ffmpeg couldn't hit target — try VP9 as last resort (changes format to WebM, so not when MP4 was asked for)
+    if (targetBytes > 0 && webCodecs && watch.container !== "mp4") {
       watch.onStep?.("webm");
       const vp9Result = await webCodecs.compressVideoVP9(file, targetBytes, watch);
       if (vp9Result) return vp9Result;
@@ -671,20 +809,19 @@ async function compressAudio(engine: Engine, file: FileData, targetBytes: number
   const inputName = "compress_input." + ext;
   const baseName = file.name.replace(/\.[^.]+$/, "");
 
+  const limit = ceilingOf(targetBytes, engine.watch);
+  const flacName = "compress_output.flac";
   await engine.write(inputName, file.bytes);
+  // Every way out leaves the reused worker empty, a half-written output included
+  try {
 
   // Lossless: WAV → FLAC
   if (mode === "auto" && ext === "wav") {
-    const flacName = "compress_output.flac";
     try {
-      await engine.exec(["-hide_banner", "-y", "-i", inputName, "-c:a", "flac", ...privacyArgs(), flacName]);
+      await engine.execWithProgress(["-hide_banner", "-y", "-i", inputName, "-vn", "-c:a", "flac", ...privacyArgs(), flacName], 0);
       const bytes = await engine.read(flacName);
       await engine.remove(flacName);
-
-      if (bytes.length <= targetBytes) {
-        await engine.remove(inputName);
-        return { name: baseName + ".flac", bytes };
-      }
+      if (bytes.length <= limit) return { name: baseName + ".flac", bytes };
     } catch { engine.watch.signal?.throwIfAborted(); /* fall through to lossy */ }
   }
 
@@ -693,13 +830,12 @@ async function compressAudio(engine: Engine, file: FileData, targetBytes: number
   const duration = parseDuration(probeLog);
 
   if (duration <= 0) {
-    await engine.remove(inputName);
     console.warn(`Could not determine duration for "${file.name}", skipping compression.`);
     return file;
   }
 
-  // Calculate target bitrate
-  const targetBitrate = Math.floor((targetBytes * 0.95 * 8) / duration);
+  // Calculate target bitrate (sound is near enough constant: aim for the acceptable size)
+  const targetBitrate = Math.floor((limit * 0.95 * 8) / duration);
   const bitrate = Math.max(32000, Math.min(targetBitrate, 320000));
 
   let codec: string, outExt: string;
@@ -716,30 +852,39 @@ async function compressAudio(engine: Engine, file: FileData, targetBytes: number
   }
 
   const outputName = "compress_output." + outExt;
+  // MP3 only has fixed bitrates, and LAME rounds up to the next one: pick the highest that fits instead
+  const MP3_RATES = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+  const kbps = codec === "libmp3lame"
+    ? MP3_RATES.filter(r => r * 1000 <= bitrate).at(-1) ?? 32
+    : Math.floor(bitrate / 1000);
 
   try {
     await engine.execWithProgress([
       "-hide_banner", "-y", "-i", inputName,
-      "-c:a", codec, "-b:a", String(Math.floor(bitrate / 1000)) + "k",
+      // No cover art: FFmpeg would re-encode it as a PNG the bitrate plan doesn't count
+      "-vn", "-c:a", codec, "-b:a", String(kbps) + "k",
       ...privacyArgs(),
       outputName,
     ], duration);
   } catch (e) {
     engine.watch.signal?.throwIfAborted();
-    await engine.remove(inputName);
     console.warn(`Audio compression failed for "${file.name}":`, e);
+    await engine.remove(outputName);
     return file;
   }
 
-  const bytes = await engine.read(outputName);
+  const bytes = await engine.read(outputName).catch(() => new Uint8Array());
+  await engine.remove(outputName);
 
-  await engine.remove(inputName, outputName);
-
-  if (bytes.length > targetBytes) {
+  if (bytes.length > limit) {
     console.warn(`Could not compress "${file.name}" to target size. Best: ${(bytes.length / 1024 / 1024).toFixed(1)} MB`);
   }
 
-  return { name: baseName + "." + outExt, bytes };
+  return bytes.length ? { name: baseName + "." + outExt, bytes } : file;
+
+  } finally {
+    await engine.remove(inputName, flacName);
+  }
 }
 
 // ── Main entry point ──
@@ -759,7 +904,8 @@ async function stripMetadata(engine: Engine, bytes: Uint8Array, ext: string): Pr
   const outputName = "strip_output." + ext;
   await engine.write(inputName, bytes);
   try {
-    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-map_metadata", "-1", "-c", "copy", outputName]);
+    // Every stream, not FFmpeg's pick of one per kind: a second sound track must not go missing
+    await engine.exec(["-hide_banner", "-y", "-i", inputName, "-map", "0", "-map_metadata", "-1", "-c", "copy", outputName]);
     return await engine.read(outputName);
   } finally {
     await engine.remove(inputName, outputName);
@@ -831,12 +977,12 @@ async function compressAll(
 
   // Re-encode mode: only process videos and GIFs. Target mode: only files above target,
   // plus any that WebM mode has to convert.
-  const toProcess = isReencode
-    ? files.filter(f => getMediaType(f.name) === "video" || getExt(f.name) === "gif")
-    : files.filter(f => f.bytes.length > targetBytes || changesFormat(f));
+  const needsWork = (f: FileData) => isReencode
+    ? getMediaType(f.name) === "video" || getExt(f.name) === "gif"
+    : f.bytes.length > targetBytes || changesFormat(f);
 
   for (const f of files) {
-    if (!toProcess.includes(f)) {
+    if (!needsWork(f)) {
       if (!isReencode) notes.push({ name: f.name, reason: "under-target" });
       result.push(await keepOriginal(engine, f, notes));
       continue;
@@ -868,13 +1014,14 @@ async function compressAll(
       // One unreadable file must not stop the rest of the batch
       console.warn(`Compression failed for "${f.name}":`, e);
       failed = true;
+      engine.spent = true;
     }
 
     // Same format and no smaller: the original is the better file
     if (failed || (getExt(out.name) === getExt(f.name) && out.bytes.length >= f.bytes.length)) {
       notes.push({ name: f.name, reason: failed ? "failed" : "not-smaller" });
       out = await keepOriginal(engine, f, notes);
-    } else if (targetBytes > 0 && out.bytes.length > targetBytes) {
+    } else if (targetBytes > 0 && out.bytes.length > ceilingOf(targetBytes, watch)) {
       notes.push({ name: f.name, reason: "over-target" });
     }
     result.push(out);
@@ -894,9 +1041,12 @@ export type PlaybackTarget = "mp4" | "mp3" | "flac" | "png" | "jpg";
  * Pictures are turned upright and lose their metadata (such as location) on the way.
  * @param budgetBytes The most the result may weigh (a size limit). With room to spare, the encode is finer.
  */
-export function convertForPlayback(file: FileData, target: PlaybackTarget, watch: CompressionWatch = {}, budgetBytes = 0): Promise<FileData> {
+export function convertForPlayback(file: FileData, target: PlaybackTarget, watch: CompressionWatch = {}, budgetBytes = 0, fitPicture = false): Promise<FileData> {
   const name = `${file.name.replace(/\.[^.]+$/, "") || "file"}.${target}`;
-  if (target === "png" || target === "jpg") return convertPicture(file, target, name, watch, budgetBytes);
+  if (target === "png" || target === "jpg") return convertPicture(file, target, name, watch, budgetBytes, fitPicture);
+  if (file.bytes.length > FFMPEG_MAX_INPUT && !(target === "mp4" && WEBCODECS_EXTS.has(getExt(file.name)))) {
+    return Promise.reject(new Error("too large to convert on this device"));
+  }
 
   return withEngine(watch, async engine => {
     watch.onStep?.("encoding");
@@ -910,21 +1060,38 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
     const output = `play_out.${target}`;
     await engine.write(input, file.bytes);
     try {
-      const duration = parseDuration(await engine.execWithLog(["-hide_banner", "-i", input]));
-      // Bits per second the size limit allows, if one was given
+      const probe = await engine.execWithLog(["-hide_banner", "-i", input]);
+      const duration = parseDuration(probe);
+      // Bits per second the size limit allows, if one was given (and the length is known)
       const room = budgetBytes > 0 && duration > 0 ? Math.floor(budgetBytes * 8 * 0.92 / duration) : 0;
       const roomy = (bps: number) => !budgetBytes || room >= bps;
-      const videoRoom = room - 192_000;
+      // Never drop the cap: a long video at a small limit still gets the most it can have
+      const videoRoom = Math.max(room - 192_000, 200_000);
+      // 8-bit H.264 plays as it is: copied, not encoded again, when it fits
+      const ceiling = ceilingOf(budgetBytes, watch);
+      const copyVideo = target === "mp4" && /Video: h264\b[^\n]*\byuv420p\b(?!10)/.test(probe) && (!ceiling || file.bytes.length <= ceiling);
+      const mp3Kbps = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320].filter(r => r * 1000 <= room * 0.97).at(-1) ?? 32;
       const codec = target === "mp4"
-        ? ["-c:v", "libx264", "-preset", "veryfast",
+        ? [...(copyVideo ? ["-c:v", "copy"] : ["-c:v", "libx264", "-preset", "veryfast",
            // Room to spare: a finer encode, capped so it still fits
-           ...(budgetBytes && videoRoom > 0 ? ["-crf", "17", "-maxrate", String(videoRoom), "-bufsize", String(videoRoom * 2)] : ["-crf", "20"]),
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", budgetBytes && roomy(4_000_000) ? "192k" : "160k", "-movflags", "+faststart"]
+           ...(room > 0 ? ["-crf", "17", "-maxrate", String(videoRoom), "-bufsize", String(videoRoom * 2)] : ["-crf", "20"]),
+           "-pix_fmt", "yuv420p"]),
+           "-c:a", "aac", "-b:a", room > 0 && roomy(4_000_000) ? "192k" : "160k", "-movflags", "+faststart"]
         : target === "mp3"
-          ? ["-vn", "-c:a", "libmp3lame", "-q:a", budgetBytes && roomy(280_000) ? "0" : "2"]
+          // With a limit the sound can't afford, a fixed bitrate that fits, so it isn't encoded twice
+          ? ["-vn", "-c:a", "libmp3lame", ...(room > 0 && room < 260_000 ? ["-b:a", `${mp3Kbps}k`] : ["-q:a", room > 0 && roomy(280_000) ? "0" : "2"])]
           : ["-vn", "-c:a", "flac", "-compression_level", "8"];
       // Subtitles and data streams often can't go into the new container
-      await engine.execWithProgress(["-hide_banner", "-y", "-i", input, "-sn", "-dn", ...privacyArgs(), ...codec, output], duration);
+      const run = (args: string[]) => engine.execWithProgress(["-hide_banner", "-y", "-i", input, "-sn", "-dn", ...privacyArgs(), ...args, output], duration);
+      try {
+        await run(codec);
+      } catch (e) {
+        watch.signal?.throwIfAborted();
+        if (!copyVideo) throw e;
+        // The stream couldn't be copied into an MP4 after all: encode it
+        await run(["-c:v", "libx264", "-preset", "veryfast", ...(room > 0 ? ["-crf", "17", "-maxrate", String(videoRoom), "-bufsize", String(videoRoom * 2)] : ["-crf", "20"]),
+          "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]);
+      }
       const bytes = await engine.read(output);
       if (!bytes.length) throw new Error("empty output");
       return { name, bytes };
@@ -938,7 +1105,8 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
 async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch, budgetBytes = 0): Promise<FileData | null> {
   try {
     const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
-    const mp4 = { name: "MPEG-4 Part 14", format: "mp4", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
+    // The playback target: only H.264/AV1 copied, everything else (10-bit HEVC included) encoded to H.264
+    const mp4 = { name: "MPEG-4 Part 14", format: "mp4-playback", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
     return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part), "no-preference", undefined, budgetBytes || undefined);
   } catch (e) {
     watch.signal?.throwIfAborted();
@@ -947,33 +1115,54 @@ async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch, budgetB
   }
 }
 
-async function convertPicture(file: FileData, target: "png" | "jpg", name: string, watch: CompressionWatch, budgetBytes = 0): Promise<FileData> {
+async function convertPicture(file: FileData, target: "png" | "jpg", name: string, watch: CompressionWatch, budgetBytes = 0, fit = false): Promise<FileData> {
   watch.onStep?.("encoding");
   watch.onProgress?.(null);
-  await ensureMagick();
+  await ensureMagick(watch.signal);
   watch.signal?.throwIfAborted();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
   await yieldToBrowser();
-  // With a size limit to fill, try near-lossless JPG first (full colour detail), then step down until it fits
+  // With a size limit to fill, try near-lossless JPG first (full colour detail), then step down until it fits.
+  // Decoded and turned upright once; each try only encodes.
   const tries: [number, boolean][] = target === "jpg" && budgetBytes > 0 ? [[97, true], [94, false], [92, false]] : [[92, false]];
-  let bytes: Uint8Array = new Uint8Array();
-  for (const [quality, fullChroma] of tries) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    bytes = ImageMagick.read(file.bytes as any, (img: any) => {
-      img.autoOrient();
-      img.strip();
+  // A picture's size is exact: the hard limit is what counts
+  const limit = ceilingOf(budgetBytes, watch);
+  let outName = name;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const bytes = await ImageMagick.read(file.bytes as any, async (img: any): Promise<Uint8Array> => {
+    img.autoOrient();
+    // Everything private goes, but the colour profile stays: without it a Display P3 photo shows wrong colours
+    const icc = img.getProfile("icc");
+    img.strip();
+    if (icc) img.setProfile(icc);
+    let out: Uint8Array = new Uint8Array();
+    for (const [quality, fullChroma] of tries) {
       if (target === "jpg") {
         img.quality = quality;
         img.settings.setDefine(MagickFormat.Jpeg, "sampling-factor", fullChroma ? "4:4:4" : "4:2:0");
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      return img.write(target === "jpg" ? MagickFormat.Jpeg : MagickFormat.Png, (out: any) => new Uint8Array(out));
-    }) as Uint8Array;
-    if (!budgetBytes || bytes.length <= budgetBytes) break;
-    watch.signal?.throwIfAborted();
-    await yieldToBrowser();
-  }
+      out = img.write(target === "jpg" ? MagickFormat.Jpeg : MagickFormat.Png, (o: any) => new Uint8Array(o));
+      if (!limit || out.length <= limit) return out;
+      watch.signal?.throwIfAborted();
+      await yieldToBrowser();
+    }
+    // Still too big and asked to fit: shrink it here, from the picture already decoded, rather than from this lossy copy
+    if (fit) {
+      let tries = 0;
+      const step = async () => { watch.signal?.throwIfAborted(); watch.onProgress?.(Math.min(++tries / 13, .99)); await yieldToBrowser(); };
+      // A PNG has no quality to turn down: a lossy WebP (which Discord shows) instead
+      const fitted = target === "jpg"
+        ? await fitDecoded(img, MagickFormat.Jpeg, limit, step)
+        : await fitDecoded(img, MagickFormat.WebP, limit, step);
+      if (fitted) {
+        if (target === "png") outName = name.replace(/\.png$/, ".webp");
+        return fitted;
+      }
+    }
+    return out;
+  });
   watch.onProgress?.(1);
   if (!bytes.length) throw new Error("empty output");
-  return { name, bytes };
+  return { name: outName, bytes };
 }
