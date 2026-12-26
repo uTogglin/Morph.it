@@ -51,6 +51,8 @@ interface ConvertRequest {
   file: Blob;
   name?: string;
   target: PlaybackTarget;
+  /** The size limit the result has to fit: room under it goes into quality */
+  budgetBytes?: number;
 }
 
 const TARGETS: readonly PlaybackTarget[] = ["mp4", "mp3", "flac", "png", "jpg"];
@@ -212,7 +214,7 @@ async function convert(request: ConvertRequest, reply: (message: Record<string, 
       signal: stop.signal,
       onProgress: part => reply({ type: "morph:progress", part }),
       onStep: (step: CompressionStep) => reply({ type: "morph:step", step }),
-    });
+    }, Number(request.budgetBytes) > 0 ? Number(request.budgetBytes) : 0);
     reply({ type: "morph:done", name: out.name, file: new Blob([out.bytes as BlobPart], { type: MIME[request.target] }), size: out.bytes.length, reason: null });
   } catch (error) {
     reply({

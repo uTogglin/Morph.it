@@ -134,7 +134,7 @@ async function isHighBitDepth(track: InputVideoTrack): Promise<boolean> {
 
 async function videoOptions(
   track: InputVideoTrack, target: Target, container: OutputFormat, hardwareAcceleration: Acceleration,
-  settings?: ConvertSettings
+  settings?: ConvertSettings, budgetBytes?: number
 ): Promise<ConversionVideoOptions> {
   const codec = await track.getCodec();
   if (!codec || !target.video) throw new Unsupported("unknown video codec");
@@ -179,9 +179,21 @@ async function videoOptions(
       alpha: chosen.codec === "vp9" && await track.canBeTransparent() ? "keep" : "discard",
     };
   }
-  const bitrate = Math.max(Math.round(averageBitrate * 1.5) || 0, 200_000);
+  let bitrate = Math.max(Math.round(averageBitrate * 1.5) || 0, 200_000);
+  let quantizer = 22;
+  // Plenty of room under a size limit: spend it on a finer encode, so the copy is as close to the source as possible
+  if (budgetBytes && budgetBytes > 0) {
+    const duration = await track.computeDuration();
+    const room = duration > 0 ? Math.floor(budgetBytes * 8 * 0.92 / duration) - 192_000 : 0;
+    if (room >= averageBitrate * 2) {
+      quantizer = 17;
+      bitrate = Math.min(Math.max(Math.round(averageBitrate * 3), 200_000), room);
+    } else if (room > 0) {
+      bitrate = Math.min(bitrate, room);
+    }
+  }
   // Constant quality, like FFmpeg's default. H.264 encoders without it aim for a bitrate instead.
-  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality({ quantizer: 22, bitrate });
+  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality({ quantizer, bitrate });
   if (!await canEncodeVideo(target.video, { width, height, quality, hardwareAcceleration })) throw new Unsupported("video encoder missing", true);
 
   return {
@@ -298,7 +310,8 @@ export async function convertWithWebCodecs(
   isCancelled: () => boolean,
   onProgress?: (progress: number) => void,
   hardwareAcceleration: Acceleration = "no-preference",
-  settings?: ConvertSettings
+  settings?: ConvertSettings,
+  budgetBytes?: number
 ): Promise<FileData | null> {
   const target = TARGETS[to.format];
   // FFmpeg applies settings to these, as the panel describes what it can do
@@ -306,7 +319,7 @@ export async function convertWithWebCodecs(
 
   const run = (acceleration: Acceleration) => () => isCancelled()
     ? Promise.resolve<Outcome>("unsupported")
-    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings);
+    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings, budgetBytes);
   let { result, hadCompany } = await inTurn(run(hardwareAcceleration));
   // Hardware codecs can run out of room, so try again with nothing else going on
   const again = hadCompany && (result === "failed" || result === "busy");
@@ -323,7 +336,7 @@ type Outcome = FileData | "unsupported" | "busy" | "failed";
 
 async function tryConversion(
   file: FileData, to: FileFormat, target: Target, isCancelled: () => boolean, onProgress: ((progress: number) => void) | undefined,
-  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined
+  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined, budgetBytes?: number
 ): Promise<Outcome> {
   const input = new Input({ formats: INPUT_FORMATS, source: new BufferSource(file.bytes) });
   let conversion: Conversion | undefined;
@@ -361,7 +374,7 @@ async function tryConversion(
       tracks: target.video ? "all" : "primary",
       video: track => !target.video || track.id !== mainVideo?.id
         ? { discard: true }
-        : videoOptions(track, target, container, hardwareAcceleration, settings),
+        : videoOptions(track, target, container, hardwareAcceleration, settings, budgetBytes),
       audio: track => audioOptions(track, target, settings),
       // Audio often starts a few milliseconds early (encoder delay), which some containers can't store
       copy: { mode: copiesSound ? "forced" : "preferred", shiftTolerance: 0.1 },

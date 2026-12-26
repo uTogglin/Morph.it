@@ -892,16 +892,17 @@ export type PlaybackTarget = "mp4" | "mp3" | "flac" | "png" | "jpg";
  * Turns a file that apps can't show or play (MKV, AVI, WMA, HEIC, TIFF…) into one they can.
  * Video becomes H.264/AAC MP4: copied without re-encoding where the browser can, else encoded.
  * Pictures are turned upright and lose their metadata (such as location) on the way.
+ * @param budgetBytes The most the result may weigh (a size limit). With room to spare, the encode is finer.
  */
-export function convertForPlayback(file: FileData, target: PlaybackTarget, watch: CompressionWatch = {}): Promise<FileData> {
+export function convertForPlayback(file: FileData, target: PlaybackTarget, watch: CompressionWatch = {}, budgetBytes = 0): Promise<FileData> {
   const name = `${file.name.replace(/\.[^.]+$/, "") || "file"}.${target}`;
-  if (target === "png" || target === "jpg") return convertPicture(file, target, name, watch);
+  if (target === "png" || target === "jpg") return convertPicture(file, target, name, watch, budgetBytes);
 
   return withEngine(watch, async engine => {
     watch.onStep?.("encoding");
     watch.onProgress?.(0);
     if (target === "mp4") {
-      const fast = await mp4WithWebCodecs(file, watch);
+      const fast = await mp4WithWebCodecs(file, watch, budgetBytes);
       if (fast) return { name, bytes: fast.bytes };
     }
 
@@ -910,10 +911,17 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
     await engine.write(input, file.bytes);
     try {
       const duration = parseDuration(await engine.execWithLog(["-hide_banner", "-i", input]));
+      // Bits per second the size limit allows, if one was given
+      const room = budgetBytes > 0 && duration > 0 ? Math.floor(budgetBytes * 8 * 0.92 / duration) : 0;
+      const roomy = (bps: number) => !budgetBytes || room >= bps;
+      const videoRoom = room - 192_000;
       const codec = target === "mp4"
-        ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+        ? ["-c:v", "libx264", "-preset", "veryfast",
+           // Room to spare: a finer encode, capped so it still fits
+           ...(budgetBytes && videoRoom > 0 ? ["-crf", "17", "-maxrate", String(videoRoom), "-bufsize", String(videoRoom * 2)] : ["-crf", "20"]),
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", budgetBytes && roomy(4_000_000) ? "192k" : "160k", "-movflags", "+faststart"]
         : target === "mp3"
-          ? ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+          ? ["-vn", "-c:a", "libmp3lame", "-q:a", budgetBytes && roomy(280_000) ? "0" : "2"]
           : ["-vn", "-c:a", "flac", "-compression_level", "8"];
       // Subtitles and data streams often can't go into the new container
       await engine.execWithProgress(["-hide_banner", "-y", "-i", input, "-sn", "-dn", ...privacyArgs(), ...codec, output], duration);
@@ -927,11 +935,11 @@ export function convertForPlayback(file: FileData, target: PlaybackTarget, watch
 }
 
 /** The browser's own codecs: much faster, and a plain copy when the video is H.264 already */
-async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch): Promise<FileData | null> {
+async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch, budgetBytes = 0): Promise<FileData | null> {
   try {
     const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
     const mp4 = { name: "MPEG-4 Part 14", format: "mp4", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
-    return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part));
+    return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part), "no-preference", undefined, budgetBytes || undefined);
   } catch (e) {
     watch.signal?.throwIfAborted();
     console.warn(`[convert] WebCodecs couldn't make an MP4 of "${file.name}", using FFmpeg:`, e);
@@ -939,21 +947,32 @@ async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch): Promis
   }
 }
 
-async function convertPicture(file: FileData, target: "png" | "jpg", name: string, watch: CompressionWatch): Promise<FileData> {
+async function convertPicture(file: FileData, target: "png" | "jpg", name: string, watch: CompressionWatch, budgetBytes = 0): Promise<FileData> {
   watch.onStep?.("encoding");
   watch.onProgress?.(null);
   await ensureMagick();
   watch.signal?.throwIfAborted();
   const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
   await yieldToBrowser();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const bytes = ImageMagick.read(file.bytes as any, (img: any) => {
-    img.autoOrient();
-    img.strip();
-    if (target === "jpg") img.quality = 92;
+  // With a size limit to fill, try near-lossless JPG first (full colour detail), then step down until it fits
+  const tries: [number, boolean][] = target === "jpg" && budgetBytes > 0 ? [[97, true], [94, false], [92, false]] : [[92, false]];
+  let bytes: Uint8Array = new Uint8Array();
+  for (const [quality, fullChroma] of tries) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return img.write(target === "jpg" ? MagickFormat.Jpeg : MagickFormat.Png, (out: any) => new Uint8Array(out));
-  }) as Uint8Array;
+    bytes = ImageMagick.read(file.bytes as any, (img: any) => {
+      img.autoOrient();
+      img.strip();
+      if (target === "jpg") {
+        img.quality = quality;
+        img.settings.setDefine(MagickFormat.Jpeg, "sampling-factor", fullChroma ? "4:4:4" : "4:2:0");
+      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return img.write(target === "jpg" ? MagickFormat.Jpeg : MagickFormat.Png, (out: any) => new Uint8Array(out));
+    }) as Uint8Array;
+    if (!budgetBytes || bytes.length <= budgetBytes) break;
+    watch.signal?.throwIfAborted();
+    await yieldToBrowser();
+  }
   watch.onProgress?.(1);
   if (!bytes.length) throw new Error("empty output");
   return { name, bytes };
