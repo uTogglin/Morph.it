@@ -69,13 +69,12 @@ export async function cachedFetch(url: string): Promise<Response> {
   }
   const response = await fetch(url);
   if (response.ok) {
-    // A full or refused cache only means it is downloaded again next time, not now
-    try {
-      await cache.put(key, response.clone());
-      console.log(`[Cache] Stored: ${url}`);
-    } catch (e) {
-      console.warn(`[Cache] Could not store ${url}:`, e);
-    }
+    // Stored while it is being used, so nobody waits for the disk. A full or refused cache only means it is
+    // downloaded again next time.
+    void cache.put(key, response.clone()).then(
+      () => console.log(`[Cache] Stored: ${url}`),
+      e => console.warn(`[Cache] Could not store ${url}:`, e),
+    );
   }
   return response;
 }

@@ -104,7 +104,18 @@ const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback:
   allowed.includes(value as T) ? value as T : fallback;
 
 /** One job at a time: each holds whole files and maybe an encoder, so running several would only fight over memory */
-let line: Promise<void> = Promise.resolve();
+const line: (() => Promise<void>)[] = [];
+let working = false;
+
+async function workLine() {
+  if (working) return;
+  working = true;
+  try {
+    for (let next; (next = line.shift());) await next().catch(() => { /* a reply that couldn't be sent must not stop the jobs after it */ });
+  } finally {
+    working = false;
+  }
+}
 
 type Work = (signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch: () => void) => Promise<void>;
 
@@ -125,9 +136,21 @@ function admit(source: object, id: string, reply: Reply, work: Work) {
   let moved = performance.now();
   let running = false;
   const alive = setInterval(() => reply({ type: "morph:alive" }), ALIVE_MS);
-  line = line.then(async () => {
+  // Cancelled while still waiting: answered and forgotten at once, not when its turn comes
+  const drop = () => {
+    line.splice(line.indexOf(turn), 1);
+    clearInterval(alive);
+    jobs.delete(id);
+    jobCount--;
+    reply({ type: "morph:error", aborted: true, stalled: false, message: "Cancelled" });
+  };
+  stop.signal.addEventListener("abort", drop, { once: true });
+  const turn = async () => {
+    stop.signal.removeEventListener("abort", drop);
     let watchdog: ReturnType<typeof setInterval> | undefined;
     let stalled = false;
+    /** Work let go of (cancelled or stuck) may still hold memory: it counts against the cap until it ends */
+    let unfinished: Promise<void> | null = null;
     try {
       stop.signal.throwIfAborted();
       running = true;
@@ -137,6 +160,7 @@ function admit(source: object, id: string, reply: Reply, work: Work) {
       const step = (name: CompressionStep) => { moved = performance.now(); reply({ type: "morph:step", step: name }); };
       const job = work(stop.signal, progress, step, () => { moved = performance.now(); });
       job.catch(() => {});
+      unfinished = job;
       await Promise.race([job, new Promise<never>((_, reject) => {
         watchdog = setInterval(() => {
           if (!running || performance.now() - moved < STALLED_MS) return;
@@ -157,9 +181,14 @@ function admit(source: object, id: string, reply: Reply, work: Work) {
       clearInterval(watchdog);
       clearInterval(alive);
       jobs.delete(id);
-      jobCount--;
+      // Released when the work really ends (at once if it has): a read of a big file can't be stopped
+      const release = () => { jobCount--; };
+      if (unfinished) void (unfinished as Promise<void>).then(release, release);
+      else release();
     }
-  }).catch(() => { /* a reply that couldn't be sent must not stop the jobs after it */ });
+  };
+  line.push(turn);
+  void workLine();
 }
 
 /** Progress at most every 1% or 250 ms (a new try, going back to 0, always shows), so the asker isn't flooded */
@@ -172,6 +201,13 @@ function throttledProgress(reply: Reply): (part: number | null) => void {
     shown = part;
     at = now;
     reply({ type: "morph:progress", part });
+  };
+}
+
+/** Made apart from the message handler: a function made in there would keep the request, and so its file, in memory */
+function replyTo(source: Window, targetOrigin: string, id: unknown): Reply {
+  return message => {
+    try { source.postMessage({ ...message, id }, { targetOrigin }); } catch (e) { console.warn("[embed] could not answer:", e); }
   };
 }
 
@@ -188,9 +224,7 @@ window.addEventListener("message", event => {
 
   // An opaque origin ("null") can't be named as a target; the answer still goes only to `source`
   const targetOrigin = event.origin && event.origin !== "null" ? event.origin : "*";
-  const reply: Reply = message => {
-    try { source.postMessage({ ...message, id: data.id }, { targetOrigin }); } catch (e) { console.warn("[embed] could not answer:", e); }
-  };
+  const reply = replyTo(source, targetOrigin, data.id);
 
   switch (data.type) {
     case "morph:ping":
@@ -250,7 +284,10 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
 
   type Inner = { _data?: { compression?: { magic?: string }; uncompressedSize?: number }; options: { compression?: string | null } };
   // A bomb (gigabytes that pack into a few megabytes) would keep the converter busy for minutes: not tried
-  const unpacked = Object.values(zip.files).reduce((n, e) => n + ((e as unknown as Inner)._data?.uncompressedSize ?? 0), 0);
+  // JSZip reads 4-byte sizes as signed numbers: a 3 GB entry would count as negative and slip past the limit
+  const sizes = Object.values(zip.files).map(e => (e as unknown as Inner)._data?.uncompressedSize);
+  if (sizes.some(n => n != null && (!Number.isSafeInteger(n) || n < 0))) return null;
+  const unpacked = sizes.reduce<number>((n, size) => n + (size ?? 0), 0);
   if (unpacked > 1024 * 1024 * 1024 || unpacked > file.size * 50) return null;
 
   // JSZip copies a DEFLATE entry's old stream as it is, whatever the level asked for. Giving each entry's codec
@@ -268,17 +305,22 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
     if (data?.compression?.magic) data.compression = { ...data.compression, magic: "recompress" };
   }
 
+  // Only media that is packed already: nothing to win
+  if (Object.values(zip.files).every(entry => entry.dir || PACKED.test(entry.name))) return null;
+
   return new Promise<Blob | null>((resolve, reject) => {
     const chunks: Uint8Array[] = [];
     let length = 0;
     const stream = zip.generateInternalStream({
       type: "uint8array",
+      // Entry by entry in chunks, so the ceiling and the progress see a big entry while it is being packed
+      streamFiles: true,
       compression: "DEFLATE",
       compressionOptions: { level: 9 },
       platform: unix ? "UNIX" : "DOS",
       comment: (zip as unknown as { comment?: string }).comment,
     });
-    const onAbort = () => { stream.pause(); reject(signal.reason); };
+    const onAbort = () => { stream.pause(); chunks.length = 0; reject(signal.reason); };
     signal.addEventListener("abort", onAbort, { once: true });
     let shown = 0;
     stream
@@ -289,7 +331,7 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
         if (length >= stopAt) { stream.pause(); chunks.length = 0; signal.removeEventListener("abort", onAbort); resolve(null); return; }
         if (meta.percent - shown >= 1) onProgress((shown = meta.percent) / 100);
       })
-      .on("error", error => { signal.removeEventListener("abort", onAbort); reject(error); })
+      .on("error", error => { chunks.length = 0; signal.removeEventListener("abort", onAbort); reject(error); })
       .on("end", () => {
         signal.removeEventListener("abort", onAbort);
         resolve(new Blob(chunks as BlobPart[], { type: "application/zip" }));
@@ -299,7 +341,7 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
 }
 
 /** Compresses bytes already here, as on the Compress page */
-async function compressBytes(name: string, bytes: Uint8Array, options: CompressOptions, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch?: () => void) {
+async function compressBytes(name: string, bytes: Uint8Array, options: CompressOptions, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch?: () => void, source?: Blob, required = false) {
   const { applyFileCompression, QUALITY_PRESETS } = await import("../compress.ts");
   const quality = pick(options.quality, ["small", "balanced", "best"] as const, "balanced");
   const notes: CompressionNote[] = [];
@@ -314,12 +356,26 @@ async function compressBytes(name: string, bytes: Uint8Array, options: CompressO
     quality,
     notes,
     {
-      signal, onProgress: progress, onStep: step, onActivity: touch,
+      signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, required, ...(source ? { source } : {}),
       fit: options.fit === true, ...(options.container === "mp4" ? { container: "mp4" as const } : {}),
       ...(Number(options.maxBytes) > 0 ? { maxBytes: Math.floor(Number(options.maxBytes)) } : {}),
     },
   );
   return { out, kept: out.bytes === bytes, reason: notes.find(n => n.reason !== "metadata-kept")?.reason ?? null };
+}
+
+/**
+ * What to work on: video and sound are left where they are (`source`). WebCodecs reads them piece by piece, and
+ * FFmpeg gets the only copy when it is its turn. Pictures and the like are read now.
+ */
+async function openFile(name: string, file: Blob, signal: AbortSignal): Promise<{ bytes: Uint8Array; source?: Blob }> {
+  await admitSize(name, file);
+  signal.throwIfAborted();
+  const { readsFromBlob } = await import("../compress.ts");
+  if (readsFromBlob(name)) return { bytes: new Uint8Array(), source: file };
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  signal.throwIfAborted();
+  return { bytes };
 }
 
 /** Refuses a file that can't be processed here before it is read into memory */
@@ -330,7 +386,7 @@ async function admitSize(name: string, file: Blob) {
 
 async function compress(request: CompressRequest, reply: Reply, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch: () => void) {
   const zipName = request.name || (request.file instanceof File ? request.file.name : "");
-  if (/\.zip$/i.test(zipName)) {
+  if (/\.zip$/i.test(zipName) || /^application\/(x-)?zip(-compressed)?$/.test(request.file.type)) {
     step("encoding");
     // JSZip holds the whole archive and its new copy: as for other files, nothing past what fits in memory
     await admitSize(zipName, request.file);
@@ -348,15 +404,15 @@ async function compress(request: CompressRequest, reply: Reply, signal: AbortSig
   }
 
   const name = request.name || (request.file instanceof File ? request.file.name : "file");
-  await admitSize(name, request.file);
-  const bytes = new Uint8Array(await request.file.arrayBuffer());
-  signal.throwIfAborted();
-  const { out, kept, reason } = await compressBytes(name, bytes, request, signal, progress, step, touch);
+  const { bytes, source } = await openFile(name, request.file, signal);
+  const { out, kept, reason } = await compressBytes(name, bytes, request, signal, progress, step, touch, source);
+  // Over the asker's hard limit it would only be thrown away there: not sent
+  const refused = Number(request.maxBytes) > 0 && out.bytes.length > Math.max(Number(request.maxBytes), Number(request.targetBytes));
   reply({
     type: "morph:done",
     name: out.name,
     // null: the original was the better file, so the asker keeps its own copy
-    file: kept ? null : new Blob([out.bytes as BlobPart]),
+    file: kept || refused ? null : new Blob([out.bytes as BlobPart]),
     size: kept ? request.file.size : out.bytes.length,
     reason,
   });
@@ -364,32 +420,40 @@ async function compress(request: CompressRequest, reply: Reply, signal: AbortSig
 
 async function convert(request: ConvertRequest, reply: Reply, signal: AbortSignal, progress: (part: number | null) => void, step: (step: CompressionStep) => void, touch: () => void) {
   const { convertForPlayback } = await import("../compress.ts");
+  const { CannotFit } = await import("../fit-size.ts");
   const name = request.name || (request.file instanceof File ? request.file.name : "file");
   const budget = Number(request.budgetBytes) > 0 ? Math.floor(Number(request.budgetBytes)) : 0;
   const maxBytes = Math.max(Number(request.maxBytes) > 0 ? Math.floor(Number(request.maxBytes)) : budget, budget);
   const picture = request.target === "png" || request.target === "jpg";
-  // Pictures are read whole by the decoder, video and sound by FFmpeg unless WebCodecs takes them
-  await admitSize(name, request.file);
-  let input: Uint8Array | null = new Uint8Array(await request.file.arrayBuffer());
-  signal.throwIfAborted();
+  let input: { bytes: Uint8Array; source?: Blob } | null = await openFile(name, request.file, signal);
   // A picture that has to fit is fitted from the picture decoded here, not from a lossy copy afterwards
-  let out = await convertForPlayback({ name, bytes: input }, request.target, {
-    signal, onProgress: progress, onStep: step, onActivity: touch, ...(maxBytes > budget ? { maxBytes } : {}),
-  }, budget, picture && !!request.compress);
-  // The original isn't needed any more: let it go before compressing holds more
+  let out = await convertForPlayback({ name, bytes: input.bytes }, request.target, {
+    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, ...(maxBytes > budget ? { maxBytes } : {}),
+  }, budget, picture && !!request.compress).catch(e => {
+    if (e instanceof CannotFit) return null;
+    throw e;
+  });
+  const tooBig = (size: number) => reply({ type: "morph:done", name, file: null, size, reason: "over-target" });
+  // Known before (or without) a result: the asker keeps its own file
+  if (!out) return tooBig(request.file.size);
+  // An original that was never read can be encoded again from itself; one that was is let go before compressing holds more
+  const source = input.source;
   input = null;
 
   // Over what the asker can accept: compress it here, rather than send it back only to have it sent again.
   // Between the budget and that limit it already fits, so it isn't encoded again.
-  let reason: string | null = null;
-  // A picture was already fitted from its decoded original: compressing the result again only loses quality
-  if (budget > 0 && out.bytes.length > maxBytes && picture) reason = "over-target";
-  else if (budget > 0 && out.bytes.length > maxBytes && request.compress) {
-    const squeezed = await compressBytes(out.name, out.bytes, { ...request.compress, targetBytes: budget, maxBytes }, signal, progress, step, touch);
-    if (!squeezed.kept && squeezed.out.bytes.length < out.bytes.length) out = squeezed.out;
-    reason = out.bytes.length > maxBytes ? "over-target" : null;
+  // (a picture is never over it: that was fitted from its decoded original, or refused)
+  if (budget > 0 && out.bytes.length > maxBytes && request.compress) {
+    const options = { ...request.compress, targetBytes: budget, maxBytes };
+    const again = source ? { name, bytes: new Uint8Array() } : out;
+    // Too big to be of use: its memory goes before the next encode takes some
+    out = null;
+    const squeezed = await compressBytes(again.name, again.bytes, source && request.target === "mp4" ? { ...options, container: "mp4" } : options, signal, progress, step, touch, source, !!source);
+    if (squeezed.kept || !squeezed.out.bytes.length) return tooBig(squeezed.out.bytes.length || request.file.size);
+    out = squeezed.out;
   }
+  if (budget > 0 && out.bytes.length > maxBytes) return tooBig(out.bytes.length);
   const ext = out.name.split(".").pop()?.toLowerCase() ?? "";
   const type = OUT_MIME[ext] ?? MIME[request.target];
-  reply({ type: "morph:done", name: out.name, file: new Blob([out.bytes as BlobPart], { type }), size: out.bytes.length, reason });
+  reply({ type: "morph:done", name: out.name, file: new Blob([out.bytes as BlobPart], { type }), size: out.bytes.length, reason: null });
 }

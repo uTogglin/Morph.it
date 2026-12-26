@@ -8,7 +8,7 @@
 import type { FileData, FileFormat } from "./FormatHandler.ts";
 import { getBaseName } from "./utils/file-utils.ts";
 import {
-  Input, Output, Conversion, BufferSource, BufferTarget, Quality,
+  Input, Output, Conversion, BufferSource, BlobSource, BufferTarget, Quality,
   MP4, QTFF, MATROSKA, WEBM, MPEG_TS, MP3, WAVE, OGG, ADTS, FLAC,
   Mp4OutputFormat, MovOutputFormat, MkvOutputFormat, WebMOutputFormat,
   Mp3OutputFormat, OggOutputFormat, AdtsOutputFormat, FlacOutputFormat, MpegTsOutputFormat, WavOutputFormat,
@@ -20,6 +20,7 @@ import {
 import { changesVideo, type ConvertSettings } from "./convert-settings/model.ts";
 import { chosenAudioOptions, chosenVideoOptions, keepsVideo } from "./convert-settings/webcodecs.ts";
 import { inTurn } from "./media-queue.ts";
+import { audioFor, canFit, CannotFit, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 
 // Not ALL_FORMATS: that includes HLS playlists, which would load files from the network.
 const INPUT_FORMATS = [MP4, QTFF, MATROSKA, WEBM, MPEG_TS, MP3, WAVE, OGG, ADTS, FLAC];
@@ -107,6 +108,8 @@ export function canTryWebCodecs(from: FileFormat, to: FileFormat): boolean {
   return /^video\//.test(from.mime) || (!target.video && /^audio\//.test(from.mime));
 }
 
+/** The same, while the file is still being opened and looked at */
+const OPEN_SECONDS = 180;
 /** Give up if nothing happens for this many seconds (some hardware encoders hang). */
 const STALL_SECONDS = 30;
 
@@ -141,9 +144,67 @@ async function isHighBitDepth(track: InputVideoTrack): Promise<boolean> {
   }
 }
 
+/** How a size limit is shared out, in bits per second */
+interface SizePlan {
+  /** What the picture may have */
+  video: number;
+  /** What the sound is encoded at, while it lasts */
+  audio: number;
+  /** The same spread over the whole length: sound may end long before the picture does */
+  audioShare: number;
+  /** The sound is small enough to be copied into this plan */
+  copiesAudio: boolean;
+  /** The most the picture has now: the whole file's bitrate, known without going through its packets */
+  source: number;
+}
+
+/** Whether a copy of this sound plays in the target */
+async function canCopyAudio(track: InputAudioTrack, codec: AudioCodec, target: Target): Promise<boolean> {
+  // TS has no name for MP3 at low sample rates
+  const fits = !target.copiesVideoOnly || codec !== "mp3" || await track.getSampleRate() >= 32000;
+  return target.copyAudio.includes(codec) && fits;
+}
+
+/** Shares out the size limit, with the sound that will really be written, so a tight one is met in one encode */
+async function planSize(budgetBytes: number, size: number, duration: number, audio: InputAudioTrack | null, target: Target): Promise<SizePlan | undefined> {
+  if (!(budgetBytes > 0 && duration > 0)) return undefined;
+  const total = Math.floor(budgetBytes * 8 * 0.92 / duration);
+  const lasts = audio ? Math.min(Math.max((await audio.computeDuration() - Math.max(await audio.getFirstTimestamp(), 0)) / duration, 0), 1) : 0;
+  const share = (audioBps: number, copiesAudio: boolean): SizePlan => ({
+    // Encoders only take whole numbers
+    video: Math.max(Math.floor(total - audioBps * lasts), 50_000), audio: Math.ceil(audioBps), audioShare: audioBps * lasts, copiesAudio, source: size * 8 / duration,
+  });
+  const codec = await audio?.getCodec();
+  if (!audio || !codec) return share(0, false);
+
+  const numberOfChannels = await audio.getNumberOfChannels(), sampleRate = await audio.getSampleRate();
+  let bps = total >= 4_000_000 && numberOfChannels > 2 ? 384_000 : total >= 1_000_000 ? 160_000 : audioFor(total, true);
+  // Some browsers (Chrome on Windows) have no AAC below 96 kb/s
+  if (bps < 96_000 && target.audio === "aac" && !await canEncodeAudio("aac", { numberOfChannels, sampleRate, bitrate: bps })) bps = 96_000;
+  if (await canCopyAudio(audio, codec, target)) {
+    // A few seconds tell enough
+    const own = (await audio.computePacketStats(500)).averageBitrate;
+    if (own <= bps * 1.1 || own <= total * 0.1) return share(own, true);
+  }
+  return share(bps, false);
+}
+
+/** The plan for sound that has to be encoded next to a picture that is copied: it gets what the picture leaves */
+async function planSound(budgetBytes: number, size: number, duration: number, audio: InputAudioTrack, target: Target): Promise<SizePlan | undefined> {
+  const plan = await planSize(budgetBytes, size, duration, audio, target);
+  if (!plan) return undefined;
+  const lasts = plan.audio ? plan.audioShare / plan.audio : 0;
+  const picture = plan.source - (await audio.computePacketStats(500)).averageBitrate * lasts;
+  const room = lasts > 0 ? Math.floor((budgetBytes * 8 * 0.92 / duration - picture) / lasts) : 0;
+  const bps = Math.min(Math.max(room, TIGHT_AUDIO_BPS), 160_000);
+  const numberOfChannels = await audio.getNumberOfChannels(), sampleRate = await audio.getSampleRate();
+  const works = bps >= 96_000 || target.audio !== "aac" || await canEncodeAudio("aac", { numberOfChannels, sampleRate, bitrate: bps });
+  return { ...plan, audio: works ? bps : 96_000, copiesAudio: true };
+}
+
 async function videoOptions(
   track: InputVideoTrack, target: Target, container: OutputFormat, hardwareAcceleration: Acceleration,
-  settings?: ConvertSettings, budgetBytes?: number
+  settings?: ConvertSettings, makePlan?: () => Promise<SizePlan | undefined>
 ): Promise<ConversionVideoOptions> {
   const codec = await track.getCodec();
   if (!codec || !target.video) throw new Unsupported("unknown video codec");
@@ -178,8 +239,10 @@ async function videoOptions(
   height += height % 2;
 
   const hasChoices = settings && changesVideo(settings);
-  // This reads the whole track, and VP9 goes by quality alone
-  const averageBitrate = hasChoices || target.video !== "vp9" ? (await track.computePacketStats()).averageBitrate : 0;
+  // Only now that it is known to be encoded: a copied picture has the size it has
+  const plan = await makePlan?.();
+  // Without a plan this reads the whole track, and VP9 goes by quality alone
+  const averageBitrate = plan && !hasChoices ? plan.source : hasChoices || target.video !== "vp9" ? (await track.computePacketStats()).averageBitrate : 0;
   if (hasChoices) {
     const chosen = chosenVideoOptions(settings, target.video, width, height, averageBitrate);
     if (!chosen || !await canEncodeVideo(chosen.codec, { ...chosen, hardwareAcceleration })) throw new Unsupported("chosen video settings");
@@ -191,20 +254,17 @@ async function videoOptions(
   let bitrate = Math.max(Math.round(averageBitrate * 1.5) || 0, 200_000);
   let quantizer = 22;
   // Plenty of room under a size limit: spend it on a finer encode, so the copy is as close to the source as possible
-  if (budgetBytes && budgetBytes > 0) {
-    const duration = await track.computeDuration();
-    // Never below 200 kb/s, so a long video at a small limit keeps a cap instead of losing it
-    const room = duration > 0 ? Math.max(Math.floor(budgetBytes * 8 * 0.92 / duration) - 192_000, 200_000) : 0;
-    if (room >= averageBitrate * 2) {
+  if (plan) {
+    if (plan.video >= averageBitrate * 2) {
       quantizer = 17;
-      bitrate = Math.min(Math.max(Math.round(averageBitrate * 3), 200_000), room);
-    } else if (room > 0) {
-      bitrate = Math.min(bitrate, room);
+      bitrate = Math.min(Math.max(Math.round(averageBitrate * 3), 200_000), plan.video);
+    } else {
+      bitrate = Math.min(bitrate, plan.video);
     }
   }
   // Constant quality, like FFmpeg's default. H.264 encoders without it aim for a bitrate instead.
   // With a size limit the bitrate is a real cap: a quantizer alone (which encoders prefer when they have one) has none
-  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality(budgetBytes && budgetBytes > 0 ? { bitrate } : { quantizer, bitrate });
+  const quality = target.video === "vp9" ? new Quality(0.8) : new Quality(plan ? { bitrate } : { quantizer, bitrate });
   if (!await canEncodeVideo(target.video, { width, height, quality, hardwareAcceleration })) throw new Unsupported("video encoder missing", true);
 
   return {
@@ -230,20 +290,19 @@ async function soundOptions(track: InputAudioTrack, codec: AudioCodec, to: "aac"
   return { codec: to, quality, sampleRate: rate };
 }
 
-async function audioOptions(track: InputAudioTrack, target: Target, settings?: ConvertSettings): Promise<ConversionAudioOptions> {
+/** @param plan The size plan, when the picture is encoded to it */
+async function audioOptions(track: InputAudioTrack, target: Target, settings?: ConvertSettings, plan?: SizePlan): Promise<ConversionAudioOptions> {
   const codec = await track.getCodec();
   if (!codec) return { discard: true }; // e.g. Apple's spatial audio next to the normal track
   const chosen = settings && await chosenAudioOptions(settings, track, codec, target.audio as "aac" | "opus");
   if (chosen === null) throw new Unsupported("chosen sound settings");
   if (chosen) return chosen;
-  // TS has no name for MP3 at low sample rates
-  const fits = !target.copiesVideoOnly || codec !== "mp3" || await track.getSampleRate() >= 32000;
-  if (target.copyAudio.includes(codec) && fits) return {};
+  if ((!plan || plan.copiesAudio) && await canCopyAudio(track, codec, target)) return {};
   if (!target.audio) throw new Unsupported(`${codec} audio needs re-encoding`);
   if (!target.video || target.audio === "pcm-s16") return soundOptions(track, codec, target.audio);
 
   const numberOfChannels = await track.getNumberOfChannels();
-  const quality = new Quality({ bitrate: numberOfChannels > 2 ? 384_000 : target.audio === "aac" ? 160_000 : 128_000 });
+  const quality = new Quality({ bitrate: plan ? plan.audio : numberOfChannels > 2 ? 384_000 : target.audio === "aac" ? 160_000 : 128_000 });
   for (const sampleRate of [await track.getSampleRate(), 48000]) {
     if (await canEncodeAudio(target.audio, { numberOfChannels, sampleRate, quality })) {
       return { codec: target.audio, quality, sampleRate };
@@ -314,6 +373,8 @@ async function checkWavLength(bytes: Uint8Array, track: InputAudioTrack) {
  * @param isCancelled Checked regularly while converting.
  * @param onProgress Called with a number from 0 to 1.
  * @param settings What the user chose, if anything.
+ * @param budgetBytes The size the result should fit; `maxBytes` is the most that is still acceptable. Throws {@link CannotFit} when no encode could be that small.
+ * @param source The file, read piece by piece, when `file.bytes` is empty because it wasn't read into memory.
  */
 export async function convertWithWebCodecs(
   file: FileData,
@@ -322,7 +383,9 @@ export async function convertWithWebCodecs(
   onProgress?: (progress: number) => void,
   hardwareAcceleration: Acceleration = "no-preference",
   settings?: ConvertSettings,
-  budgetBytes?: number
+  budgetBytes?: number,
+  source?: Blob,
+  maxBytes = budgetBytes
 ): Promise<FileData | null> {
   const target = TARGETS[to.format];
   // FFmpeg applies settings to these, as the panel describes what it can do
@@ -330,13 +393,13 @@ export async function convertWithWebCodecs(
 
   const run = (acceleration: Acceleration) => () => isCancelled()
     ? Promise.resolve<Outcome>("unsupported")
-    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings, budgetBytes);
+    : tryConversion(file, to, target, isCancelled, onProgress, acceleration, settings, budgetBytes, source, maxBytes);
   let { result, hadCompany } = await inTurn(run(hardwareAcceleration));
   // Hardware codecs can run out of room, so try again with nothing else going on
   const again = hadCompany && (result === "failed" || result === "busy");
   if (again) ({ result } = await inTurn(run(hardwareAcceleration), true));
-  // Hardware decoders reject some files that the browser's software decoder can read
-  if (result === "failed" && target.video && hardwareAcceleration === "no-preference") {
+  // Hardware decoders reject some files that the browser's software decoder can read, and some encoders hang
+  if ((result === "failed" || result === "busy") && target.video && hardwareAcceleration === "no-preference") {
     ({ result } = await inTurn(run("prefer-software"), again));
   }
   return typeof result === "string" ? null : result;
@@ -347,11 +410,12 @@ type Outcome = FileData | "unsupported" | "busy" | "failed";
 
 async function tryConversion(
   file: FileData, to: FileFormat, target: Target, isCancelled: () => boolean, onProgress: ((progress: number) => void) | undefined,
-  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined, budgetBytes?: number
+  hardwareAcceleration: Acceleration, settings: ConvertSettings | undefined, budgetBytes?: number, source?: Blob, maxBytes = budgetBytes
 ): Promise<Outcome> {
-  const input = new Input({ formats: INPUT_FORMATS, source: new BufferSource(file.bytes) });
+  const input = new Input({ formats: INPUT_FORMATS, source: source ? new BlobSource(source) : new BufferSource(file.bytes) });
   let conversion: Conversion | undefined;
-  let idleSeconds = 0;
+  // Opening a big file on a slow disk shows no progress: it gets longer than the encoder does
+  let idleSeconds = 0, patience = OPEN_SECONDS;
   let watchdog: ReturnType<typeof setInterval> | undefined;
 
   const convert = async (): Promise<Uint8Array> => {
@@ -377,6 +441,30 @@ async function tryConversion(
       if (length < end && length > end - 0.2) end = length;
     }
 
+    let plan: SizePlan | undefined;
+    let picture: ConversionVideoOptions = { discard: true };
+    if (target.video) {
+      const size = source?.size ?? file.bytes.length;
+      const lengthOf = async () => {
+        const kept = mainAudio ? [mainVideo!, mainAudio] : [mainVideo!];
+        return await input.computeDuration(kept) - Math.max(await input.getFirstTimestamp(kept), 0);
+      };
+      const makePlan = async () => {
+        if (!budgetBytes) return undefined;
+        const duration = await lengthOf();
+        plan = await planSize(budgetBytes, size, duration, mainAudio, target);
+        if (plan && !canFit(maxBytes ?? budgetBytes, duration, !!mainAudio, Math.min(plan.audioShare, TIGHT_AUDIO_BPS))) throw new CannotFit("too long to fit under the size limit");
+        // This browser's lowest AAC bitrate may be too much where FFmpeg's isn't
+        if (plan && !canFit(maxBytes ?? budgetBytes, duration, !!mainAudio, plan.audioShare)) throw new Unsupported("sound too big for the size limit");
+        return plan;
+      };
+      picture = await videoOptions(mainVideo!, target, container, hardwareAcceleration, settings, makePlan);
+      const codec = await mainAudio?.getCodec();
+      if (!picture.codec && budgetBytes && mainAudio && codec && !await canCopyAudio(mainAudio, codec, target)) {
+        plan = await planSound(budgetBytes, size, await lengthOf(), mainAudio, target);
+      }
+    }
+
     const output = new Output({ format: container, target: new BufferTarget() });
     conversion = await Conversion.init({
       input,
@@ -385,9 +473,9 @@ async function tryConversion(
       tracks: target.video ? "all" : "primary",
       video: track => !target.video || track.id !== mainVideo?.id
         ? { discard: true }
-        : videoOptions(track, target, container, hardwareAcceleration, settings, budgetBytes),
+        : picture,
       // A playback copy keeps the main sound only (what players play); the size plan counts that one
-      audio: track => target.playback && track.id !== mainAudio?.id ? { discard: true } : audioOptions(track, target, settings),
+      audio: track => target.playback && track.id !== mainAudio?.id ? { discard: true } : audioOptions(track, target, settings, plan),
       // Audio often starts a few milliseconds early (encoder delay), which some containers can't store
       copy: { mode: copiesSound ? "forced" : "preferred", shiftTolerance: 0.1 },
       ...(end ? { trim: { end } } : {}),
@@ -409,6 +497,8 @@ async function tryConversion(
       onProgress?.(progress);
     };
     if (isCancelled()) throw new Unsupported("cancelled");
+    idleSeconds = 0;
+    patience = STALL_SECONDS;
     await conversion.execute();
     const buffer = (output.target as BufferTarget).buffer;
     if (!buffer?.byteLength) throw new Unsupported("empty output");
@@ -428,13 +518,14 @@ async function tryConversion(
         watchdog = setInterval(() => {
           idleSeconds += 0.25;
           if (isCancelled()) reject(new Unsupported("cancelled"));
-          else if (idleSeconds >= STALL_SECONDS) reject(new Unsupported("stalled", true));
+          else if (idleSeconds >= patience) reject(new Unsupported("stalled", true));
         }, 250);
       }),
     ]);
     console.info(`[webcodecs] ${file.name} → ${to.format}`);
     return { name: getBaseName(file.name) + "." + to.extension, bytes };
   } catch (e) {
+    if (e instanceof CannotFit) throw e;
     console.info(`[webcodecs] "${file.name}" → ${to.format} not possible:`, e instanceof Unsupported ? e.message : e);
     if (!(e instanceof Unsupported)) return "failed";
     return e.mayBeBusy ? "busy" : "unsupported";

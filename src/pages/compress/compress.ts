@@ -32,6 +32,8 @@ const many = () => videos.length > 1;
 const extOf = (name: string) => name.split(".").pop()?.toLowerCase() ?? "";
 const isGif = (file: File) => extOf(file.name) === "gif";
 const sum = (sizes: number[]) => sizes.reduce((a, b) => a + b, 0);
+/** The type of what was written: MOV and TS come back as MP4, a WebM fallback as WebM */
+const mimeOfName = (name: string) => ({ mp4: "video/mp4", webm: "video/webm", mkv: "video/x-matroska", gif: "image/gif" } as Record<string, string>)[extOf(name)] ?? "application/octet-stream";
 /** "184 MB", "61.5 MB", "38 KB" */
 function size(bytes: number): string {
   const [value, unit] = bytes < 1000 ? [bytes, "bytes"] : bytes < MB ? [bytes / 1024, "KB"] : bytes < 1000 * MB ? [bytes / MB, "MB"] : [bytes / MB / 1024, "GB"];
@@ -251,7 +253,7 @@ async function compressAll(signal: AbortSignal) {
         compressCodec, compressWebm, compressQuality, notes, { signal, onProgress: progress, onStep: now => step(now, limit) });
       return {
         name: out.name,
-        blob: out.bytes === bytes ? file : new Blob([out.bytes as BlobPart], { type: out.name === file.name ? file.type : "video/webm" }),
+        blob: out.bytes === bytes ? file : new Blob([out.bytes as BlobPart], { type: out.name === file.name ? file.type : mimeOfName(out.name) }),
         reason: notes.find(n => n.reason !== "metadata-kept")?.reason,
         metadataKept: notes.some(n => n.reason === "metadata-kept"),
       };
