@@ -15,6 +15,7 @@
  */
 import type { CompressionNote, CompressionStep, CompressQuality, PlaybackTarget } from "../compress.ts";
 import { useOwnAssetsOnly } from "../cdn.ts";
+import { settings } from "../settings/store.ts";
 
 const VERSION = 1;
 
@@ -23,6 +24,9 @@ export const isEmbedded = window.parent !== window || new URLSearchParams(locati
 
 // A framed Morph.it loads its encoders from this site only, never from jsDelivr or unpkg
 if (isEmbedded) useOwnAssetsOnly();
+// Nobody sees the cache question in a hidden frame, so keep encoders: downloaded once, not at every visit.
+// This is the frame's own storage, apart from the site's.
+if (isEmbedded && !settings.cacheModels) settings.cacheModels = "yes";
 
 type Speed = "fast" | "balanced" | "quality";
 type Codec = "h264" | "h265";
@@ -37,6 +41,8 @@ interface CompressRequest {
   codec?: Codec;
   speed?: Speed;
   quality?: CompressQuality;
+  /** Lower resolution and frame rate when the size is too tight to keep them sharp */
+  fit?: boolean;
 }
 
 interface ConvertRequest {
@@ -171,6 +177,7 @@ async function compress(request: CompressRequest, reply: (message: Record<string
         signal: stop.signal,
         onProgress: part => reply({ type: "morph:progress", part }),
         onStep: (step: CompressionStep) => reply({ type: "morph:step", step }),
+        fit: request.fit === true,
       },
     );
 

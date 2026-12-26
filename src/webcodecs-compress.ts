@@ -1,5 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import type { CompressionWatch } from "./compress.ts";
+import { fitToBitrate } from "./fit-size.ts";
 import {
   Input, Output, Conversion, BufferSource, BufferTarget,
   Mp4OutputFormat, WebMOutputFormat, MkvOutputFormat,
@@ -57,6 +58,8 @@ interface ConversionOptions {
   hwAccel: "prefer-hardware" | "prefer-software";
   audioBitrate?: number;
   frameRate?: number;
+  width?: number;
+  height?: number;
 }
 
 export async function compressVideoWebCodecs(
@@ -120,6 +123,7 @@ export async function compressVideoWebCodecs(
 
     // ── Bitrate calculation ──
     let videoBitrate: number;
+    const sizing: Pick<ConversionOptions, "width" | "height" | "frameRate"> = {};
     let generousBitrate = 0; // target bitrate without efficiency penalty (for VP9 first-pass)
     if (targetBytes > 0) {
       const safeTarget = targetBytes * 0.97;
@@ -142,6 +146,10 @@ export async function compressVideoWebCodecs(
       }
 
       videoBitrate = Math.max(Math.floor(targetVideoBitrate * efficiency), 50000);
+      if (watch.fit && videoTrack) {
+        Object.assign(sizing, fitToBitrate(videoTrack.displayWidth, videoTrack.displayHeight, originalFps, targetVideoBitrate));
+        if (sizing.height) console.log(`[compress] ${videoTrack.displayWidth}x${videoTrack.displayHeight} → ${sizing.width}x${sizing.height}${sizing.frameRate ? ` at ${sizing.frameRate} fps` : ""} to stay sharp`);
+      }
     } else if (crf !== undefined) {
       const inputBitrate = (file.bytes.length * 8) / duration;
       const crfScale = Math.pow(2, (23 - crf) / 6);
@@ -156,7 +164,7 @@ export async function compressVideoWebCodecs(
 
     // ── First attempt ──
     const firstAttempt = () => attemptConversion(makeInput(), makeOutput(), {
-      videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel,
+      videoCodec, videoBitrate, audioCodec, hasAudio, hwAccel, ...sizing,
       ...(targetBytes > 0 ? {} : { audioBitrate }),
     }, watch);
     const result = await firstAttempt().catch(e => {
@@ -219,7 +227,7 @@ export async function compressVideoWebCodecs(
       watch.onStep?.("again");
       const br = calibrate(lastBitrate, lastSize);
       const res = await attemptConversion(makeInput(), makeOutput(), {
-        videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel,
+        videoCodec, videoBitrate: br, audioCodec, hasAudio, hwAccel, ...sizing,
       }, watch);
       if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
       track(res, br, outputName);
@@ -232,7 +240,8 @@ export async function compressVideoWebCodecs(
       const res = await attemptConversion(makeInput(), makeOutput(), {
         videoCodec, videoBitrate: br, audioCodec, hasAudio,
         hwAccel: "prefer-software", audioBitrate: 64000,
-        ...(reducedFps > 0 ? { frameRate: reducedFps } : {}),
+        ...sizing,
+        ...(reducedFps > 0 ? { frameRate: Math.min(reducedFps, sizing.frameRate ?? Infinity) } : {}),
       }, watch);
       if (res && res.byteLength <= targetBytes) return { name: outputName, bytes: new Uint8Array(res) };
       track(res, br, outputName);
@@ -325,7 +334,11 @@ async function attemptConversion(
   if (opts.frameRate) videoConfig.frameRate = opts.frameRate;
   // H.264 and H.265 can't encode odd dimensions, so round down by a pixel
   const srcTrack = await input.getPrimaryVideoTrack();
-  if (opts.videoCodec !== "vp9" && srcTrack && (srcTrack.displayWidth % 2 || srcTrack.displayHeight % 2)) {
+  if (opts.width && opts.height) {
+    videoConfig.width = opts.width;
+    videoConfig.height = opts.height;
+    videoConfig.fit = "fill";
+  } else if (opts.videoCodec !== "vp9" && srcTrack && (srcTrack.displayWidth % 2 || srcTrack.displayHeight % 2)) {
     videoConfig.width = Math.max(2, srcTrack.displayWidth & ~1);
     videoConfig.height = Math.max(2, srcTrack.displayHeight & ~1);
     videoConfig.fit = "fill";

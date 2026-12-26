@@ -1,7 +1,9 @@
 import type { FileData } from "./FormatHandler.ts";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
+import { fitToBitrate } from "./fit-size.ts";
 import type { LogEvent } from "@ffmpeg/ffmpeg";
 import { cdnUrlPreload, cdnFetch } from "./cdn.ts";
+import { cachedFetch, getCachePref } from "./cached-fetch.ts";
 
 /** What is happening to a file, for a page that shows it */
 export type CompressionStep =
@@ -18,6 +20,8 @@ export interface CompressionWatch {
   /** Part of the current try that is done, from 0 to 1, or null when it can't be known */
   onProgress?(part: number | null): void;
   onStep?(step: CompressionStep): void;
+  /** Lower the resolution and frame rate when the size limit is too tight to keep them sharp */
+  fit?: boolean;
 }
 
 /** Coerce FFmpeg readFile result to Uint8Array without unnecessary copies */
@@ -50,7 +54,7 @@ class Engine {
       this.watch.onProgress?.(null);
       const coreURL = await cdnUrlPreload("ffmpegCore");
       this.watch.signal?.throwIfAborted();
-      await this.ff.load({ coreURL });
+      await this.ff.load(await ffmpegUrls(coreURL));
     }
     return this.ff;
   }
@@ -139,6 +143,33 @@ class Engine {
       ff.off("progress", onProgress);
       ff.off("log", onLog);
     }
+  }
+}
+
+let cachedCore: Promise<{ coreURL: string; wasmURL: string }> | null = null;
+
+/**
+ * With caching on, FFmpeg's core (34 MB) comes out of the Cache API through blob URLs, so it is
+ * downloaded once instead of whenever the browser's own cache has let it go.
+ */
+async function ffmpegUrls(coreURL: string): Promise<{ coreURL: string; wasmURL?: string }> {
+  if (getCachePref() !== "yes") return { coreURL };
+  cachedCore ??= (async () => {
+    const js = new URL(coreURL, location.href).href;
+    const blobUrl = async (url: string, type: string) => {
+      const response = await cachedFetch(url);
+      if (!response.ok) throw new Error(`${url}: ${response.status}`);
+      return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+    };
+    const [core, wasm] = await Promise.all([blobUrl(js, "text/javascript"), blobUrl(js.replace(/\.js$/, ".wasm"), "application/wasm")]);
+    return { coreURL: core, wasmURL: wasm };
+  })();
+  try {
+    return await cachedCore;
+  } catch (e) {
+    cachedCore = null;
+    console.warn("[compress] FFmpeg could not come from the cache, loading it directly:", e);
+    return { coreURL };
   }
 }
 
@@ -567,16 +598,43 @@ async function compressVideo(
     ? ["-c:a", audioCodec, "-b:a", "96k"]
     : ["-an"];
 
+  // Heavy squeeze: drop to 30 fps / a smaller picture rather than smear every frame
+  const sizeArgs: string[] = [];
+  if (watch.fit) {
+    const dims = probeLog.match(/Video:.*?\b(\d{2,5})x(\d{2,5})\b/);
+    const fps = Number((probeLog.match(/Video:.*?([\d.]+) fps/) ?? probeLog.match(/Video:.*?([\d.]+) tbr/))?.[1] ?? 0);
+    if (dims) {
+      const sizing = fitToBitrate(Number(dims[1]), Number(dims[2]), fps, videoBitrate);
+      if (sizing.width && sizing.height) sizeArgs.push("-vf", `scale=${sizing.width}:${sizing.height}:flags=lanczos`);
+      if (sizing.frameRate) sizeArgs.push("-r", String(sizing.frameRate));
+      if (sizeArgs.length) console.log(`[compress] ${dims[1]}x${dims[2]} → ${sizeArgs.join(" ")} to stay sharp`);
+    }
+  }
+
   // Single-pass ABR: direct bitrate targeting for tight size control
+  const encodeAt = (bitrate: number) => engine.execWithProgress([
+    "-hide_banner", "-y", "-i", inputName,
+    "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs,
+    "-b:v", String(bitrate), "-maxrate", String(Math.floor(bitrate * 1.5)), "-bufsize", String(bitrate * 2),
+    ...sizeArgs,
+    ...audioArgs,
+    ...privacyArgs(),
+    outputName,
+  ], duration, stallTimeout);
+  let bytes: Uint8Array;
   try {
-    await engine.execWithProgress([
-      "-hide_banner", "-y", "-i", inputName,
-      "-c:v", videoCodec, ...pixFmtArgs, ...speedArgs,
-      "-b:v", String(videoBitrate),
-      ...audioArgs,
-      ...privacyArgs(),
-      outputName,
-    ], duration, stallTimeout);
+    await encodeAt(videoBitrate);
+    bytes = await engine.read(outputName);
+    // Single-pass rate control can overshoot (VP9 realtime especially): up to two corrected retries
+    let bitrate = videoBitrate;
+    for (let attempt = 0; attempt < 2 && bytes.length > targetBytes && bitrate > 50000; attempt++) {
+      bitrate = Math.max(Math.floor(bitrate * (safeTarget / bytes.length) * 0.95), 50000);
+      console.log(`[compress] ${(bytes.length / 1048576).toFixed(2)} MB overshot, retrying at ${Math.round(bitrate / 1000)} kb/s`);
+      watch.signal?.throwIfAborted();
+      await encodeAt(bitrate);
+      const retry = await engine.read(outputName);
+      if (retry.length < bytes.length) bytes = retry;
+    }
   } catch (e) {
     watch.signal?.throwIfAborted();
     // If H.265 failed or stalled, reload FFmpeg and fall back to H.264
@@ -589,8 +647,6 @@ async function compressVideo(
     await engine.remove(inputName);
     throw e;
   }
-
-  const bytes = await engine.read(outputName);
 
   await engine.remove(inputName, outputName);
 
