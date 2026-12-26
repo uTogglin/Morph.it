@@ -35,9 +35,9 @@ const PATIENCE = { fast: 90, balanced: 150, quality: 420 } as const;
  * Presets, how long each takes against the one the tests are made at, and how much bigger whole parts come out than the
  * tests say. Slower ones look better at the same size.
  */
-const PRESETS = [[8, 3, 1.14], [9, 1.6, 1.08], [10, 1, 1]] as const;
-/** A slower preset is used while the encode still ends within this */
-const COMFORT = { fast: 0, balanced: 50, quality: 300 } as const;
+const PRESETS = [[6, 5.2, 1.06], [8, 3, 1.14], [9, 1.6, 1.08], [10, 1, 1]] as const;
+/** A slower preset is used while the encode still ends within this: the slowest one, and those between */
+const COMFORT = { fast: [0, 0], balanced: [50, 160], quality: [300, 300] } as const;
 /** No sign of work from any encoder for this long means they hang */
 const STALL_MS = 60_000;
 const SHORT_SIDES = [1440, 1080, 720, 540, 480, 360];
@@ -301,7 +301,7 @@ export async function compressVideoAv1(
     }
     const time = secondsAt(share, encoders);
     if (aimed(shrunk) > COARSEST || time > PATIENCE[speed] * 1.5) return null;
-    const [preset, cost, bigger] = PRESETS.find(p => time * p[1] <= COMFORT[speed]) ?? PRESETS[2];
+    const [preset, cost, bigger] = PRESETS.find((p, i) => time * p[1] <= COMFORT[speed][i ? 1 : 0]) ?? PRESETS.at(-1)!;
     level += Math.log(bigger);
     const planned = Math.min(Math.max(aimed(shrunk), FINEST), COARSEST);
     console.log(`[av1] ${picture.width}x${picture.height}${rate ? ` at ${rate} fps` : ""}, preset ${preset}, rate factor ${planned.toFixed(1)}, ${encoders} encoders, about ${Math.round(time * cost)} s`);
