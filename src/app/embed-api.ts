@@ -1,0 +1,110 @@
+/**
+ * Lets another page that has Morph.it in a frame (or opened it) compress a file here, such as the
+ * AutoCompressUploads plugin for Vencord. The file never leaves the user's device: it goes from the
+ * other page to this one by postMessage, is compressed here, and comes back the same way.
+ *
+ *   → { type: "morph:ping" }                                   ← { type: "morph:ready", version }
+ *   → { type: "morph:compress", id, file, targetBytes, ... }   ← morph:step, morph:progress, then morph:done or morph:error
+ *   → { type: "morph:cancel", id }
+ *
+ * Answers go only to the window that asked, at its own origin.
+ */
+import type { CompressionNote, CompressionStep, CompressQuality } from "../compress.ts";
+
+const VERSION = 1;
+
+type Speed = "fast" | "balanced" | "quality";
+type Codec = "h264" | "h265";
+
+interface CompressRequest {
+  type: "morph:compress";
+  id: string;
+  file: Blob;
+  name?: string;
+  /** Largest size the result may have. 0 compresses by quality alone. */
+  targetBytes: number;
+  codec?: Codec;
+  speed?: Speed;
+  quality?: CompressQuality;
+}
+
+const jobs = new Map<string, AbortController>();
+const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
+  allowed.includes(value as T) ? value as T : fallback;
+
+window.addEventListener("message", event => {
+  const data = event.data;
+  if (!data || typeof data !== "object" || typeof data.type !== "string" || !data.type.startsWith("morph:")) return;
+  const source = event.source as Window | null;
+  if (!source || source === window || typeof (source as Window).postMessage !== "function") return;
+
+  const reply = (message: Record<string, unknown>) =>
+    source.postMessage({ ...message, id: data.id }, { targetOrigin: event.origin || "*" });
+
+  switch (data.type) {
+    case "morph:ping":
+      reply({ type: "morph:ready", version: VERSION });
+      break;
+    case "morph:cancel":
+      jobs.get(String(data.id))?.abort();
+      break;
+    case "morph:compress":
+      if (typeof data.id !== "string" || !(data.file instanceof Blob) || !(Number(data.targetBytes) >= 0)) {
+        reply({ type: "morph:error", message: "Bad request" });
+        break;
+      }
+      if (jobs.has(data.id)) break;
+      void compress(data as CompressRequest, reply);
+      break;
+  }
+});
+
+async function compress(request: CompressRequest, reply: (message: Record<string, unknown>) => void) {
+  const stop = new AbortController();
+  jobs.set(request.id, stop);
+  try {
+    const { applyFileCompression, QUALITY_PRESETS } = await import("../compress.ts");
+    const name = request.name || (request.file instanceof File ? request.file.name : "file");
+    const bytes = new Uint8Array(await request.file.arrayBuffer());
+    const quality = pick(request.quality, ["small", "balanced", "best"] as const, "balanced");
+    const notes: CompressionNote[] = [];
+
+    const [out] = await applyFileCompression(
+      [{ name, bytes }],
+      Math.floor(Number(request.targetBytes)),
+      "auto",
+      pick(request.speed, ["fast", "balanced", "quality"] as const, "balanced"),
+      QUALITY_PRESETS[quality].crf,
+      pick(request.codec, ["h264", "h265"] as const, "h264"),
+      false,
+      quality,
+      notes,
+      {
+        signal: stop.signal,
+        onProgress: part => reply({ type: "morph:progress", part }),
+        onStep: (step: CompressionStep) => reply({ type: "morph:step", step }),
+      },
+    );
+
+    const kept = out.bytes === bytes;
+    reply({
+      type: "morph:done",
+      name: out.name,
+      // null: the original was the better file, so the asker keeps its own copy
+      file: kept ? null : new Blob([out.bytes as BlobPart]),
+      size: kept ? request.file.size : out.bytes.length,
+      reason: notes.find(n => n.reason !== "metadata-kept")?.reason ?? null,
+    });
+  } catch (error) {
+    reply({
+      type: "morph:error",
+      aborted: stop.signal.aborted,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    jobs.delete(request.id);
+  }
+}
+
+/** True when another page has this one in a frame, so prompts meant for a visitor are left out */
+export const isEmbedded = window.parent !== window || new URLSearchParams(location.search).has("embed");
