@@ -826,3 +826,79 @@ async function compressAll(
 
   return result;
 }
+
+// ── Playback formats ──
+
+/** Formats that Discord and most apps show or play inline */
+export type PlaybackTarget = "mp4" | "mp3" | "flac" | "png" | "jpg";
+
+/**
+ * Turns a file that apps can't show or play (MKV, AVI, WMA, HEIC, TIFF…) into one they can.
+ * Video becomes H.264/AAC MP4: copied without re-encoding where the browser can, else encoded.
+ * Pictures are turned upright and lose their metadata (such as location) on the way.
+ */
+export function convertForPlayback(file: FileData, target: PlaybackTarget, watch: CompressionWatch = {}): Promise<FileData> {
+  const name = `${file.name.replace(/\.[^.]+$/, "") || "file"}.${target}`;
+  if (target === "png" || target === "jpg") return convertPicture(file, target, name, watch);
+
+  return withEngine(watch, async engine => {
+    watch.onStep?.("encoding");
+    watch.onProgress?.(0);
+    if (target === "mp4") {
+      const fast = await mp4WithWebCodecs(file, watch);
+      if (fast) return { name, bytes: fast.bytes };
+    }
+
+    const input = `play_in.${getExt(file.name) || "bin"}`;
+    const output = `play_out.${target}`;
+    await engine.write(input, file.bytes);
+    try {
+      const duration = parseDuration(await engine.execWithLog(["-hide_banner", "-i", input]));
+      const codec = target === "mp4"
+        ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+        : target === "mp3"
+          ? ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+          : ["-vn", "-c:a", "flac", "-compression_level", "8"];
+      // Subtitles and data streams often can't go into the new container
+      await engine.execWithProgress(["-hide_banner", "-y", "-i", input, "-sn", "-dn", ...privacyArgs(), ...codec, output], duration);
+      const bytes = await engine.read(output);
+      if (!bytes.length) throw new Error("empty output");
+      return { name, bytes };
+    } finally {
+      await engine.remove(input, output);
+    }
+  });
+}
+
+/** The browser's own codecs: much faster, and a plain copy when the video is H.264 already */
+async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch): Promise<FileData | null> {
+  try {
+    const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
+    const mp4 = { name: "MPEG-4 Part 14", format: "mp4", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
+    return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part));
+  } catch (e) {
+    watch.signal?.throwIfAborted();
+    console.warn(`[convert] WebCodecs couldn't make an MP4 of "${file.name}", using FFmpeg:`, e);
+    return null;
+  }
+}
+
+async function convertPicture(file: FileData, target: "png" | "jpg", name: string, watch: CompressionWatch): Promise<FileData> {
+  watch.onStep?.("encoding");
+  watch.onProgress?.(null);
+  await ensureMagick();
+  watch.signal?.throwIfAborted();
+  const { ImageMagick, MagickFormat } = await import("@imagemagick/magick-wasm");
+  await yieldToBrowser();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const bytes = ImageMagick.read(file.bytes as any, (img: any) => {
+    img.autoOrient();
+    img.strip();
+    if (target === "jpg") img.quality = 92;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return img.write(target === "jpg" ? MagickFormat.Jpeg : MagickFormat.Png, (out: any) => new Uint8Array(out));
+  }) as Uint8Array;
+  watch.onProgress?.(1);
+  if (!bytes.length) throw new Error("empty output");
+  return { name, bytes };
+}

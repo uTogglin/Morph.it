@@ -5,6 +5,7 @@
  *
  *   → { type: "morph:ping" }                                   ← { type: "morph:ready", version }
  *   → { type: "morph:compress", id, file, targetBytes, ... }   ← morph:step, morph:progress, then morph:done or morph:error
+ *   → { type: "morph:convert", id, file, target }              ← the same answers; target is mp4, mp3, flac, png or jpg
  *   → { type: "morph:cancel", id }
  *
  * Videos, pictures and sound are compressed as on the Compress page. A ZIP is packed again at the strongest level.
@@ -12,7 +13,7 @@
  * Answers go only to the window that asked, at its own origin. Nothing here uses the network, and in a
  * frame the encoders come from this site only (see useOwnAssetsOnly in cdn.ts).
  */
-import type { CompressionNote, CompressionStep, CompressQuality } from "../compress.ts";
+import type { CompressionNote, CompressionStep, CompressQuality, PlaybackTarget } from "../compress.ts";
 import { useOwnAssetsOnly } from "../cdn.ts";
 
 const VERSION = 1;
@@ -38,6 +39,17 @@ interface CompressRequest {
   quality?: CompressQuality;
 }
 
+interface ConvertRequest {
+  type: "morph:convert";
+  id: string;
+  file: Blob;
+  name?: string;
+  target: PlaybackTarget;
+}
+
+const TARGETS: readonly PlaybackTarget[] = ["mp4", "mp3", "flac", "png", "jpg"];
+const MIME: Record<PlaybackTarget, string> = { mp4: "video/mp4", mp3: "audio/mpeg", flac: "audio/flac", png: "image/png", jpg: "image/jpeg" };
+
 const jobs = new Map<string, AbortController>();
 const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
   allowed.includes(value as T) ? value as T : fallback;
@@ -57,6 +69,14 @@ window.addEventListener("message", event => {
       break;
     case "morph:cancel":
       jobs.get(String(data.id))?.abort();
+      break;
+    case "morph:convert":
+      if (typeof data.id !== "string" || !(data.file instanceof Blob) || !TARGETS.includes(data.target)) {
+        reply({ type: "morph:error", message: "Bad request" });
+        break;
+      }
+      if (jobs.has(data.id)) break;
+      void convert(data as ConvertRequest, reply);
       break;
     case "morph:compress":
       if (typeof data.id !== "string" || !(data.file instanceof Blob) || !(Number(data.targetBytes) >= 0)) {
@@ -163,6 +183,30 @@ async function compress(request: CompressRequest, reply: (message: Record<string
       size: kept ? request.file.size : out.bytes.length,
       reason: notes.find(n => n.reason !== "metadata-kept")?.reason ?? null,
     });
+  } catch (error) {
+    reply({
+      type: "morph:error",
+      aborted: stop.signal.aborted,
+      message: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    jobs.delete(request.id);
+  }
+}
+
+async function convert(request: ConvertRequest, reply: (message: Record<string, unknown>) => void) {
+  const stop = new AbortController();
+  jobs.set(request.id, stop);
+  try {
+    const { convertForPlayback } = await import("../compress.ts");
+    const name = request.name || (request.file instanceof File ? request.file.name : "file");
+    const bytes = new Uint8Array(await request.file.arrayBuffer());
+    const out = await convertForPlayback({ name, bytes }, request.target, {
+      signal: stop.signal,
+      onProgress: part => reply({ type: "morph:progress", part }),
+      onStep: (step: CompressionStep) => reply({ type: "morph:step", step }),
+    });
+    reply({ type: "morph:done", name: out.name, file: new Blob([out.bytes as BlobPart], { type: MIME[request.target] }), size: out.bytes.length, reason: null });
   } catch (error) {
     reply({
       type: "morph:error",
