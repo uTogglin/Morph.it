@@ -7,6 +7,8 @@
  *   → { type: "morph:compress", id, file, targetBytes, ... }   ← morph:step, morph:progress, then morph:done or morph:error
  *   → { type: "morph:cancel", id }
  *
+ * Videos, pictures and sound are compressed as on the Compress page. A ZIP is packed again at the strongest level.
+ *
  * Answers go only to the window that asked, at its own origin. Nothing here uses the network, and in a
  * frame the encoders come from this site only (see useOwnAssetsOnly in cdn.ts).
  */
@@ -67,10 +69,68 @@ window.addEventListener("message", event => {
   }
 });
 
+/**
+ * Packs a ZIP again with the strongest DEFLATE level. Names, dates and permissions stay the same.
+ * Worth it for a ZIP that was made quickly or stored without compression; files inside that are
+ * already compressed (videos, JPEGs) barely shrink.
+ */
+async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: number) => void): Promise<Uint8Array> {
+  const JSZip = (await import("jszip")).default;
+  const zip = await JSZip.loadAsync(file);
+  signal.throwIfAborted();
+  const unix = Object.values(zip.files).some(entry => entry.unixPermissions != null);
+
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    const stream = zip.generateInternalStream({
+      type: "uint8array",
+      compression: "DEFLATE",
+      compressionOptions: { level: 9 },
+      platform: unix ? "UNIX" : "DOS",
+      comment: (zip as unknown as { comment?: string }).comment,
+    });
+    const onAbort = () => { stream.pause(); reject(signal.reason); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    let shown = 0;
+    stream
+      .on("data", (data: Uint8Array, meta: { percent: number }) => {
+        chunks.push(data);
+        length += data.length;
+        if (meta.percent - shown >= 1) onProgress((shown = meta.percent) / 100);
+      })
+      .on("error", error => { signal.removeEventListener("abort", onAbort); reject(error); })
+      .on("end", () => {
+        signal.removeEventListener("abort", onAbort);
+        const out = new Uint8Array(length);
+        let at = 0;
+        for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
+        resolve(out);
+      })
+      .resume();
+  });
+}
+
 async function compress(request: CompressRequest, reply: (message: Record<string, unknown>) => void) {
   const stop = new AbortController();
   jobs.set(request.id, stop);
   try {
+    const zipName = request.name || (request.file instanceof File ? request.file.name : "");
+    if (/\.zip$/i.test(zipName)) {
+      reply({ type: "morph:step", step: "encoding" });
+      const out = await repackZip(request.file, stop.signal, part => reply({ type: "morph:progress", part }));
+      const smaller = out.length < request.file.size;
+      const target = Math.floor(Number(request.targetBytes));
+      reply({
+        type: "morph:done",
+        name: zipName,
+        file: smaller ? new Blob([out as BlobPart], { type: "application/zip" }) : null,
+        size: smaller ? out.length : request.file.size,
+        reason: !smaller ? "not-smaller" : target > 0 && out.length > target ? "over-target" : null,
+      });
+      return;
+    }
+
     const { applyFileCompression, QUALITY_PRESETS } = await import("../compress.ts");
     const name = request.name || (request.file instanceof File ? request.file.name : "file");
     const bytes = new Uint8Array(await request.file.arrayBuffer());
