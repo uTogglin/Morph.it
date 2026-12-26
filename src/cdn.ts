@@ -78,12 +78,23 @@ const CDN_MAP: Record<AssetKey, string[]> = {
   ],
 };
 
+/** Same-origin copies only: no request to a CDN run by someone else */
+let ownAssetsOnly = false;
+/** For when another page frames this one and has promised its user that nothing goes to a third party */
+export function useOwnAssetsOnly() { ownAssetsOnly = true; }
+const mirrorsOf = (key: AssetKey): string[] => {
+  const urls = CDN_MAP[key];
+  if (!ownAssetsOnly) return urls;
+  const own = urls.filter(url => url.startsWith("/"));
+  return own.length ? own : urls;
+};
+
 /**
  * Fetch an asset, trying each CDN mirror in order.
  * Integrates with the existing cachedFetch() for Cache API persistence.
  */
 export async function cdnFetch(key: AssetKey): Promise<Response> {
-  const urls = CDN_MAP[key];
+  const urls = mirrorsOf(key);
   for (let i = 0; i < urls.length; i++) {
     try {
       const response = await cachedFetch(urls[i]);
@@ -102,7 +113,7 @@ export async function cdnFetch(key: AssetKey): Promise<Response> {
  * Tries a HEAD request against each mirror; falls back to local path if all fail.
  */
 export async function cdnUrl(key: AssetKey): Promise<string> {
-  const urls = CDN_MAP[key];
+  const urls = mirrorsOf(key);
   for (let i = 0; i < urls.length - 1; i++) {
     try {
       const response = await fetch(urls[i], { method: "HEAD" });
@@ -126,7 +137,7 @@ const resolvedUrls = new Map<AssetKey, string>();
  * from a prior cdnUrl() call, or the local fallback if not yet resolved.
  */
 export function cdnUrlSync(key: AssetKey): string {
-  return resolvedUrls.get(key) ?? CDN_MAP[key][CDN_MAP[key].length - 1];
+  return resolvedUrls.get(key) ?? mirrorsOf(key).at(-1)!;
 }
 
 /** In-flight resolution promises, so concurrent preloads share one HEAD probe. */

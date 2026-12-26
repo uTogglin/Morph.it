@@ -7,11 +7,19 @@
  *   → { type: "morph:compress", id, file, targetBytes, ... }   ← morph:step, morph:progress, then morph:done or morph:error
  *   → { type: "morph:cancel", id }
  *
- * Answers go only to the window that asked, at its own origin.
+ * Answers go only to the window that asked, at its own origin. Nothing here uses the network, and in a
+ * frame the encoders come from this site only (see useOwnAssetsOnly in cdn.ts).
  */
 import type { CompressionNote, CompressionStep, CompressQuality } from "../compress.ts";
+import { useOwnAssetsOnly } from "../cdn.ts";
 
 const VERSION = 1;
+
+/** True when another page has this one in a frame, so prompts meant for a visitor are left out */
+export const isEmbedded = window.parent !== window || new URLSearchParams(location.search).has("embed");
+
+// A framed Morph.it loads its encoders from this site only, never from jsDelivr or unpkg
+if (isEmbedded) useOwnAssetsOnly();
 
 type Speed = "fast" | "balanced" | "quality";
 type Codec = "h264" | "h265";
@@ -105,6 +113,3 @@ async function compress(request: CompressRequest, reply: (message: Record<string
     jobs.delete(request.id);
   }
 }
-
-/** True when another page has this one in a frame, so prompts meant for a visitor are left out */
-export const isEmbedded = window.parent !== window || new URLSearchParams(location.search).has("embed");

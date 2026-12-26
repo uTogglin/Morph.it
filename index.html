@@ -5,9 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <!-- look -->
   <script>if (location.hash.length > 1) document.documentElement.classList.add("at-tool"); /* no flash of the home page */</script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&family=Libre+Franklin:wght@400;600&display=swap">
+  <script data-cfasync="false">
+    // Google Fonts, except when another page frames Morph.it (?embed): that page promised its user that nothing goes to a third party
+    if (window.parent === window && !new URLSearchParams(location.search).has("embed")) for (const [rel, href, cors] of [
+      ["preconnect", "https://fonts.googleapis.com"],
+      ["preconnect", "https://fonts.gstatic.com", true],
+      ["stylesheet", "https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&family=Libre+Franklin:wght@400;600&display=swap"],
+    ]) {
+      const link = document.createElement("link");
+      link.rel = rel;
+      link.href = href;
+      if (cors) link.crossOrigin = "";
+      document.head.appendChild(link);
+    }
+  </script>
   <link rel="stylesheet" href="src/ui/index.css">
   <link rel="shortcut icon" href="favicon.ico" type="image/x-icon">
   <title>Morph.it, free file tools</title>
