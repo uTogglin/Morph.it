@@ -1,5 +1,6 @@
 import type { FileData } from "./FormatHandler.ts";
 import { canEncodeSound } from "./aac-low.ts";
+import { decodes } from "./decodes.ts";
 import type { CompressionWatch } from "./compress.ts";
 import { hasIndex, transportHasSound } from "./container-probe.ts";
 import { fitToBitrate, shrinkFit, CannotFit, canFit, audioFor, MIN_BITS_PER_PIXEL, TIGHT_AUDIO_BPS } from "./fit-size.ts";
@@ -452,8 +453,7 @@ async function decodableHwAccel(
     const track = await input.getPrimaryVideoTrack();
     const config = await track?.getDecoderConfig();
     if (!config) return hwAccel;
-    const { supported } = await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: hwAccel });
-    return supported ? hwAccel : "no-preference";
+    return await decodes(config, hwAccel) ? hwAccel : "no-preference";
   } catch {
     return "no-preference";
   }

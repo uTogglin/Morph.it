@@ -2,6 +2,7 @@
 /** Encodes parts of one video with SVT-AV1 on one thread. The page runs several (see webcodecs-av1.ts). */
 import { BlobSource, Input, MATROSKA, MP4, MPEG_TS, QTFF, VideoSampleSink, WEBM, type VideoSample } from "mediabunny";
 import createAv1, { type Av1Module } from "./av1/av1.mjs";
+import { decodes } from "./decodes.ts";
 
 export interface Av1Init {
   type: "init";
@@ -47,6 +48,8 @@ const FLUSHED = -1;
 const SOFTWARE_PIXELS = 2560 * 1440;
 
 let av1: Av1Module, sink: VideoSampleSink;
+/** The graphics card decodes. All encoders ask it for their first frame at once, a wait that says nothing about how fast they are. */
+let onCard = false;
 let staging = 0, stagingSize = 0;
 
 const post = (message: Av1Reply, transfer: Transferable[] = []) => self.postMessage(message, transfer);
@@ -127,8 +130,7 @@ async function encodePart(part: Av1Part) {
   const encodes: Av1Encode[] = part.options.map(() => ({ key: 0, rest: 0, packets: [] }));
   const times: number[] = [];
   const fetched: { frame: Loaded; time: number }[] = [];
-  const began = performance.now();
-  let reported = 0, lastSlot = -1, taken = 0;
+  let began = performance.now(), reported = 0, lastSlot = -1, taken = 0;
   const take = (i: number, size: number) => {
     // Frames would be missing without a word
     if (size < 0) throw new Error(`the encoder failed (${size})`);
@@ -172,6 +174,7 @@ async function encodePart(part: Av1Part) {
             encoders.push(enc);
           }
         }
+        if (onCard && !taken) began = performance.now();
         fetched.push({ frame: fetchFrame(sample), time });
         kept = true;
         taken++;
@@ -208,8 +211,8 @@ self.onmessage = async ({ data }: MessageEvent<Av1Init | Av1Part>) => {
     // Decoding on the processor hands frames over at once, where many encoders would queue for the graphics card to do it
     const config = await track.getDecoderConfig(), hardwareAcceleration = "prefer-software";
     const small = await track.getCodedWidth() * await track.getCodedHeight() <= SOFTWARE_PIXELS;
-    const { supported } = config && small ? await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration }) : { supported: false };
-    sink = new VideoSampleSink(track, supported ? { hardwareAcceleration } : undefined);
+    onCard = !(config && small && await decodes(config, hardwareAcceleration));
+    sink = new VideoSampleSink(track, onCard ? undefined : { hardwareAcceleration });
     post({ type: "ready" });
   } catch (e) {
     post({ type: "error", message: e instanceof Error ? e.message : String(e) });
