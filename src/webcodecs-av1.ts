@@ -77,6 +77,11 @@ const PRESETS = [[4, 10.5, 0.98], [5, 7.2, 0.98], [6, 5.2, 0.97], [7, 3.3, 0.98]
  * one: two presets side by side do more for the picture than a few parts at a much slower one.
  */
 const GOAL = { fast: 34, balanced: 68, quality: 113 } as const;
+/**
+ * How far over that a picture may be at its preset to be chosen: some of its parts then get the next quicker one. At the
+ * slowest speed the larger picture wins by far even so (VMAF 78 at 720p against 73 at 540p, in the same time).
+ */
+const STRETCH = { fast: 1.1, balanced: 1.1, quality: 1.4 } as const;
 /** The slowest preset for each speed setting, for videos so short that there is time for any */
 const SLOWEST = { fast: 8, balanced: 5, quality: 4 } as const;
 /** The share of a part from which on its size tells something: before that, its large first frame is most of it */
@@ -478,7 +483,7 @@ export async function compressVideoAv1(
       shrunk = share ** 0.75;
       encoders = Math.min(encodersFor(picture.width * picture.height), count);
       time = secondsAt(share, encoders);
-      chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.1) ?? PRESETS.at(-1)!;
+      chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * STRETCH[speed]) ?? PRESETS.at(-1)!;
       if (aimed(shrunk * chosen[2]) <= coarsestFor(side, chosen[0]) && time <= PATIENCE[speed]) break;
     }
     const [preset, cost, bigger] = chosen;
