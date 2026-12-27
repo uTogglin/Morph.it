@@ -11,6 +11,10 @@ It is about 8% faster than Pare's own build, and gives the same bytes. Changed h
   none can win; the variance kernels (`ASM_AVX2/variance_avx2.c`) subtract without the emulated `maddubs`.
 - `include/tmmintrin.h`: `_mm_mulhrs_epi16` and `_mm_sad_epu8` in fewer instructions.
 
+How its options were chosen: on clips of games at 240 kbit/s, by looking at frames next to the original, since VMAF sees
+no colour and rates a large picture of coloured blocks above a smaller, clean one. The forks SVT-AV1-Essential and
+SVT-AV1-HDR look better than SVT-AV1 as it comes, and the same as it does with these options, at the presets used here.
+
 Licences:
 
 - Pare: GPL-2.0-or-later

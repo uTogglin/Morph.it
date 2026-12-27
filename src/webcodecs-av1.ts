@@ -37,6 +37,13 @@ const SLOT_SECONDS = 60, SLOT = [0.5, 0.3, 0.2];
 const SLOT_SIZES = [1.1, 1.02, 1.06];
 /** Up to this many seconds for each encoder, every encoder gets one part */
 const WHOLE_SECONDS = 12;
+/** How much bigger than their tests say the parts of such a short video come out, on top of what the preset does */
+const WHOLE_SIZE = 1.13;
+/**
+ * Bits per pixel per frame from which H.264 looks as good: at half of it, a minute of a game under 20 MB has smeared
+ * textures and torn letters, where AV1 can hardly be told from the original. And from which AV1 can keep 60 fps.
+ */
+const SHARP_IN_H264 = 0.12, MOVES_IN_AV1 = 0.03;
 /** Longer than this is a damaged length, or more than can be done here */
 const LONGEST_SECONDS = 6 * 3600;
 /** Opus sounds as good at this rate as AAC does at the lowest one used here; the picture gets the difference */
@@ -62,7 +69,7 @@ const PATIENCE = { fast: 90, balanced: 150, quality: 420 } as const;
  * Presets, how long each takes against the one the tests are made at, and how much bigger whole parts come out than the
  * tests say. Slower ones look better at the same size.
  */
-const PRESETS = [[4, 11, 1.12], [5, 8, 1.1], [6, 4.8, 1.06], [8, 2.4, 1.17], [9, 1.4, 1.02], [10, 1, 1]] as const;
+const PRESETS = [[4, 10.5, 0.98], [5, 7.2, 0.98], [6, 5.2, 0.97], [7, 3.3, 0.98], [8, 2.4, 1.06], [9, 1.5, 1], [10, 1, 1]] as const;
 /**
  * Seconds the encode should take. Each part gets the slowest preset that leaves time for the rest at the next quicker
  * one: two presets side by side do more for the picture than a few parts at a much slower one.
@@ -74,7 +81,12 @@ const SLOWEST = { fast: 8, balanced: 6, quality: 4 } as const;
 const TELLS = 0.25;
 /** No sign of work from any encoder for this long means they hang */
 const STALL_MS = 60_000;
-const SHORT_SIDES = [1440, 1080, 720, 540, 480, 360];
+const SHORT_SIDES = [1440, 1080, 900, 720, 640, 540, 480, 420, 360];
+/**
+ * The coarsest rate factor a picture of this size should get; a smaller one looks better from there. By eye, and by
+ * ColorVideoVDP, which sees colour as VMAF doesn't: a large picture with too few bits is coloured blocks, a smaller one is soft.
+ */
+const coarsestFor = (side: number) => side > 640 ? 55 : side > 480 ? 56.5 : 61;
 
 /** The log of the size against the rate factor. It falls evenly up to 55 and ever faster after that. */
 const curve = (crf: number) => crf <= 55 ? 55 - crf : -Math.expm1(0.18 * (crf - 55)) / 0.18;
@@ -84,8 +96,16 @@ const PRIMARIES: Record<string, string> = { bt709: "bt709", bt470bg: "bt470bg", 
 const TRANSFER: Record<string, string> = { bt709: "bt709", smpte170m: "bt601", "iec61966-2-1": "srgb" };
 const MATRIX: Record<string, string> = { bt709: "bt709", bt470bg: "bt470bg", smpte170m: "bt601", "bt2020-ncl": "bt2020-ncl" };
 
+/**
+ * Finer steps for the colours of a coarse picture: without them, small things in dark, moving scenes lose their colour.
+ * They need a sharpness of 3, below which the encoder drops what they add; with bits to spare, both do more harm than good.
+ * (The options chroma-u-ac-qindex-offset and the like do nothing here: with a rate factor, the encoder overwrites them.)
+ */
+const colorSteps = (crf: number) => Math.round(20 * Math.min(Math.max((crf - 45) / 7, 0), 1));
+
 const encoderOptions = (preset: number, crf: number, color: VideoColorSpaceInit) => [
-  preset, "", `crf=${crf.toFixed(2)}`, "enable-qm=1", "enable-dlf=2", "keyint=-1",
+  preset, "", `crf=${crf.toFixed(2)}`, "enable-dlf=2", "keyint=-1",
+  ...(colorSteps(crf) ? ["sharpness=3", `key-frame-chroma-qindex-offset=${-colorSteps(crf)}`, `chroma-qindex-offsets=[${Array(6).fill(-colorSteps(crf)).join(",")}]`] : []),
   ...(color.primaries && PRIMARIES[color.primaries] ? [`color-primaries=${PRIMARIES[color.primaries]}`] : []),
   ...(color.transfer && TRANSFER[color.transfer] ? [`transfer-characteristics=${TRANSFER[color.transfer]}`] : []),
   ...(color.matrix && MATRIX[color.matrix] ? [`matrix-coefficients=${MATRIX[color.matrix]}`] : []),
@@ -311,13 +331,13 @@ export async function compressVideoAv1(
     // Sound that only FFmpeg can decode
     if (audio && !await audio.canDecode()) return null;
     // Where H.264 keeps the full picture sharp there is nothing to win
-    if (!always && !fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps).height) return null;
+    if (!always && !fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps, SHARP_IN_H264).height) return null;
 
     const loading = loadEncoder();
     loading.catch(() => {});
 
-    // Above 30 fps goes to 30: twice the frames would cost more than they show
-    const rate = !fixed && fullFps > 31 && fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps).frameRate ? 30 : 0, fps = rate || fullFps;
+    // Above 30 fps goes to 30 when bits are short: twice the frames would cost more than they show
+    const rate = !fixed && fullFps > 31 && fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps, MOVES_IN_AV1).frameRate ? 30 : 0, fps = rate || fullFps;
     const color = await video.getColorSpace();
     const short = Math.min(fullWidth, fullHeight);
     const sizeFor = (side: number) => {
@@ -364,9 +384,11 @@ export async function compressVideoAv1(
     const testFrames = Math.max(12, Math.min(whole ? TEST_FRAMES : LONG_TEST_FRAMES, Math.floor(seconds / count * fps)));
     const measured = tests.map(() => 0);
     let testWeight = 0, testMs = 0, tested = 0;
+    /** What each part tested would take, going by its own test */
+    const own = new Map<number, number>();
     pool.onFrames = n => { encoded += n; watch.onProgress?.(Math.min(encoded / (testParts * testFrames), 1) * testShare); };
     const testIndex = Array.from({ length: testParts }, (_, i) => whole ? Math.floor((i + 0.5) * count / testParts)
-      : testParts > slots ? (i >> 1) * cuts.length + i % 2 : i * cuts.length + i % 2);
+      : testParts > slots ? (i >> 1) * cuts.length + i % 2 : i * cuts.length);
     // Each starts at a keyframe of the source where an index tells of one, so nothing has to be decoded just to get there
     const keys = new EncodedPacketSink(video);
     const testStarts: number[] = [];
@@ -385,7 +407,11 @@ export async function compressVideoAv1(
       // A test in a busy moment says more about its part than about the rest of it, and the other way round
       const at = testStarts[testIndex.indexOf(result.index)] - first, lasts = result.frames / fps;
       const usual = Math.min(Math.max(weights[result.index] / (frames / fps) / ((bits.upTo(at + lasts) - bits.upTo(at)) / lasts), 0.3), 3);
-      result.encodes.forEach((e, k) => { measured[k] += e.key + e.rest / (result.frames - 1) * (frames - 1) * usual; });
+      result.encodes.forEach((e, k) => {
+        const size = e.key + e.rest / (result.frames - 1) * (frames - 1) * usual;
+        measured[k] += size;
+        own.set(result.index, size);
+      });
       testWeight += weights[result.index];
       testMs += result.ms;
       tested += result.frames * tests.length;
@@ -397,7 +423,7 @@ export async function compressVideoAv1(
     let soundTrack: Sound | null = null, soundBytes = 0;
     // The size of a long video is steered, so it can go right up to the limit; a short one keeps the caller's margin
     const container = FILE_OVERHEAD + duration * SECOND_OVERHEAD * (sound ? 2 : 1);
-    const plan = () => (whole ? targetBytes * 0.985 : limit * 0.998) - container - soundBytes - totalFrames * overhead;
+    const plan = () => (whole ? targetBytes * 0.985 : limit * 0.99) - container - soundBytes - totalFrames * overhead;
     if (sound) {
       const bps = soundBps <= TIGHT_AUDIO_BPS ? OPUS_BPS : soundBps;
       soundBytes = (bps / 8 + 50 * 4) * duration;
@@ -407,7 +433,17 @@ export async function compressVideoAv1(
     if (room <= 0) return null;
     const slope = whole ? Math.min(Math.max(Math.log(measured[0] / measured[1]) / (curve(TESTS[0]) - curve(TESTS[1])), 0.03), 0.2) : USUAL_SLOPE;
     let level = tests.reduce((sum, crf, k) => sum + Math.log(measured[k] / testWeight) - slope * curve(crf), 0) / tests.length;
-    if (!whole) weights.forEach((w, i) => { weights[i] = w * SLOT_SIZES[i % cuts.length]; });
+    if (whole) level += Math.log(WHOLE_SIZE);
+    else {
+      // A source at an even bitrate doesn't tell which scenes are busy. The tests do: of a part most of it, of its neighbours some.
+      const mean = [...own.values()].reduce((a, b) => a + b, 0) / testWeight;
+      const busier = Array.from({ length: slots }, () => [] as number[]);
+      for (const [i, size] of own) busier[Math.floor(i / cuts.length)].push(Math.log(size / mean / weights[i]));
+      weights.forEach((w, i) => {
+        const near = busier[Math.floor(i / cuts.length)], size = own.get(i);
+        weights[i] = w * SLOT_SIZES[i % cuts.length] * Math.exp(size ? 0.75 * Math.log(size / mean / w) : near.length ? 0.4 * near.reduce((a, b) => a + b, 0) / near.length : 0);
+      });
+    }
     const allWeight = weights.reduce((a, b) => a + b, 0);
     /** Bytes of a unit of weight at the full size */
     const bytesAt = (crf: number) => Math.exp(level + slope * curve(crf));
@@ -416,18 +452,20 @@ export async function compressVideoAv1(
     const aimed = (shrunk: number) => fixed ?? crfFor(room / allWeight / shrunk);
 
     // The largest picture that fits, with room to go coarser where it turns out too big, and that this device gets through in time
-    const secondsAt = (share: number, encoders: number) => testMs / 1000 / tested * totalFrames * share / encoders * 0.55;
-    let picture = full, share = 1, shrunk = 1, encoders = Math.min(wanted, count);
+    // (half the pixels take two thirds of the time)
+    const secondsAt = (share: number, encoders: number) => testMs / 1000 / tested * totalFrames * share ** 0.65 / encoders * 0.55;
+    let picture = full, share = 1, shrunk = 1, encoders = Math.min(wanted, count), time = 0, chosen: typeof PRESETS[number] = PRESETS.at(-1)!;
     for (const side of sides) {
       picture = sizeFor(side);
       share = picture.width * picture.height / (full.width * full.height);
       shrunk = share ** 0.75;
       encoders = Math.min(encodersFor(picture.width * picture.height), count);
-      if (aimed(shrunk) <= COARSEST - 3 && secondsAt(share, encoders) <= PATIENCE[speed]) break;
+      time = secondsAt(share, encoders);
+      chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.1) ?? PRESETS.at(-1)!;
+      if (aimed(shrunk * chosen[2]) <= coarsestFor(side) && time <= PATIENCE[speed]) break;
     }
-    const time = secondsAt(share, encoders);
-    if (aimed(shrunk) > COARSEST || time > PATIENCE[speed] * 1.5) return null;
-    const chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.1) ?? PRESETS.at(-1)!, [preset, cost, bigger] = chosen;
+    const [preset, cost, bigger] = chosen;
+    if (aimed(shrunk * bigger) > COARSEST || time > PATIENCE[speed] * 1.5) return null;
     level += Math.log(bigger);
     const planned = Math.min(Math.max(aimed(shrunk), FINEST), COARSEST);
     console.log(`[av1] ${picture.width}x${picture.height}${rate ? ` at ${rate} fps` : ""}, preset ${preset}, rate factor ${planned.toFixed(1)}, ${encoders} encoders, about ${Math.round(time * cost)} s`);
@@ -502,7 +540,7 @@ export async function compressVideoAv1(
       const left = [i, ...order].reduce((n, k) => n + weights[k] * missOf(k), 0);
       // The last few would take all of the error in the sizes foreseen, and look much better or worse than the rest
       const recent = [...crfs.values()].slice(-slots), usual = recent.reduce((a, b) => a + b, 0) / recent.length;
-      const [least, most] = left < allWeight / 10 ? [usual - 2, usual + 2] : [planned - 4, planned + 6];
+      const [least, most] = left < allWeight / 10 ? [usual - 2, usual + 3] : [planned - 4, planned + 6];
       const crf = fixed ?? clamp(Math.min(Math.max(crfFor(Math.max(room - taken, 1) / left / shrunk / smaller), least), most));
       started.set(i, { planned: bytesAt(crf) * shrunk * weights[i] * smaller, bytes: 0, share: 0 });
       return partFor(i, crf, use[0]);
@@ -523,12 +561,12 @@ export async function compressVideoAv1(
       const over = spent - (hardRoom + room) / 2;
       const again: number[] = [];
       let saved = 0;
-      // Each gives up to a third of its size
+      // Each gives up to a third of its size. Where every encoder has one part, all give a little: that takes no longer, and none looks worse than the rest.
       const kind = (i: number) => i % cuts.length;
       let last = -1;
       for (const r of [...results].filter(r => r.crf < COARSEST - 0.2).sort((a, b) => kind(b.index) - kind(a.index) || sizeOf(b.encodes[0]) - sizeOf(a.encodes[0]))) {
         // All short parts run side by side, so each of them has to give up only a little
-        if (saved >= over && (kind(r.index) === 0 || kind(r.index) !== last)) break;
+        if (!whole && saved >= over && (kind(r.index) === 0 || kind(r.index) !== last)) break;
         last = kind(r.index);
         again.push(r.index);
         saved += sizeOf(r.encodes[0]) / 3;
