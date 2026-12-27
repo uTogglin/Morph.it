@@ -64,7 +64,7 @@ function tableBytes(times: number[], units: number) {
 /** Without a size limit: the rate factor for each picture quality of the Compress page, by the H.264 one it stands for */
 const plainCrf = (h264: number) => h264 <= 20 ? 28 : h264 <= 25 ? 36 : 42;
 /** The longest an encode should take, in seconds, for each speed setting; a slow device gets a smaller picture */
-const PATIENCE = { fast: 90, balanced: 150, quality: 420 } as const;
+const PATIENCE = { fast: 90, balanced: 150, quality: 240 } as const;
 /**
  * Presets, how long each takes against the one the tests are made at, and how much bigger whole parts come out than the
  * tests say. Slower ones look better at the same size.
@@ -74,9 +74,9 @@ const PRESETS = [[4, 10.5, 0.98], [5, 7.2, 0.98], [6, 5.2, 0.97], [7, 3.3, 0.98]
  * Seconds the encode should take. Each part gets the slowest preset that leaves time for the rest at the next quicker
  * one: two presets side by side do more for the picture than a few parts at a much slower one.
  */
-const GOAL = { fast: 25, balanced: 34, quality: 240 } as const;
-/** The slowest preset for each speed setting: below 6, a short video would take twice as long for 7% fewer bytes */
-const SLOWEST = { fast: 8, balanced: 6, quality: 4 } as const;
+const GOAL = { fast: 34, balanced: 68, quality: 113 } as const;
+/** The slowest preset for each speed setting, for videos so short that there is time for any */
+const SLOWEST = { fast: 8, balanced: 5, quality: 4 } as const;
 /** The share of a part from which on its size tells something: before that, its large first frame is most of it */
 const TELLS = 0.25;
 /** No sign of work from any encoder for this long means they hang */
@@ -85,8 +85,9 @@ const SHORT_SIDES = [1440, 1080, 900, 720, 640, 540, 480, 420, 360];
 /**
  * The coarsest rate factor a picture of this size should get; a smaller one looks better from there. By eye, and by
  * ColorVideoVDP, which sees colour as VMAF doesn't: a large picture with too few bits is coloured blocks, a smaller one is soft.
+ * The slower presets make far fewer blocks, so with them the larger picture looks better for much longer.
  */
-const coarsestFor = (side: number) => side > 640 ? 55 : side > 480 ? 56.5 : 61;
+const coarsestFor = (side: number, preset: number) => preset <= 7 ? side > 480 ? 60 : 61 : side > 640 ? 55 : side > 480 ? 56.5 : 61;
 
 /** The log of the size against the rate factor. It falls evenly up to 55 and ever faster after that. */
 const curve = (crf: number) => crf <= 55 ? 55 - crf : -Math.expm1(0.18 * (crf - 55)) / 0.18;
@@ -462,7 +463,7 @@ export async function compressVideoAv1(
       encoders = Math.min(encodersFor(picture.width * picture.height), count);
       time = secondsAt(share, encoders);
       chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.1) ?? PRESETS.at(-1)!;
-      if (aimed(shrunk * chosen[2]) <= coarsestFor(side) && time <= PATIENCE[speed]) break;
+      if (aimed(shrunk * chosen[2]) <= coarsestFor(side, chosen[0]) && time <= PATIENCE[speed]) break;
     }
     const [preset, cost, bigger] = chosen;
     if (aimed(shrunk * bigger) > COARSEST || time > PATIENCE[speed] * 1.5) return null;
