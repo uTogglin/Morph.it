@@ -81,7 +81,7 @@ const GOAL = { fast: 34, balanced: 68, quality: 113 } as const;
  * How far over that a picture may be at its preset to be chosen: some of its parts then get the next quicker one. At the
  * slowest speed the larger picture wins by far even so (VMAF 78 at 720p against 73 at 540p, in the same time).
  */
-const STRETCH = { fast: 1.1, balanced: 1.1, quality: 1.4 } as const;
+const STRETCH = { fast: 1.1, balanced: 1.1, quality: 1.65 } as const;
 /** The slowest preset for each speed setting, for videos so short that there is time for any */
 const SLOWEST = { fast: 8, balanced: 5, quality: 4 } as const;
 /** The share of a part from which on its size tells something: before that, its large first frame is most of it */
