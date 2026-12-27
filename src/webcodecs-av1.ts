@@ -339,7 +339,8 @@ export async function compressVideoAv1(
     // ── The plan ──
     // The sound is often still being made: until then, what it should take
     let soundTrack: Sound | null = null, soundBytes = 0;
-    const plan = () => targetBytes * 0.985 - soundBytes - totalFrames * FRAME_OVERHEAD - 2000;
+    // The size of a long video is steered, so it can go right up to the limit; a short one keeps the caller's margin
+    const plan = () => (whole ? targetBytes : limit) * 0.985 - soundBytes - totalFrames * FRAME_OVERHEAD - 2000;
     if (sound) {
       const bps = soundBps <= TIGHT_AUDIO_BPS ? OPUS_BPS : soundBps;
       soundBytes = (bps / 8 + 50 * FRAME_OVERHEAD) * duration;
