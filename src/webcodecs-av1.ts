@@ -10,8 +10,8 @@ import type { CompressionWatch } from "./compress.ts";
 import type { Av1Encode, Av1Init, Av1Part, Av1Reply } from "./av1-worker.ts";
 import { cachedFetch } from "./cached-fetch.ts";
 import { hasIndex, transportHasSound } from "./container-probe.ts";
-import { canEncodeSound } from "./aac-low.ts";
-import { audioFor, fitToBitrate, TIGHT_AUDIO_BPS } from "./fit-size.ts";
+import { aacRateFor, canEncodeSound } from "./aac-low.ts";
+import { audioFor, canFit, fitToBitrate, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 import wasmUrl from "./av1/av1.wasm?url";
 import {
   AudioSampleSink, AudioSampleSource, BlobSource, BufferSource, BufferTarget, EncodedAudioPacketSource, EncodedPacket, EncodedPacketSink,
@@ -25,7 +25,7 @@ const COARSEST = 63, FINEST = 24;
 const TESTS = [42, 57];
 /** How it follows them in most videos: enough for a long one, whose size is steered as it is made */
 const USUAL_SLOPE = 0.07;
-/** Frames of each short test, and of those of a long video, which has one in every part */
+/** Frames of each short test, and of those of a long video, which has one in each long and middling part */
 const TEST_FRAMES = 48, LONG_TEST_FRAMES = 20;
 /**
  * A long video is cut into slots, each into a long, a middling and a short part. Every part starts with a keyframe, and
@@ -33,8 +33,12 @@ const TEST_FRAMES = 48, LONG_TEST_FRAMES = 20;
  * longest part is half a slot, so seeking stays quick.
  */
 const SLOT_SECONDS = 60, SLOT = [0.5, 0.3, 0.2];
+/** How much bigger each kind of part comes out than its test says, as measured: the picture drifts from its keyframe */
+const SLOT_SIZES = [1.1, 1.02, 1.06];
 /** Up to this many seconds for each encoder, every encoder gets one part */
 const WHOLE_SECONDS = 12;
+/** Longer than this is a damaged length, or more than can be done here */
+const LONGEST_SECONDS = 6 * 3600;
 /** Opus sounds as good at this rate as AAC does at the lowest one used here; the picture gets the difference */
 const OPUS_BPS = 40_000;
 /** Container bytes for each frame of picture or sound */
@@ -49,12 +53,14 @@ const PATIENCE = { fast: 90, balanced: 150, quality: 420 } as const;
  */
 const PRESETS = [[4, 11, 1.12], [5, 8, 1.1], [6, 4.8, 1.06], [8, 1.9, 1.14], [9, 1.4, 1.08], [10, 1, 1]] as const;
 /**
- * Seconds the encode should take. The slowest preset that comes close is used, and once it turns out late, the parts
- * that are left get the next quicker one.
+ * Seconds the encode should take. It starts with the slowest preset that gets there by the tests; from then on, each part
+ * gets the slowest one with which the rest would still be done in time.
  */
-const GOAL = { fast: 25, balanced: 35, quality: 240 } as const;
+const GOAL = { fast: 25, balanced: 36, quality: 240 } as const;
 /** The slowest preset for each speed setting: below 6, a short video would take twice as long for 7% fewer bytes */
 const SLOWEST = { fast: 8, balanced: 6, quality: 4 } as const;
+/** The share of a part from which on its size tells something: before that, its large first frame is most of it */
+const TELLS = 0.25;
 /** No sign of work from any encoder for this long means they hang */
 const STALL_MS = 60_000;
 const SHORT_SIDES = [1440, 1080, 720, 540, 480, 360];
@@ -101,12 +107,21 @@ class Pool {
 
   private readonly abort = () => { this.fail(this.signal?.reason ?? new DOMException("Cancelled", "AbortError")); this.close(); };
 
-  async start(count: number, module: WebAssembly.Module, source: Blob | Uint8Array) {
-    await Promise.all(Array.from({ length: count }, () => {
+  async start(count: number, module: WebAssembly.Module, source: Blob) {
+    await this.watched(Array.from({ length: count }, () => {
       const worker = new Worker(new URL("./av1-worker.ts", import.meta.url), { type: "module" });
       this.workers.push(worker);
       return this.ask(worker, { type: "init", module, source });
     }));
+  }
+
+  /** Stops all the work: there is no use in it any more */
+  abandon(reason: unknown) { this.fail(reason); }
+
+  private async watched(work: Promise<unknown>[]) {
+    this.moved = performance.now();
+    this.busy = true;
+    try { await Promise.all(work); } finally { this.busy = false; }
   }
 
   private ask(worker: Worker, message: Av1Init | Av1Part): Promise<Done | null> {
@@ -125,16 +140,12 @@ class Pool {
 
   /** Gives each encoder the next part until there are none. `next` is asked just before a part starts. */
   async run(next: () => Av1Part | null, done: (result: Done) => void) {
-    this.moved = performance.now();
-    this.busy = true;
-    try {
-      await Promise.all(this.workers.map(async worker => {
-        for (let part; (part = next());) done((await this.ask(worker, part))!);
-      }));
-    } finally {
-      this.busy = false;
-    }
+    await this.watched(this.workers.map(async worker => {
+      for (let part; (part = next());) done((await this.ask(worker, part))!);
+    }));
   }
+
+  get size() { return this.workers.length; }
 
   close() {
     clearInterval(this.watchdog);
@@ -164,7 +175,12 @@ async function readSound(track: InputAudioTrack, bps: number, signal?: AbortSign
     for await (const packet of new EncodedPacketSink(track).packets()) { signal?.throwIfAborted(); packets.push(packet); }
     return { codec, packets, meta: { decoderConfig: await track.getDecoderConfig() ?? undefined }, bytes: total() };
   }
-  if (made === "aac" && !await canEncodeSound("aac", { numberOfChannels: channels, sampleRate, bitrate: bps })) bps = 96_000;
+  if (made === "aac") {
+    let rate = await aacRateFor(channels, sampleRate, bps);
+    if (!rate) rate = await aacRateFor(channels, sampleRate, bps = 96_000);
+    if (!rate) throw new Error("no encoder for the sound");
+    sampleRate = rate;
+  }
   let meta: EncodedAudioChunkMetadata | undefined;
   const source = new AudioSampleSource({
     codec: made, bitrate: bps, transform: { numberOfChannels: channels, sampleRate },
@@ -193,19 +209,32 @@ function encodersFor(pixels: number) {
   return Math.max(1, Math.min(cores > 4 ? cores - 2 : cores - 1, Math.floor(memory / (60 + 290 * pixels / (1920 * 1080)))));
 }
 
-/** For each second of the video, the bytes the source spent on it against the average, which tells how busy it is. Only for files with an index. */
-async function busyness(track: InputVideoTrack, first: number, seconds: number, indexed: boolean) {
+/**
+ * The frame rate and bitrate of the video, and for each second how many bytes the source spent on it against the average,
+ * which tells how busy it is. All in one pass, and only the first packets where there is no index of them.
+ */
+async function lookAt(track: InputVideoTrack, first: number, seconds: number, indexed: boolean) {
   const bytes = Array.from({ length: Math.ceil(seconds) }, () => 0);
-  if (!indexed) return bytes.fill(1);
+  if (!indexed) {
+    const { averagePacketRate, averageBitrate } = await track.computePacketStats(600);
+    return { rate: averagePacketRate, bitrate: averageBitrate, busy: bytes.fill(1) };
+  }
+  // Frames before the first one shown are in the file too
+  let count = 0, all = 0, from = Infinity, to = 0;
   for await (const packet of new EncodedPacketSink(track).packets(undefined, undefined, { metadataOnly: true })) {
     bytes[Math.min(Math.max(Math.floor(packet.timestamp - first), 0), bytes.length - 1)] += packet.byteLength;
+    all += packet.byteLength;
+    count++;
+    from = Math.min(from, packet.timestamp);
+    to = Math.max(to, packet.timestamp + packet.duration);
   }
-  const mean = bytes.reduce((a, b) => a + b, 0) / seconds;
+  const mean = all / seconds, lasts = to > from ? to - from : seconds;
   // Keyframes come every few seconds: smoothed, so they don't count as something happening
-  return bytes.map((_, i) => {
+  const busy = bytes.map((_, i) => {
     const near = bytes.slice(Math.max(i - 2, 0), i + 3);
     return mean > 0 ? Math.max(near.reduce((a, b) => a + b, 0) / near.length / mean, 0.1) : 1;
   });
+  return { rate: count / lasts, bitrate: all * 8 / lasts, busy };
 }
 
 /** The sum of a value for each second, up to a time */
@@ -240,31 +269,39 @@ export async function compressVideoAv1(
   const limit = Math.max(targetBytes, watch.maxBytes ?? 0);
   const source = watch.source ?? file.bytes;
   const input = new Input({ formats: [MP4, QTFF, MATROSKA, WEBM, MPEG_TS], source: source instanceof Blob ? new BlobSource(source) : new BufferSource(source) });
-  const blob = source instanceof Blob ? source : new Blob([source as Uint8Array<ArrayBuffer>]);
   const closeInput = () => { try { input.dispose(); } catch { /* already gone */ } };
   signal?.addEventListener("abort", closeInput, { once: true });
   let pool: Pool | null = null;
+  /** Ends the work on the sound, whichever way this is left */
+  const left = new AbortController();
   try {
     const video = await input.getPrimaryVideoTrack(), audio = await input.getPrimaryAudioTrack();
     if (!video || !await video.canDecode() || await video.hasHighDynamicRange()) return null;
-    if (!audio && await input.getFormat() === MPEG_TS && await transportHasSound(blob)) return null;
-    const loading = loadEncoder();
-    loading.catch(() => {});
+    if (!audio && await input.getFormat() === MPEG_TS && await transportHasSound(source)) return null;
     const first = Math.max(await video.getFirstTimestamp(), 0), end = await video.computeDuration();
     const origin = audio ? Math.min(first, Math.max(await audio.getFirstTimestamp(), 0)) : first;
     const duration = Math.max(end, audio ? await audio.computeDuration() : 0) - origin, seconds = end - first;
-    if (!(seconds > 1)) return null;
+    if (!(seconds > 1) || duration > LONGEST_SECONDS || !fixed && !canFit(limit, duration, !!audio, OPUS_BPS)) return null;
     const total = targetBytes * 0.97 * 8 / duration;
     const soundBps = fixed ? 128_000 : audioFor(total, !!audio);
-    const indexed = await hasIndex(blob, file.name);
-    const stats = await video.computePacketStats(indexed ? undefined : 600), fullFps = stats.averagePacketRate || 30;
-    // H.264 that fits once its sound is smaller can be copied as it is, which loses nothing
-    if (!always && await video.getCodec() === "avc" && stats.averageBitrate + soundBps < total) return null;
+    const indexed = await hasIndex(source, file.name);
+    const { rate: sourceFps, bitrate, busy } = await lookAt(video, first, seconds, indexed), fullFps = sourceFps || 30;
+    // H.264 that fits once its sound is smaller can be copied as it is, which loses nothing. The sound may be shorter
+    // than the picture, and without an index the picture is what the file has besides the sound.
+    if (!always && !fixed && await video.getCodec() === "avc") {
+      const part = audio ? Math.min(Math.max(await audio.computeDuration() - Math.max(await audio.getFirstTimestamp(), 0), 0) / duration, 1) : 0;
+      const picture = indexed ? bitrate * seconds / duration
+        : (source instanceof Blob ? source.size : source.length) * 8 / duration - (audio ? (await audio.computePacketStats(500)).averageBitrate * part : 0);
+      if (picture + soundBps * part < total) return null;
+    }
     const fullWidth = await video.getSquarePixelWidth(), fullHeight = await video.getSquarePixelHeight();
     // Sound that only FFmpeg can decode
     if (audio && !await audio.canDecode()) return null;
     // Where H.264 keeps the full picture sharp there is nothing to win
     if (!always && !fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps).height) return null;
+
+    const loading = loadEncoder();
+    loading.catch(() => {});
 
     // Above 30 fps goes to 30: twice the frames would cost more than they show
     const rate = !fixed && fullFps > 31 && fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps).frameRate ? 30 : 0, fps = rate || fullFps;
@@ -278,31 +315,35 @@ export async function compressVideoAv1(
     const full = sizeFor(sides[0]);
 
     watch.onStep?.("loading");
-    const sound = audio ? readSound(audio, soundBps || TIGHT_AUDIO_BPS, signal) : null;
-    sound?.catch(() => {});
+    const sound = audio ? readSound(audio, soundBps || TIGHT_AUDIO_BPS, left.signal) : null;
+    let soundFailed: unknown = null;
+    sound?.catch(e => { soundFailed = e; pool?.abandon(e); });
     const module = await loading;
     signal?.throwIfAborted();
     watch.onStep?.("encoding");
     watch.onProgress?.(0);
 
     // ── The parts ──
-    const wanted = encodersFor(full.width * full.height);
+    // (enough of them for as many encoders as a smaller picture may leave memory for)
+    const wanted = encodersFor(full.width * full.height), most = encodersFor(0);
     const whole = seconds / wanted <= WHOLE_SECONDS;
-    const slots = whole ? Math.max(1, Math.min(wanted, Math.floor(seconds / 2))) : wanted * Math.ceil(seconds / wanted / SLOT_SECONDS);
+    const slots = whole ? Math.max(1, Math.min(wanted, Math.floor(seconds / 2))) : most * Math.ceil(seconds / most / SLOT_SECONDS);
     const cuts = whole ? [0] : [0, SLOT[0], SLOT[0] + SLOT[1]], count = slots * cuts.length;
     const snap = (t: number) => rate ? first + Math.round((t - first) * rate) / rate : t;
-    const busy = await busyness(video, first, seconds, indexed);
     // Parts take equally long to encode, not to watch: busy scenes are slower
     const work = runningSum(busy.map(b => 0.1 + 0.9 * Math.max(b, 0.3) ** 0.6), seconds), bits = runningSum(busy.map(b => b ** 0.6), seconds);
     const edges = Array.from({ length: count + 1 }, (_, i) =>
       i === count ? end + 1 : snap(first + work.reaches(work.all * (Math.floor(i / cuts.length) + cuts[i % cuts.length]) / slots)));
     const weights = edges.slice(1).map((edge, i) => bits.upTo(Math.min(edge, end) - first) - bits.upTo(edges[i] - first));
+    // The encoders share a Blob, where bytes would be copied for each
+    const shared = source instanceof Blob ? source : new Blob([source as Uint8Array<ArrayBuffer>]);
+    if (soundFailed) throw soundFailed;
     pool = new Pool(signal);
-    await pool.start(Math.min(wanted, count), module, source);
+    await pool.start(Math.min(wanted, count), module, shared);
 
     // ── Short tests all over the video: how big is it at a rate factor, and how fast is this device? ──
     let encoded = 0;
-    const totalFrames = seconds * fps, testParts = whole ? Math.min(wanted, count) : count, tests = whole ? TESTS : [TESTS[1]];
+    const totalFrames = seconds * fps, testParts = whole ? Math.min(wanted, count) : slots * 2, tests = whole ? TESTS : [TESTS[1]];
     /** The tests as a share of all the work, for the progress shown */
     const testShare = Math.min(testParts * TEST_FRAMES * tests.length / (totalFrames + testParts * TEST_FRAMES * tests.length), 0.3);
     const base = { rate, origin: first, fps };
@@ -311,14 +352,15 @@ export async function compressVideoAv1(
     const measured = tests.map(() => 0);
     let testWeight = 0, testMs = 0, tested = 0;
     pool.onFrames = n => { encoded += n; watch.onProgress?.(Math.min(encoded / (testParts * testFrames), 1) * testShare); };
-    const testIndex = Array.from({ length: testParts }, (_, i) => Math.floor((i + 0.5) * count / testParts));
-    // Each starts at a keyframe of the source where there is one, so nothing has to be decoded just to get there
+    const testIndex = Array.from({ length: testParts }, (_, i) => whole ? Math.floor((i + 0.5) * count / testParts) : (i >> 1) * cuts.length + i % 2);
+    // Each starts at a keyframe of the source where an index tells of one, so nothing has to be decoded just to get there
     const keys = new EncodedPacketSink(video);
-    const testStarts = await Promise.all(testIndex.map(async i => {
+    const testStarts: number[] = [];
+    for (const i of testIndex) {
       const last = Math.min(edges[i + 1], end) - testFrames / fps, middle = Math.max((edges[i] + last) / 2, edges[i]);
-      const key = await keys.getKeyPacket(middle, { metadataOnly: true });
-      return snap(key && key.timestamp >= edges[i] ? key.timestamp : middle);
-    }));
+      const key = indexed ? await keys.getKeyPacket(middle, { metadataOnly: true }) : null;
+      testStarts.push(snap(key && key.timestamp >= edges[i] ? key.timestamp : middle));
+    }
     await pool.run(() => {
       if (asked >= testParts) return null;
       const i = testIndex[asked], start = testStarts[asked++];
@@ -340,7 +382,7 @@ export async function compressVideoAv1(
     // The sound is often still being made: until then, what it should take
     let soundTrack: Sound | null = null, soundBytes = 0;
     // The size of a long video is steered, so it can go right up to the limit; a short one keeps the caller's margin
-    const plan = () => (whole ? targetBytes : limit) * 0.985 - soundBytes - totalFrames * FRAME_OVERHEAD - 2000;
+    const plan = () => (whole ? targetBytes * 0.985 : limit * 0.99) - soundBytes - totalFrames * FRAME_OVERHEAD - 2000;
     if (sound) {
       const bps = soundBps <= TIGHT_AUDIO_BPS ? OPUS_BPS : soundBps;
       soundBytes = (bps / 8 + 50 * FRAME_OVERHEAD) * duration;
@@ -350,6 +392,7 @@ export async function compressVideoAv1(
     if (room <= 0) return null;
     const slope = whole ? Math.min(Math.max(Math.log(measured[0] / measured[1]) / (curve(TESTS[0]) - curve(TESTS[1])), 0.03), 0.2) : USUAL_SLOPE;
     let level = tests.reduce((sum, crf, k) => sum + Math.log(measured[k] / testWeight) - slope * curve(crf), 0) / tests.length;
+    if (!whole) weights.forEach((w, i) => { weights[i] = w * SLOT_SIZES[i % cuts.length]; });
     const allWeight = weights.reduce((a, b) => a + b, 0);
     /** Bytes of a unit of weight at the full size */
     const bytesAt = (crf: number) => Math.exp(level + slope * curve(crf));
@@ -357,23 +400,29 @@ export async function compressVideoAv1(
 
     const aimed = (shrunk: number) => fixed ?? crfFor(room / allWeight / shrunk);
 
-    // The largest picture that fits, and that this device gets through in time
+    // The largest picture that fits, with room to go coarser where it turns out too big, and that this device gets through in time
     const secondsAt = (share: number, encoders: number) => testMs / 1000 / tested * totalFrames * share / encoders * 0.55;
     let picture = full, share = 1, shrunk = 1, encoders = Math.min(wanted, count);
     for (const side of sides) {
       picture = sizeFor(side);
       share = picture.width * picture.height / (full.width * full.height);
       shrunk = share ** 0.75;
-      encoders = Math.min(wanted, count);
-      if (aimed(shrunk) <= COARSEST - 1 && secondsAt(share, encoders) <= PATIENCE[speed]) break;
+      encoders = Math.min(encodersFor(picture.width * picture.height), count);
+      if (aimed(shrunk) <= COARSEST - 3 && secondsAt(share, encoders) <= PATIENCE[speed]) break;
     }
     const time = secondsAt(share, encoders);
     if (aimed(shrunk) > COARSEST || time > PATIENCE[speed] * 1.5) return null;
-    const chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.4) ?? PRESETS.at(-1)!, [preset, cost, bigger] = chosen;
-    // Long parts drift further from what a short test shows
-    level += Math.log(bigger * (whole ? 1 : 1.1));
+    const chosen = PRESETS.find(p => p[0] >= SLOWEST[speed] && time * p[1] <= GOAL[speed] * 1.1) ?? PRESETS.at(-1)!, [preset, cost, bigger] = chosen;
+    level += Math.log(bigger);
     const planned = Math.min(Math.max(aimed(shrunk), FINEST), COARSEST);
     console.log(`[av1] ${picture.width}x${picture.height}${rate ? ` at ${rate} fps` : ""}, preset ${preset}, rate factor ${planned.toFixed(1)}, ${encoders} encoders, about ${Math.round(time * cost)} s`);
+
+    // A smaller picture leaves memory for more encoders. The ones there keep what they took for the tests, so all are new.
+    if (encoders > pool.size * 1.2) {
+      pool.close();
+      pool = new Pool(signal);
+      await pool.start(encoders, module, shared);
+    }
 
     // ── The encode: each part's rate factor follows from what the ones before it really take ──
     const results: (Done & { crf: number })[] = [];
@@ -394,34 +443,47 @@ export async function compressVideoAv1(
     let goal = totalFrames;
     pool.onFrames = (n, { index, out, bytes }) => {
       const part = started.get(index);
-      if (part && part.share < 1) Object.assign(part, { bytes, share: Math.min(out / ((Math.min(edges[index + 1], end) - edges[index]) * fps), 0.99) });
+      if (part && part.share < 1) Object.assign(part, { bytes, share: Math.min(out / framesOf(index), 0.99) });
       encoded += n;
       watch.onProgress?.(testShare + (1 - testShare) * Math.min(encoded / goal, 1));
     };
     const began = performance.now();
     let spent = 0;
+    const framesOf = (i: number) => (Math.min(edges[i + 1], end) - edges[i]) * fps;
+    const costOf = (i: number) => PRESETS.find(p => p[0] === presets.get(i))![1];
+    const presetNow = () => {
+      // The work done and to come, in frames of the quickest preset
+      let done = 0, running = 0;
+      for (const [i, { share }] of started) { done += framesOf(i) * share * costOf(i); running += framesOf(i) * (1 - share) * costOf(i); }
+      if (encoded < totalFrames / 10) return chosen;
+      const passed = (performance.now() - began) / 1000, left = totalFrames - [...started.keys()].reduce((n, i) => n + framesOf(i), 0);
+      return PRESETS.find(p => p[0] >= SLOWEST[speed] && passed + passed / done * (running + left * p[1]) <= GOAL[speed]) ?? PRESETS.at(-1)!;
+    };
     /**
-     * How the real sizes compare with the plan's. The unfinished parts count too: the first ones to end are the quiet
-     * ones, which would make it look as if there were bits to spare.
+     * How the real sizes compare with the plan's, for each slot: neighbouring parts miss it alike. The unfinished parts
+     * count too: the first ones to end are the quiet ones, which would make it look as if there were bits to spare.
      */
-    const drift = () => {
-      let real = bytesAt(planned) * shrunk * allWeight * 0.03, meant = real;
-      for (const { planned, bytes, share } of started.values()) { real += bytes; meant += planned * share; }
-      return real / meant;
+    const misses = () => {
+      const real = Array.from({ length: slots }, () => 0), meant = [...real], sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+      for (const [i, { planned, bytes, share }] of started) {
+        if (share < TELLS) continue;
+        real[Math.floor(i / cuts.length)] += bytes;
+        meant[Math.floor(i / cuts.length)] += planned * share;
+      }
+      const little = bytesAt(planned) * shrunk * allWeight * 0.03, usual = (sum(real) + little) / (sum(meant) + little);
+      return real.map((bytes, slot) => (bytes + usual * little / slots * 3) / (meant[slot] + little / slots * 3));
     };
     await pool.run(() => {
       const i = order.shift();
       if (i === undefined) return null;
-      const off = drift();
+      const miss = misses(), missOf = (k: number) => miss[Math.floor(k / cuts.length)];
       let taken = 0;
-      for (const { planned, bytes, share } of started.values()) taken += bytes + planned * (1 - share) * off;
-      // At the pace so far, would the rest be done in time?
-      const spentTime = (performance.now() - began) / 1000, late = encoded > totalFrames / 4 && spentTime * totalFrames / encoded > GOAL[speed];
-      const use = late ? PRESETS[Math.min(PRESETS.indexOf(chosen) + 1, PRESETS.length - 1)] : chosen;
+      for (const [k, { planned, bytes, share }] of started) taken += share < TELLS ? Math.max(planned * missOf(k), bytes) : bytes + planned * (1 - share) * missOf(k);
+      const use = presetNow();
       // What the plan's sizes, made for the chosen preset, have to be multiplied by
       const smaller = use[2] / bigger;
-      const left = weights[i] + order.reduce((n, k) => n + weights[k], 0);
-      const crf = fixed ?? clamp(Math.min(Math.max(crfFor(Math.max(room - taken, 1) / left / shrunk / off / smaller), planned - 4), planned + 6));
+      const left = [i, ...order].reduce((n, k) => n + weights[k] * missOf(k), 0);
+      const crf = fixed ?? clamp(Math.min(Math.max(crfFor(Math.max(room - taken, 1) / left / shrunk / smaller), planned - 4), planned + 6));
       started.set(i, { planned: bytesAt(crf) * shrunk * weights[i] * smaller, bytes: 0, share: 0 });
       return partFor(i, crf, use[0]);
     }, result => {
@@ -506,6 +568,7 @@ export async function compressVideoAv1(
     console.warn(`[av1] couldn't compress "${file.name}", using H.264:`, e);
     return null;
   } finally {
+    left.abort();
     pool?.close();
     signal?.removeEventListener("abort", closeInput);
     closeInput();

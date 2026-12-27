@@ -24,6 +24,8 @@ export interface CompressionWatch {
   fit?: boolean;
   /** With `fit` and `playback`: false keeps to H.264 even where AV1 would look much better at the size */
   av1?: boolean;
+  /** With `playback`: false doesn't keep AV1 that is in the file already either */
+  keepAv1?: boolean;
   /** Write video as MP4 whatever it came in (for apps that only play MP4 inline) */
   container?: "mp4";
   /** For playback in a chat app: only the main picture and sound are kept (and counted in the size plan) */
@@ -517,28 +519,32 @@ async function fitDecoded(img: MagickImg, fmt: unknown, limit: number, step: () 
     return encodeAt(quality, resize);
   };
 
+  // WebP goes no further than 16383 pixels a side: a longer picture has to be made smaller anyway
+  const most = String(fmt).toUpperCase() === "WEBP" ? Math.min(16383 / Math.max(img.width as number, img.height as number), 1) : 1;
   try {
-    // Quality: halfway first; when that is too big, the floor at once, so a hopeless search costs one more encode
-    let lo = 5, hi = highest, best: Uint8Array | null = null;
-    const middle = await tryAt(50);
-    if (middle) { best = middle; lo = 51; }
-    else {
-      best = await tryAt(5);
-      lo = 6; hi = 49;
-    }
-    if (best) {
-      // (within 3% of the limit, a finer quality would hardly show and costs another encode)
-      for (let i = 0; i < 6 && hi >= lo && best.length < limit * 0.97; i++) {
-        const mid = Math.round((lo + hi) / 2);
-        const out = await tryAt(mid);
-        if (out) { best = out; lo = mid + 1; } else hi = mid - 1;
+    if (most === 1) {
+      // Quality: halfway first; when that is too big, the floor at once, so a hopeless search costs one more encode
+      let lo = 5, hi = highest, best: Uint8Array | null = null;
+      const middle = await tryAt(50);
+      if (middle) { best = middle; lo = 51; }
+      else {
+        best = await tryAt(5);
+        lo = 6; hi = 49;
       }
-      return best;
+      if (best) {
+        // (within 3% of the limit, a finer quality would hardly show and costs another encode)
+        for (let i = 0; i < 6 && hi >= lo && best.length < limit * 0.97; i++) {
+          const mid = Math.round((lo + hi) / 2);
+          const out = await tryAt(mid);
+          if (out) { best = out; lo = mid + 1; } else hi = mid - 1;
+        }
+        return best;
+      }
     }
 
     // Quality alone isn't enough: a smaller picture at quality 70
     const w = img.width as number, h = img.height as number;
-    let small = 0.1, large = 1.0, found: Uint8Array | null = null;
+    let small = Math.min(0.1, most / 2), large = most, found: Uint8Array | null = null;
     for (let i = 0; i < 6 && !(found && found.length >= limit * 0.97); i++) {
       const scale = (small + large) / 2;
       const out = await tryAt(70, { w: Math.max(1, Math.round(w * scale)), h: Math.max(1, Math.round(h * scale)) });
@@ -1289,7 +1295,7 @@ async function mp4WithWebCodecs(file: FileData, watch: CompressionWatch, budgetB
   try {
     const { convertWithWebCodecs } = await import("./webcodecs-convert.ts");
     // The playback target: only H.264/AV1 copied, everything else (10-bit HEVC included) encoded to H.264
-    const mp4 = { name: "MPEG-4 Part 14", format: "mp4-playback", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
+    const mp4 = { name: "MPEG-4 Part 14", format: watch.keepAv1 === false ? "mp4-playback-h264" : "mp4-playback", extension: "mp4", mime: "video/mp4", category: "video", from: true, to: true, internal: "mp4" };
     return await convertWithWebCodecs(file, mp4, () => !!watch.signal?.aborted, part => watch.onProgress?.(part), "no-preference", undefined, budgetBytes || undefined, file.bytes.length ? undefined : watch.source, ceilingOf(budgetBytes, watch) || undefined, watch.fit);
   } catch (e) {
     watch.signal?.throwIfAborted();

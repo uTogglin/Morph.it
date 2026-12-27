@@ -286,7 +286,8 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
   if (listed !== Object.keys(zip.files).length) return null;
   const unix = Object.values(zip.files).some(entry => entry.unixPermissions != null);
 
-  type Inner = { _data?: { compression?: { magic?: string }; uncompressedSize?: number }; options: { compression?: string | null } };
+  type Stream = { on(event: "data", listener: (chunk: { data: { length: number } }) => void): Stream };
+  type Inner = { _data?: { compression?: { magic?: string }; uncompressedSize?: number; getContentWorker?(): Stream }; options: { compression?: string | null } };
   // A bomb (gigabytes that pack into a few megabytes) would keep the converter busy for minutes: not tried
   // JSZip reads 4-byte sizes as signed numbers: a 3 GB entry would count as negative and slip past the limit
   const sizes = Object.values(zip.files).map(e => (e as unknown as Inner)._data?.uncompressedSize);
@@ -297,6 +298,7 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
   // JSZip copies a DEFLATE entry's old stream as it is, whatever the level asked for. Giving each entry's codec
   // another name makes it decompress and compress again, still streamed one entry at a time. Entries that are
   // compressed media already would barely shrink, so their streams are copied.
+  let inflated = 0, overrun = () => {};
   const PACKED = /\.(mp4|m4v|mov|mkv|webm|avi|mp3|m4a|aac|ogg|opus|flac|jpe?g|png|gif|webp|avif|heic|zip|7z|rar|gz|xz|bz2|zst|woff2?)$/i;
   for (const [name, entry] of Object.entries(zip.files)) {
     const inner = entry as unknown as Inner;
@@ -306,7 +308,11 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
       if (data?.compression?.magic === "\x00\x00") inner.options.compression = "STORE";
       continue;
     }
-    if (data?.compression?.magic) data.compression = { ...data.compression, magic: "recompress" };
+    if (!data?.compression?.magic) continue;
+    data.compression = { ...data.compression, magic: "recompress" };
+    // The sizes in the list may be wrong, so what really comes out is counted
+    const read = data.getContentWorker?.bind(data);
+    if (read) data.getContentWorker = () => read().on("data", ({ data: { length } }) => { if ((inflated += length) > unpacked) overrun(); });
   }
 
   // Only media that is packed already: nothing to win
@@ -326,6 +332,8 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
     });
     const onAbort = () => { stream.pause(); chunks.length = 0; reject(signal.reason); };
     signal.addEventListener("abort", onAbort, { once: true });
+    const giveUp = () => { stream.pause(); chunks.length = 0; signal.removeEventListener("abort", onAbort); resolve(null); };
+    overrun = giveUp;
     let shown = 0;
     stream
       .on("data", (data: Uint8Array, meta: { percent: number }) => {
@@ -334,7 +342,7 @@ async function repackZip(file: Blob, signal: AbortSignal, onProgress: (part: num
         chunks.push(data);
         length += data.length;
         // Already as big as the original: it can't come out smaller, so stop here
-        if (length >= stopAt) { stream.pause(); chunks.length = 0; signal.removeEventListener("abort", onAbort); resolve(null); return; }
+        if (length >= stopAt) { giveUp(); return; }
         if (meta.percent - shown >= 1) onProgress((shown = meta.percent) / 100);
       })
       .on("error", error => { chunks.length = 0; signal.removeEventListener("abort", onAbort); reject(error); })
@@ -434,7 +442,7 @@ async function convert(request: ConvertRequest, reply: Reply, signal: AbortSigna
   let input: { bytes: Uint8Array; source?: Blob } | null = await openFile(name, request.file, signal);
   // A picture that has to fit is fitted from the picture decoded here, not from a lossy copy afterwards
   let out = await convertForPlayback({ name, bytes: input.bytes }, request.target, {
-    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, fit: request.compress?.fit === true, av1: request.compress?.av1 !== false && request.compress?.codec !== "h265", ...(maxBytes > budget ? { maxBytes } : {}),
+    ...(input.source ? { source: input.source } : {}), signal, onProgress: progress, onStep: step, onActivity: touch, playback: true, fit: request.compress?.fit === true, av1: request.compress?.av1 !== false && request.compress?.codec !== "h265", keepAv1: request.compress?.av1 !== false, ...(maxBytes > budget ? { maxBytes } : {}),
   }, budget, picture && !!request.compress).catch(e => {
     if (e instanceof CannotFit) return null;
     throw e;

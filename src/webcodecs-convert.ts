@@ -20,8 +20,8 @@ import {
 import { changesVideo, type ConvertSettings } from "./convert-settings/model.ts";
 import { chosenAudioOptions, chosenVideoOptions, keepsVideo } from "./convert-settings/webcodecs.ts";
 import { inTurn } from "./media-queue.ts";
-import { canEncodeSound } from "./aac-low.ts";
-import { transportHasSound } from "./container-probe.ts";
+import { aacRateFor, canEncodeSound } from "./aac-low.ts";
+import { hasIndex, transportHasSound } from "./container-probe.ts";
 import { audioFor, bitsForSame, canFit, CannotFit, fitToBitrate, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 
 // Not ALL_FORMATS: that includes HLS playlists, which would load files from the network.
@@ -65,11 +65,14 @@ const MOV_TARGET: Target = {
  * included, is encoded to 8-bit H.264, because copying would keep the codec that couldn't be played.
  */
 const PLAYBACK_MP4_TARGET: Target = { ...MP4_TARGET, playback: true };
+/** The same for who wants H.264 only */
+const PLAYBACK_H264_TARGET: Target = { ...PLAYBACK_MP4_TARGET, copyVideo: ["avc"] };
 
 /** Targets by the `format` name of the output {@link FileFormat}, as FFmpeg's handler lists it. */
 const TARGETS: Record<string, Target> = {
   mp4: MP4_TARGET,
   "mp4-playback": PLAYBACK_MP4_TARGET,
+  "mp4-playback-h264": PLAYBACK_H264_TARGET,
   m4v: MP4_TARGET,
   mov: MOV_TARGET,
   matroska: {
@@ -182,7 +185,7 @@ async function planSize(budgetBytes: number, size: number, duration: number, aud
   const numberOfChannels = await audio.getNumberOfChannels(), sampleRate = await audio.getSampleRate();
   let bps = total >= 4_000_000 && numberOfChannels > 2 ? 384_000 : total >= 1_000_000 ? 160_000 : audioFor(total, true);
   // Where there is no AAC (below 96 kb/s), our own is brought in
-  if (target.audio === "aac" && !await canEncodeSound("aac", { numberOfChannels, sampleRate, bitrate: bps })) bps = 96_000;
+  if (target.audio === "aac" && !await aacRateFor(numberOfChannels, sampleRate, bps)) bps = 96_000;
   if (await canCopyAudio(audio, codec, target)) {
     // A few seconds tell enough
     const own = (await audio.computePacketStats(500)).averageBitrate;
@@ -200,9 +203,9 @@ async function planSound(budgetBytes: number, size: number, duration: number, au
   const room = lasts > 0 ? Math.floor((budgetBytes * 8 * 0.92 / duration - picture) / lasts) : 0;
   const bps = Math.min(Math.max(room, TIGHT_AUDIO_BPS), 160_000);
   const numberOfChannels = await audio.getNumberOfChannels(), sampleRate = await audio.getSampleRate();
-  const works = target.audio !== "aac" || await canEncodeSound("aac", { numberOfChannels, sampleRate, bitrate: bps });
+  const works = target.audio !== "aac" || !!await aacRateFor(numberOfChannels, sampleRate, bps);
   // This browser's lowest AAC is too much, but FFmpeg can copy the picture just as well and has lower ones
-  if (!works && room >= TIGHT_AUDIO_BPS) throw new Unsupported("sound too big for the size limit");
+  if (!works && room < 96_000) throw new Unsupported("sound too big for the size limit");
   return { ...plan, audio: works ? bps : 96_000, copiesAudio: true };
 }
 
@@ -440,7 +443,7 @@ async function tryConversion(
     const audioTracks = await input.getAudioTracks();
     const mainAudio = await input.getPrimaryAudioTrack();
     if (target.video ? !mainVideo : !mainAudio) throw new Unsupported("nothing to convert");
-    if (!mainAudio && await input.getFormat() === MPEG_TS && await transportHasSound(source ?? new Blob([file.bytes as Uint8Array<ArrayBuffer>]))) {
+    if (!mainAudio && await input.getFormat() === MPEG_TS && await transportHasSound(source ?? file.bytes)) {
       throw new Unsupported("sound of an unknown kind");
     }
 
@@ -477,8 +480,8 @@ async function tryConversion(
         return plan;
       };
       picture = await videoOptions(mainVideo!, target, container, hardwareAcceleration, settings, makePlan,
-        // A small file is read through for its frame rate; of a big one the first seconds tell it
-        fit ? { wholeRate: size < 50 * 1024 * 1024 } : undefined);
+        // Read off the index where there is one; else the first seconds tell it
+        fit ? { wholeRate: await hasIndex(source ?? file.bytes, file.name) } : undefined);
       const codec = await mainAudio?.getCodec();
       if (!picture.codec && budgetBytes && mainAudio && codec && !await canCopyAudio(mainAudio, codec, target)) {
         plan = await planSound(budgetBytes, size, await lengthOf(), mainAudio, target);

@@ -17,3 +17,9 @@ export async function canEncodeSound(codec: "aac" | "opus", options: Parameters<
   if (await canEncodeAudio(codec, options)) return true;
   return codec === "aac" && await addOwnAac() && canEncodeAudio(codec, options);
 }
+
+/** The first of the sample rates that AAC can be made at: the sound's own, or 48 kHz, which every encoder takes. Null for none. */
+export async function aacRateFor(numberOfChannels: number, sampleRate: number, bitrate: number): Promise<number | null> {
+  for (const rate of [sampleRate, 48_000]) if (await canEncodeSound("aac", { numberOfChannels, sampleRate: rate, bitrate })) return rate;
+  return null;
+}

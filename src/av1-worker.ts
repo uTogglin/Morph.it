@@ -1,12 +1,12 @@
 /// <reference lib="webworker" />
 /** Encodes parts of one video with SVT-AV1 on one thread. The page runs several (see webcodecs-av1.ts). */
-import { BlobSource, BufferSource, Input, MATROSKA, MP4, MPEG_TS, QTFF, VideoSampleSink, WEBM, type VideoSample } from "mediabunny";
+import { BlobSource, Input, MATROSKA, MP4, MPEG_TS, QTFF, VideoSampleSink, WEBM, type VideoSample } from "mediabunny";
 import createAv1, { type Av1Module } from "./av1/av1.mjs";
 
 export interface Av1Init {
   type: "init";
   module: WebAssembly.Module;
-  source: Blob | Uint8Array;
+  source: Blob;
 }
 export interface Av1Part {
   type: "part";
@@ -41,6 +41,8 @@ export type Av1Reply =
   | { type: "error"; message: string };
 
 const NV12 = 0x0004;
+/** What _enc_flush gives once all is out; anything else below 0 is an error */
+const FLUSHED = -1;
 /** Up to this size a processor decodes a frame quicker than it would be fetched from the graphics card */
 const SOFTWARE_PIXELS = 2560 * 1440;
 
@@ -128,7 +130,9 @@ async function encodePart(part: Av1Part) {
   const began = performance.now();
   let reported = 0, lastSlot = -1, taken = 0;
   const take = (i: number, size: number) => {
-    if (size <= 0) return;
+    // Frames would be missing without a word
+    if (size < 0) throw new Error(`the encoder failed (${size})`);
+    if (!size) return;
     const enc = encoders[i], pointer = av1._enc_payload(enc), key = !!av1._enc_out_keyframe(enc);
     if (encodes[i].key) encodes[i].rest += size;
     else encodes[i].key = size;
@@ -177,7 +181,7 @@ async function encodePart(part: Av1Part) {
       if (fetched.length >= AHEAD) await encodeNext();
     }
     while (fetched.length) await encodeNext();
-    encoders.forEach((enc, i) => { for (let size; (size = av1._enc_flush(enc)) >= 0;) take(i, size); });
+    encoders.forEach((enc, i) => { for (let size; (size = av1._enc_flush(enc)) !== FLUSHED;) take(i, size); });
     const headers = encoders.length ? av1.HEAPU8.slice(av1._enc_headers_ptr(encoders[0]), av1._enc_headers_ptr(encoders[0]) + av1._enc_headers(encoders[0])) : new Uint8Array(0);
     report();
     post({ type: "done", index: part.index, frames: times.length, ms: performance.now() - began, headers, encodes },
@@ -192,10 +196,14 @@ self.onmessage = async ({ data }: MessageEvent<Av1Init | Av1Part>) => {
     if (data.type === "part") return await encodePart(data);
     av1 = await createAv1({
       print() {}, printErr() {},
-      instantiateWasm: (imports, done) => { void WebAssembly.instantiate(data.module, imports).then(instance => done(instance, data.module)); return {}; },
+      // Its memory may not be there, which createAv1 would wait for without end
+      instantiateWasm: (imports, done) => {
+        WebAssembly.instantiate(data.module, imports).then(instance => done(instance, data.module))
+          .catch(e => post({ type: "error", message: `the AV1 encoder could not start: ${e instanceof Error ? e.message : e}` }));
+        return {};
+      },
     });
-    const source = data.source instanceof Blob ? new BlobSource(data.source) : new BufferSource(data.source);
-    const track = await new Input({ formats: [MP4, QTFF, MATROSKA, WEBM, MPEG_TS], source }).getPrimaryVideoTrack();
+    const track = await new Input({ formats: [MP4, QTFF, MATROSKA, WEBM, MPEG_TS], source: new BlobSource(data.source) }).getPrimaryVideoTrack();
     if (!track) throw new Error("no video track");
     // Decoding on the processor hands frames over at once, where many encoders would queue for the graphics card to do it
     const config = await track.getDecoderConfig(), hardwareAcceleration = "prefer-software";
