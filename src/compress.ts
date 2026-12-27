@@ -552,6 +552,13 @@ async function fitDecoded(img: MagickImg, fmt: unknown, limit: number, step: () 
   }
 }
 
+/** What a PNG's pixels take unpacked, from its header: a grey one has a byte for each, one in full colour three or four */
+function plainPngSize(png: Uint8Array): number {
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const channels = [1, 0, 3, 1, 2, 0, 4][png[25]] || 1;
+  return view.getUint32(16) * view.getUint32(20) * channels * png[24] / 8;
+}
+
 async function compressImage(engine: Engine, file: FileData, targetBytes: number, mode: "auto" | "lossy"): Promise<FileData> {
   const ext = getExt(file.name);
   const limit = ceilingOf(targetBytes, engine.watch);
@@ -606,8 +613,9 @@ async function compressImage(engine: Engine, file: FileData, targetBytes: number
     }
 
     // Lossless first (auto mode): a PNG of a BMP or TIFF is often far smaller and loses nothing. A PNG that is packed
-    // already (under 2.5 bytes a pixel) never shrinks to two thirds, and trying costs as much as several lossy tries.
-    const packed = ext === "png" && file.bytes.length < img.width * img.height * 2.5 && file.bytes.length > limit * 1.5;
+    // already (under five sixths of its plain size) never shrinks to two thirds, and trying costs as much as several
+    // lossy tries. Past WebP's largest picture there are none, so then it is tried anyway.
+    const packed = ext === "png" && file.bytes.length < plainPngSize(file.bytes) * 0.83 && file.bytes.length > limit * 1.5 && Math.max(img.width, img.height) <= 16383;
     if (mode === "auto" && losslessFormats.has(ext) && !packed) {
       try {
         await step();
@@ -685,7 +693,9 @@ async function compressGif(engine: Engine, file: FileData, targetBytes: number, 
     };
 
     // Fewer frames only when even the smallest picture doesn't fit
-    for (const fps of [15, 10, 8]) {
+    // (a GIF that is slower than that already has nothing to drop)
+    const own = parseFloat(/([\d.]+) fps/.exec(await engine.execWithLog(["-hide_banner", "-i", inputName]))?.[1] ?? "") || 100;
+    for (const fps of [15, 10, 8].filter((rate, i) => !i || rate < own)) {
       /** The largest scale known to fit and the smallest known not to, with their sizes */
       let fits: { scale: number; bytes: Uint8Array } | null = null, over: { scale: number; size: number } | null = null;
       // A quarter size didn't fit at a higher rate: full size can't at this one

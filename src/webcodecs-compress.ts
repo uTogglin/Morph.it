@@ -1,6 +1,7 @@
 import type { FileData } from "./FormatHandler.ts";
 import { canEncodeSound } from "./aac-low.ts";
 import type { CompressionWatch } from "./compress.ts";
+import { hasIndex, transportHasSound } from "./container-probe.ts";
 import { fitToBitrate, shrinkFit, CannotFit, canFit, audioFor, MIN_BITS_PER_PIXEL, TIGHT_AUDIO_BPS } from "./fit-size.ts";
 import {
   Input, Output, Conversion, BufferSource, BlobSource, BufferTarget,
@@ -55,10 +56,11 @@ function openInput(file: FileData, watch: CompressionWatch): Input {
 /** The video itself: read piece by piece from the asker's Blob when there is one, so it's never whole in memory */
 const sourceOf = (file: FileData, watch: CompressionWatch) => watch.source ? new BlobSource(watch.source) : new BufferSource(file.bytes);
 
+/** The file for a look into its container */
+const blobOf = (file: FileData, watch: CompressionWatch) => watch.source ?? new Blob([file.bytes as Uint8Array<ArrayBuffer>]);
+
 /** Containers read here, by the names they go by (Mediabunny itself goes by the content) */
 const SUPPORTED_EXTS = new Set(["mp4", "m4v", "mov", "qt", "3gp", "3g2", "f4v", "webm", "mkv", "ts", "mts", "m2ts"]);
-/** Those with an index of all their packets */
-const INDEXED_EXTS = new Set(["mp4", "m4v", "mov", "qt", "3gp", "3g2", "f4v"]);
 
 function updatePopupHeading(text: string) {
   const popup = document.getElementById("popup");
@@ -161,6 +163,7 @@ export async function compressVideoWebCodecs(
 
     const audioTrack = await probe.getPrimaryAudioTrack();
     const hasAudio = audioTrack !== null;
+    if (!hasAudio && /^(ts|mts|m2ts)$/.test(ext) && await transportHasSound(blobOf(file, watch))) return null;
 
     const videoTrack = await probe.getPrimaryVideoTrack();
     const displayWidth = videoTrack?.displayWidth ?? 0, displayHeight = videoTrack?.displayHeight ?? 0;
@@ -171,7 +174,7 @@ export async function compressVideoWebCodecs(
     const audioPart = audioTrack ? Math.min(Math.max((await audioTrack.computeDuration() - Math.max(await audioTrack.getFirstTimestamp(), 0)) / duration, 0), 1) : 0;
     // MP4 and MOV list their packets in an index, so all of them can be looked at. Elsewhere that means reading
     // the whole file: the first ones tell the frame rate, and the rest only when it's worth it. Read when needed.
-    const indexed = INDEXED_EXTS.has(ext);
+    const indexed = await hasIndex(blobOf(file, watch), file.name);
     const scan = async (packets?: number) => {
       // The probe is still open for the first look
       const own = probe ? null : makeInput();
@@ -202,7 +205,7 @@ export async function compressVideoWebCodecs(
     const audioCodec = effectiveWebM ? "opus" : "aac";
 
     // Skip WebCodecs entirely if the browser can't encode the needed codecs (before any packet scan)
-    if (hasAudio && !await canEncodeAudio(audioCodec as "aac" | "opus")) return null;
+    if (hasAudio && !await canEncodeSound(audioCodec as "aac" | "opus", {})) return null;
     // (the video encoder is checked after the copy below, which needs none)
 
     // Speed preset → hardware acceleration preference
