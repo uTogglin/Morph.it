@@ -2,12 +2,15 @@
 /** Encodes parts of one video with SVT-AV1 on one thread. The page runs several (see webcodecs-av1.ts). */
 import { BlobSource, Input, MATROSKA, MP4, MPEG_TS, QTFF, VideoSampleSink, WEBM, type VideoSample } from "mediabunny";
 import createAv1, { type Av1Module } from "./av1/av1.mjs";
-import { decodes } from "./decodes.ts";
+import { useOwnDecoder } from "./own-decoder.ts";
 
+/** What decodes the video: the browser on the processor, our own decoder (its module), or whatever the browser takes */
+export type Decoding = "processor" | "any" | WebAssembly.Module;
 export interface Av1Init {
   type: "init";
   module: WebAssembly.Module;
   source: Blob;
+  decoding: Decoding;
 }
 export interface Av1Part {
   type: "part";
@@ -44,8 +47,6 @@ export type Av1Reply =
 const NV12 = 0x0004;
 /** What _enc_flush gives once all is out; anything else below 0 is an error */
 const FLUSHED = -1;
-/** Up to this size a processor decodes a frame quicker than it would be fetched from the graphics card */
-const SOFTWARE_PIXELS = 2560 * 1440;
 
 let av1: Av1Module, sink: VideoSampleSink;
 /** The graphics card decodes. All encoders ask it for their first frame at once, a wait that says nothing about how fast they are. */
@@ -208,11 +209,9 @@ self.onmessage = async ({ data }: MessageEvent<Av1Init | Av1Part>) => {
     });
     const track = await new Input({ formats: [MP4, QTFF, MATROSKA, WEBM, MPEG_TS], source: new BlobSource(data.source) }).getPrimaryVideoTrack();
     if (!track) throw new Error("no video track");
-    // Decoding on the processor hands frames over at once, where many encoders would queue for the graphics card to do it
-    const config = await track.getDecoderConfig(), hardwareAcceleration = "prefer-software";
-    const small = await track.getCodedWidth() * await track.getCodedHeight() <= SOFTWARE_PIXELS;
-    onCard = !(config && small && await decodes(config, hardwareAcceleration));
-    sink = new VideoSampleSink(track, onCard ? undefined : { hardwareAcceleration });
+    onCard = data.decoding === "any";
+    if (data.decoding instanceof WebAssembly.Module) useOwnDecoder(data.decoding);
+    sink = new VideoSampleSink(track, data.decoding === "processor" ? { hardwareAcceleration: "prefer-software" } : undefined);
     post({ type: "ready" });
   } catch (e) {
     post({ type: "error", message: e instanceof Error ? e.message : String(e) });

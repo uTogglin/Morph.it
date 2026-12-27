@@ -2,3 +2,4 @@
 public/photocraft/** -text
 # Used by a bash build and git apply
 src/av1/source/** text eol=lf
+src/decoder/source/** text eol=lf

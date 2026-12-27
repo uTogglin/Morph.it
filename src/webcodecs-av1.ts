@@ -7,7 +7,9 @@
  */
 import type { FileData } from "./FormatHandler.ts";
 import type { CompressionWatch } from "./compress.ts";
-import type { Av1Encode, Av1Init, Av1Part, Av1Reply } from "./av1-worker.ts";
+import type { Av1Encode, Av1Init, Av1Part, Av1Reply, Decoding } from "./av1-worker.ts";
+import { decodes } from "./decodes.ts";
+import { loadDecoder, ownDecodes } from "./own-decoder.ts";
 import { cachedFetch } from "./cached-fetch.ts";
 import { hasIndex, transportHasSound } from "./container-probe.ts";
 import { aacRateFor, canEncodeSound } from "./aac-low.ts";
@@ -118,6 +120,17 @@ const loadEncoder = () => compiled ??= cachedFetch(wasmUrl)
   .then(async r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return WebAssembly.compile(await r.arrayBuffer()); })
   .catch(e => { compiled = null; throw e; });
 
+/** Up to this size a processor decodes a frame quicker than it would be fetched from the graphics card */
+const SOFTWARE_PIXELS = 2560 * 1440;
+/** Decoding on the processor hands frames over at once, where all encoders would queue for those of the graphics card */
+async function decodingOf(track: InputVideoTrack): Promise<Decoding> {
+  const config = await track.getDecoderConfig();
+  if (!config || await track.getCodedWidth() * await track.getCodedHeight() > SOFTWARE_PIXELS) return "any";
+  if (await decodes(config, "prefer-software")) return "processor";
+  if (!ownDecodes(await track.getCodec(), config)) return "any";
+  return loadDecoder().catch(() => "any" as const);
+}
+
 type Done = Extract<Av1Reply, { type: "done" }>;
 type Progress = Extract<Av1Reply, { type: "progress" }>;
 
@@ -139,11 +152,11 @@ class Pool {
 
   private readonly abort = () => { this.fail(this.signal?.reason ?? new DOMException("Cancelled", "AbortError")); this.close(); };
 
-  async start(count: number, module: WebAssembly.Module, source: Blob) {
+  async start(count: number, init: Omit<Av1Init, "type">) {
     await this.watched(Array.from({ length: count }, () => {
       const worker = new Worker(new URL("./av1-worker.ts", import.meta.url), { type: "module" });
       this.workers.push(worker);
-      return this.ask(worker, { type: "init", module, source });
+      return this.ask(worker, { type: "init", ...init });
     }));
   }
 
@@ -336,6 +349,8 @@ export async function compressVideoAv1(
 
     const loading = loadEncoder();
     loading.catch(() => {});
+    const decoding = decodingOf(video);
+    decoding.catch(() => {});
 
     // Above 30 fps goes to 30 when bits are short: twice the frames would cost more than they show
     const rate = !fixed && fullFps > 31 && fitToBitrate(fullWidth, fullHeight, fullFps, total - soundBps, MOVES_IN_AV1).frameRate ? 30 : 0, fps = rate || fullFps;
@@ -373,7 +388,8 @@ export async function compressVideoAv1(
     const shared = source instanceof Blob ? source : new Blob([source as Uint8Array<ArrayBuffer>]);
     if (soundFailed) throw soundFailed;
     pool = new Pool(signal);
-    await pool.start(Math.min(wanted, count), module, shared);
+    const init = { module, source: shared, decoding: await decoding };
+    await pool.start(Math.min(wanted, count), init);
 
     // ── Short tests all over the video: how big is it at a rate factor, and how fast is this device? ──
     let encoded = 0;
@@ -475,7 +491,7 @@ export async function compressVideoAv1(
     if (encoders > pool.size * 1.2) {
       pool.close();
       pool = new Pool(signal);
-      await pool.start(encoders, module, shared);
+      await pool.start(encoders, init);
     }
 
     // ── The encode: each part's rate factor follows from what the ones before it really take ──
