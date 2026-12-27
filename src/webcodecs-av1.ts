@@ -41,8 +41,19 @@ const WHOLE_SECONDS = 12;
 const LONGEST_SECONDS = 6 * 3600;
 /** Opus sounds as good at this rate as AAC does at the lowest one used here; the picture gets the difference */
 const OPUS_BPS = 40_000;
-/** Container bytes for each frame of picture or sound */
-const FRAME_OVERHEAD = 14;
+/** Container bytes for each second of a track (its chunks), and for the file */
+const SECOND_OVERHEAD = 32, FILE_OVERHEAD = 3000;
+/** The units an MP4 counts the time of pictures in */
+const PICTURE_UNITS = 57_600;
+/** Container bytes for the frames of a track, by the times they begin: the size of each, and every change of pace */
+function tableBytes(times: number[], units: number) {
+  let changes = 0, before = 0, pace = 0;
+  for (const time of times.map(t => Math.round(t * units)).sort((a, b) => a - b)) {
+    if (time - before !== pace) changes++;
+    [before, pace] = [time, time - before];
+  }
+  return times.length * 4 + changes * 8;
+}
 /** Without a size limit: the rate factor for each picture quality of the Compress page, by the H.264 one it stands for */
 const plainCrf = (h264: number) => h264 <= 20 ? 28 : h264 <= 25 ? 36 : 42;
 /** The longest an encode should take, in seconds, for each speed setting; a slow device gets a smaller picture */
@@ -51,12 +62,12 @@ const PATIENCE = { fast: 90, balanced: 150, quality: 420 } as const;
  * Presets, how long each takes against the one the tests are made at, and how much bigger whole parts come out than the
  * tests say. Slower ones look better at the same size.
  */
-const PRESETS = [[4, 11, 1.12], [5, 8, 1.1], [6, 4.8, 1.06], [8, 1.9, 1.14], [9, 1.4, 1.08], [10, 1, 1]] as const;
+const PRESETS = [[4, 11, 1.12], [5, 8, 1.1], [6, 4.8, 1.06], [8, 2.4, 1.17], [9, 1.4, 1.02], [10, 1, 1]] as const;
 /**
- * Seconds the encode should take. It starts with the slowest preset that gets there by the tests; from then on, each part
- * gets the slowest one with which the rest would still be done in time.
+ * Seconds the encode should take. Each part gets the slowest preset that leaves time for the rest at the next quicker
+ * one: two presets side by side do more for the picture than a few parts at a much slower one.
  */
-const GOAL = { fast: 25, balanced: 36, quality: 240 } as const;
+const GOAL = { fast: 25, balanced: 34, quality: 240 } as const;
 /** The slowest preset for each speed setting: below 6, a short video would take twice as long for 7% fewer bytes */
 const SLOWEST = { fast: 8, balanced: 6, quality: 4 } as const;
 /** The share of a part from which on its size tells something: before that, its large first frame is most of it */
@@ -170,7 +181,7 @@ async function readSound(track: InputAudioTrack, bps: number, signal?: AbortSign
     [made, sampleRate, bps] = ["opus", 48_000, OPUS_BPS];
   }
   const packets: EncodedPacket[] = [];
-  const total = () => packets.reduce((n, p) => n + p.byteLength + FRAME_OVERHEAD, 0);
+  const total = () => packets.reduce((n, p) => n + p.byteLength, tableBytes(packets.map(p => p.timestamp), sampleRate));
   if ((codec === "aac" || (codec === "mp3" && await track.getSampleRate() >= 32000)) && (await track.computePacketStats(500)).averageBitrate <= bps * 1.1) {
     for await (const packet of new EncodedPacketSink(track).packets()) { signal?.throwIfAborted(); packets.push(packet); }
     return { codec, packets, meta: { decoderConfig: await track.getDecoderConfig() ?? undefined }, bytes: total() };
@@ -211,20 +222,22 @@ function encodersFor(pixels: number) {
 
 /**
  * The frame rate and bitrate of the video, and for each second how many bytes the source spent on it against the average,
- * which tells how busy it is. All in one pass, and only the first packets where there is no index of them.
+ * which tells how busy it is, and the container bytes for each frame. All in one pass, and only the first packets where
+ * there is no index of them.
  */
 async function lookAt(track: InputVideoTrack, first: number, seconds: number, indexed: boolean) {
   const bytes = Array.from({ length: Math.ceil(seconds) }, () => 0);
   if (!indexed) {
     const { averagePacketRate, averageBitrate } = await track.computePacketStats(600);
-    return { rate: averagePacketRate, bitrate: averageBitrate, busy: bytes.fill(1) };
+    return { rate: averagePacketRate, bitrate: averageBitrate, busy: bytes.fill(1), overhead: 12 };
   }
   // Frames before the first one shown are in the file too
-  let count = 0, all = 0, from = Infinity, to = 0;
+  const times: number[] = [];
+  let all = 0, from = Infinity, to = 0;
   for await (const packet of new EncodedPacketSink(track).packets(undefined, undefined, { metadataOnly: true })) {
     bytes[Math.min(Math.max(Math.floor(packet.timestamp - first), 0), bytes.length - 1)] += packet.byteLength;
     all += packet.byteLength;
-    count++;
+    times.push(packet.timestamp);
     from = Math.min(from, packet.timestamp);
     to = Math.max(to, packet.timestamp + packet.duration);
   }
@@ -234,7 +247,7 @@ async function lookAt(track: InputVideoTrack, first: number, seconds: number, in
     const near = bytes.slice(Math.max(i - 2, 0), i + 3);
     return mean > 0 ? Math.max(near.reduce((a, b) => a + b, 0) / near.length / mean, 0.1) : 1;
   });
-  return { rate: count / lasts, bitrate: all * 8 / lasts, busy };
+  return { rate: times.length / lasts, bitrate: all * 8 / lasts, busy, overhead: tableBytes(times, PICTURE_UNITS) / Math.max(times.length, 1) };
 }
 
 /** The sum of a value for each second, up to a time */
@@ -285,7 +298,7 @@ export async function compressVideoAv1(
     const total = targetBytes * 0.97 * 8 / duration;
     const soundBps = fixed ? 128_000 : audioFor(total, !!audio);
     const indexed = await hasIndex(source, file.name);
-    const { rate: sourceFps, bitrate, busy } = await lookAt(video, first, seconds, indexed), fullFps = sourceFps || 30;
+    const { rate: sourceFps, bitrate, busy, overhead } = await lookAt(video, first, seconds, indexed), fullFps = sourceFps || 30;
     // H.264 that fits once its sound is smaller can be copied as it is, which loses nothing. The sound may be shorter
     // than the picture, and without an index the picture is what the file has besides the sound.
     if (!always && !fixed && await video.getCodec() === "avc") {
@@ -343,7 +356,7 @@ export async function compressVideoAv1(
 
     // ── Short tests all over the video: how big is it at a rate factor, and how fast is this device? ──
     let encoded = 0;
-    const totalFrames = seconds * fps, testParts = whole ? Math.min(wanted, count) : slots * 2, tests = whole ? TESTS : [TESTS[1]];
+    const totalFrames = seconds * fps, testParts = whole ? Math.min(wanted, count) : slots * (slots < 12 ? 2 : 1), tests = whole ? TESTS : [TESTS[1]];
     /** The tests as a share of all the work, for the progress shown */
     const testShare = Math.min(testParts * TEST_FRAMES * tests.length / (totalFrames + testParts * TEST_FRAMES * tests.length), 0.3);
     const base = { rate, origin: first, fps };
@@ -352,7 +365,8 @@ export async function compressVideoAv1(
     const measured = tests.map(() => 0);
     let testWeight = 0, testMs = 0, tested = 0;
     pool.onFrames = n => { encoded += n; watch.onProgress?.(Math.min(encoded / (testParts * testFrames), 1) * testShare); };
-    const testIndex = Array.from({ length: testParts }, (_, i) => whole ? Math.floor((i + 0.5) * count / testParts) : (i >> 1) * cuts.length + i % 2);
+    const testIndex = Array.from({ length: testParts }, (_, i) => whole ? Math.floor((i + 0.5) * count / testParts)
+      : testParts > slots ? (i >> 1) * cuts.length + i % 2 : i * cuts.length + i % 2);
     // Each starts at a keyframe of the source where an index tells of one, so nothing has to be decoded just to get there
     const keys = new EncodedPacketSink(video);
     const testStarts: number[] = [];
@@ -382,10 +396,11 @@ export async function compressVideoAv1(
     // The sound is often still being made: until then, what it should take
     let soundTrack: Sound | null = null, soundBytes = 0;
     // The size of a long video is steered, so it can go right up to the limit; a short one keeps the caller's margin
-    const plan = () => (whole ? targetBytes * 0.985 : limit * 0.99) - soundBytes - totalFrames * FRAME_OVERHEAD - 2000;
+    const container = FILE_OVERHEAD + duration * SECOND_OVERHEAD * (sound ? 2 : 1);
+    const plan = () => (whole ? targetBytes * 0.985 : limit * 0.998) - container - soundBytes - totalFrames * overhead;
     if (sound) {
       const bps = soundBps <= TIGHT_AUDIO_BPS ? OPUS_BPS : soundBps;
-      soundBytes = (bps / 8 + 50 * FRAME_OVERHEAD) * duration;
+      soundBytes = (bps / 8 + 50 * 4) * duration;
     }
     let room = plan();
     sound?.then(made => { soundTrack = made; soundBytes = made.bytes; room = plan(); }, () => {});
@@ -451,13 +466,15 @@ export async function compressVideoAv1(
     let spent = 0;
     const framesOf = (i: number) => (Math.min(edges[i + 1], end) - edges[i]) * fps;
     const costOf = (i: number) => PRESETS.find(p => p[0] === presets.get(i))![1];
-    const presetNow = () => {
+    const presetNow = (next: number) => {
       // The work done and to come, in frames of the quickest preset
       let done = 0, running = 0;
       for (const [i, { share }] of started) { done += framesOf(i) * share * costOf(i); running += framesOf(i) * (1 - share) * costOf(i); }
-      if (encoded < totalFrames / 10) return chosen;
-      const passed = (performance.now() - began) / 1000, left = totalFrames - [...started.keys()].reduce((n, i) => n + framesOf(i), 0);
-      return PRESETS.find(p => p[0] >= SLOWEST[speed] && passed + passed / done * (running + left * p[1]) <= GOAL[speed]) ?? PRESETS.at(-1)!;
+      // How long each takes, first by the tests and then as it goes
+      const passed = (performance.now() - began) / 1000, pace = encoded < totalFrames / 10 ? time / totalFrames : passed / done;
+      const frames = framesOf(next), left = totalFrames - frames - [...started.keys()].reduce((n, i) => n + framesOf(i), 0);
+      return PRESETS.find((p, k) => p[0] >= SLOWEST[speed]
+        && passed + pace * (running + frames * p[1] + left * (PRESETS[k + 1] ?? p)[1]) <= GOAL[speed]) ?? PRESETS.at(-1)!;
     };
     /**
      * How the real sizes compare with the plan's, for each slot: neighbouring parts miss it alike. The unfinished parts
@@ -479,11 +496,14 @@ export async function compressVideoAv1(
       const miss = misses(), missOf = (k: number) => miss[Math.floor(k / cuts.length)];
       let taken = 0;
       for (const [k, { planned, bytes, share }] of started) taken += share < TELLS ? Math.max(planned * missOf(k), bytes) : bytes + planned * (1 - share) * missOf(k);
-      const use = presetNow();
+      const use = presetNow(i);
       // What the plan's sizes, made for the chosen preset, have to be multiplied by
       const smaller = use[2] / bigger;
       const left = [i, ...order].reduce((n, k) => n + weights[k] * missOf(k), 0);
-      const crf = fixed ?? clamp(Math.min(Math.max(crfFor(Math.max(room - taken, 1) / left / shrunk / smaller), planned - 4), planned + 6));
+      // The last few would take all of the error in the sizes foreseen, and look much better or worse than the rest
+      const recent = [...crfs.values()].slice(-slots), usual = recent.reduce((a, b) => a + b, 0) / recent.length;
+      const [least, most] = left < allWeight / 10 ? [usual - 2, usual + 2] : [planned - 4, planned + 6];
+      const crf = fixed ?? clamp(Math.min(Math.max(crfFor(Math.max(room - taken, 1) / left / shrunk / smaller), least), most));
       started.set(i, { planned: bytesAt(crf) * shrunk * weights[i] * smaller, bytes: 0, share: 0 });
       return partFor(i, crf, use[0]);
     }, result => {
@@ -495,7 +515,7 @@ export async function compressVideoAv1(
 
     // ── Over the limit after all: some parts once more. The short ones, which take the least time, or else the biggest ──
     soundTrack = await sound;
-    const hardRoom = limit * 0.995 - (soundTrack?.bytes ?? 0) - totalFrames * FRAME_OVERHEAD - 2000;
+    const hardRoom = limit * 0.9995 - container - (soundTrack?.bytes ?? 0) - tableBytes(results.flatMap(r => r.encodes[0].packets.map(p => p.time - origin)), PICTURE_UNITS);
     let fall = slope;
     for (let round = 0; spent > hardRoom; round++) {
       if (round === 3) return null;

@@ -1,2 +1,4 @@
 # Built files of the image editor: index.html checks their hashes, so keep every byte
 public/photocraft/** -text
+# Used by a bash build and git apply
+src/av1/source/** text eol=lf
